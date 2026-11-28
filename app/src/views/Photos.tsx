@@ -3063,7 +3063,9 @@ export function Photos({
   }
 
   // Only while the timeline is the view on screen: Albums and the trash keep their own.
-  sel.order.current = view === "photos" ? shown.map((f) => f.uid) : [];
+  // Memoised, so a render that leaves the list as it was does not map the library again.
+  const shownOrder = useMemo(() => (view === "photos" ? shown.map((f) => f.uid) : []), [view, shown]);
+  sel.order.current = shownOrder;
 
   /**
    * A click on a tile: ignore the one a drag emits, otherwise select or open. Shift or
