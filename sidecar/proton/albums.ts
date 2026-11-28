@@ -193,7 +193,15 @@ export async function listAlbumsForMount(
   offset = 0,
   limit = Number.MAX_SAFE_INTEGER,
 ): Promise<{ total: number; items: AlbumMount[] }> {
-  const albumUids = await listAlbumUids(photos);
+  // The uids are listed once per fill, at its first page, and sliced for the rest, as
+  // listForMount does: listing them for every page of twelve went through the whole
+  // album list again each time. Kept per client, so another account's fill never
+  // reads this one's.
+  let albumUids = offset === 0 ? undefined : mountAlbumUids.get(photos);
+  if (!albumUids) {
+    albumUids = await listAlbumUids(photos);
+    mountAlbumUids.set(photos, albumUids);
+  }
   const slice = albumUids.slice(offset, offset + limit);
   if (slice.length === 0) return { total: albumUids.length, items: [] };
 
@@ -225,6 +233,9 @@ export async function listAlbumsForMount(
 
 /** Albums whose members are read at once for the mount. */
 const ALBUMS_AT_ONCE = 3;
+
+/** The album uids of the mount's fill under way, by the client that listed them. */
+const mountAlbumUids = new WeakMap<object, string[]>();
 
 // ---- Changing ----
 
