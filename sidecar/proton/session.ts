@@ -64,6 +64,7 @@ import {
   StoreLockedError,
   storeDir,
   thumbGet,
+  thumbHas,
   thumbPut,
   wipeCache,
   writeSealedAtomic,
@@ -2993,10 +2994,13 @@ export class ProtonSession {
    * worth sending back over the channel.
    */
   async warmThumbnails(uids: string[], signal?: AbortSignal): Promise<{ ready: number }> {
-    const rows = await this.getThumbnails(uids, THUMBNAIL_WARM_PER_CALL, signal);
+    // A cached one is counted by its file: decrypting and encoding every one only to
+    // count it made each pass through a warm library a read of the whole cache.
+    const missing = uids.filter((uid) => !thumbHas(uid, ThumbnailType.Type1));
+    const rows = await this.getThumbnails(missing, THUMBNAIL_WARM_PER_CALL, signal);
     // Only what is now cached: a fetch that failed, or a uid this call did not get to, is
     // not ready, so the window asks for it again rather than counting it warm.
-    return { ready: rows.filter((r) => r.dataUrl !== null).length };
+    return { ready: uids.length - missing.length + rows.filter((r) => r.dataUrl !== null).length };
   }
 
   /** HD preview (Type2 thumbnail) for the image viewer / lightbox. */

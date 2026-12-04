@@ -483,6 +483,19 @@ export function thumbGet(uid: string, type: number): Buffer | null {
   }
 }
 
+/**
+ * Whether a thumbnail is cached, without reading or decrypting it. An empty file (a write
+ * cut short) does not count; one that no longer unseals does, and the grid fetches it again.
+ */
+export function thumbHas(uid: string, type: number): boolean {
+  if (!isReady()) return false;
+  try {
+    return statSync(thumbPath(uid, type)).size > 0;
+  } catch {
+    return false;
+  }
+}
+
 /** The face covers kept at most (a few tens of KB each); past it the ones read longest ago go. */
 export const COVERS_KEPT_MAX = 2000;
 
