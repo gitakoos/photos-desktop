@@ -187,7 +187,7 @@ export function Trash({
     }
   }
 
-  sel.order.current = items.map((i) => i.uid);
+  sel.order.current = uids;
 
   /** Nothing opens from the trash: a click selects, so the actions stay honest. */
   function onCellClick(uid: string, e?: { shiftKey: boolean }) {

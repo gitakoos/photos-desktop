@@ -763,7 +763,7 @@ export function Albums({
     return prefetchAfter(current.uid, uids);
   }, [lightboxIdx, photos]);
 
-  sel.order.current = open ? photos.map((p) => p.uid) : [];
+  sel.order.current = open ? photoUids : [];
 
   function onCellClick(uid: string, e?: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) {
     if (photoArranging) {
