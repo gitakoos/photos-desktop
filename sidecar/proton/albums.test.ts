@@ -28,11 +28,14 @@ import { listAlbumsForMount } from "./albums.ts";
 function photosWith(count: number) {
   const uids = Array.from({ length: count }, (_, i) => `v~album${i}`);
   let reads = 0;
+  let listings = 0;
   return {
     reads: () => reads,
+    listings: () => listings,
     client: {
       experimental: {
         iterateAlbumUids: async function* () {
+          listings++;
           yield* uids;
         },
       },
@@ -59,5 +62,15 @@ describe("the albums for the Explorer folder", () => {
     const last = await listAlbumsForMount(client, 24, 12);
     expect(last.items.map((a) => a.uid)).toEqual(Array.from({ length: 6 }, (_, i) => `v~album${24 + i}`));
     expect((await listAlbumsForMount(client, 36, 12)).items).toEqual([]);
+  });
+
+  it("lists the album uids once per fill, at its first page", async () => {
+    const { client, listings } = photosWith(30);
+    await listAlbumsForMount(client, 0, 12);
+    await listAlbumsForMount(client, 12, 12);
+    await listAlbumsForMount(client, 24, 12);
+    expect(listings()).toBe(1);
+    await listAlbumsForMount(client, 0, 12);
+    expect(listings()).toBe(2);
   });
 });
