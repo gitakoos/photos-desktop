@@ -1,0 +1,76 @@
+/*
+ * Photos for Proton
+ * Copyright (C) 2026 Akoos <https://akoos.eu>
+ *
+ * Source:  https://github.com/gitakoos/photos-desktop
+ * Website: https://www.photosforproton.eu
+ *
+ * This file is part of Photos for Proton.
+ *
+ * Photos for Proton is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* Token colours are mixed from the theme tokens against the text colour, so both themes follow. */
+
+.hl-keyword {
+  color: var(--accent-soft);
+}
+
+.hl-string {
+  color: color-mix(in srgb, var(--status-synced) 62%, var(--fg-primary));
+}
+
+.hl-number,
+.hl-literal {
+  color: color-mix(in srgb, var(--status-pending) 72%, var(--fg-primary));
+}
+
+.hl-comment {
+  color: var(--fg-mute);
+  font-style: italic;
+}
+
+.hl-punct {
+  color: var(--fg-dim);
+}
+
+.hl-tag {
+  color: var(--error);
+}
+
+.hl-attr {
+  color: color-mix(in srgb, color-mix(in srgb, var(--accent) 50%, var(--status-synced)) 70%, var(--fg-primary));
+}
+
+.hl-meta {
+  color: color-mix(in srgb, var(--accent) 60%, var(--fg-primary));
+}
+
+.hl-variable {
+  color: color-mix(in srgb, var(--error) 55%, var(--status-pending));
+}
+
+.hl-heading {
+  color: var(--accent-soft);
+  font-weight: 600;
+}
+
+.hl-inserted {
+  color: color-mix(in srgb, var(--status-synced) 62%, var(--fg-primary));
+  background: color-mix(in srgb, var(--status-synced) 14%, transparent);
+}
+
+.hl-deleted {
+  color: var(--error);
+  background: rgba(var(--error-rgb), 0.14);
+}

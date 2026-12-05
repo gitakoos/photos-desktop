@@ -470,6 +470,7 @@ pub(super) fn watch_drive(app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_path::TestPath;
 
     /// Gives a file a reparse point of a tag that is not the Cloud Files one, the way a
     /// deduplicated file or another program's file carries one.
@@ -503,8 +504,8 @@ mod tests {
         set.expect("set reparse point");
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pfp-relocate-{name}-{}", std::process::id()));
+    fn scratch(name: &str) -> TestPath {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-relocate-{name}-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Photos")).unwrap();
         dir
@@ -522,7 +523,6 @@ mod tests {
 
         assert!(file.exists(), "a file that is not one of the app's placeholders was deleted");
         assert_eq!(left, 1);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -547,7 +547,6 @@ mod tests {
         assert!(swapped.exists());
         assert!(user.exists());
         assert_eq!(left, 2);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -570,7 +569,6 @@ mod tests {
         assert_eq!(left, Ok(1), "the busy file stays");
         assert!(busy.exists());
         assert!(!free.exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -580,7 +578,6 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         assert!(placeholder_state(&file).is_none());
         assert!(own_placeholders(&root, &HashSet::new()).is_empty());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Registers a throwaway sync root under another name, so it is run by hand only:

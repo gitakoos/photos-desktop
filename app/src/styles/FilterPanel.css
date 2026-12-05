@@ -20,33 +20,27 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* Timeline content filter — a rounded popover matching the app card, anchored
- * under the header filter button. Chips reuse `.g-chip` from Photos.css. */
+/* Timeline content filter, anchored under the header filter button. Its surface, border,
+ * shadow, radius and opening come from the menu's `.cm` (ContextMenu.css); this sets only
+ * where it sits and how its content is laid out. Chips reuse `.g-chip` from Photos.css. */
 
-.fp {
+.cm.fp {
   position: absolute;
   top: 58px;
   left: 20px;
   z-index: 860;
   width: 320px;
+  min-width: 0;
   max-width: calc(100vw - 40px);
   padding: 14px 16px 16px;
-  border-radius: 16px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  box-shadow: var(--menu-shadow);
   max-height: calc(100vh - 110px);
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: thin;
-  /* Opens as the right-click menu does, from the corner it hangs from (the right one when
-     it is anchored at the right). */
-  transform-origin: top left;
-  animation: cm-in 0.13s cubic-bezier(0.2, 0.9, 0.3, 1);
 }
 
 /* Closing: it sinks back toward its corner as it fades, and takes no clicks while it does. */
-.fp.closing {
+.cm.fp.closing {
   pointer-events: none;
   animation: fp-out 0.12s ease-in both;
 }
@@ -195,8 +189,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .fp,
-  .fp.closing,
+  .cm.fp.closing,
   .fp-page-on,
   .fp-page-back,
   .fp-seg,

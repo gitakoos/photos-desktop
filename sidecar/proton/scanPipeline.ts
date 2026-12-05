@@ -88,6 +88,7 @@ const POWER_FRESH_MS = 30_000;
  */
 export class PowerWatch {
   private last: PowerState = { saving: false, metered: false };
+  private answered = false;
   private readAt = Number.NEGATIVE_INFINITY;
   private asking: Promise<void> | null = null;
 
@@ -107,6 +108,11 @@ export class PowerWatch {
     return this.last;
   }
 
+  /** Whether the host has answered at all, so `peek` is its word and not the default. */
+  known(): boolean {
+    return this.answered;
+  }
+
   /** Reads the state again when it is stale; resolves once read. */
   refresh(): Promise<void> {
     if (this.asking) return this.asking;
@@ -115,6 +121,7 @@ export class PowerWatch {
     this.asking = this.ask()
       .then((answer: any) => {
         this.last = { saving: answer?.saving === true, metered: answer?.metered === true };
+        this.answered = true;
       })
       .catch(() => {})
       .finally(() => {
@@ -137,6 +144,8 @@ export type StageTimes = {
   embed: number;
   clipPrep: number;
   clip: number;
+  /** The text in the photo read. */
+  ocr: number;
   /** What was found written down. */
   store: number;
   photos: number;
@@ -144,7 +153,7 @@ export type StageTimes = {
 };
 
 export function newStageTimes(): StageTimes {
-  return { wait: 0, decode: 0, detectPrep: 0, detect: 0, facePrep: 0, embed: 0, clipPrep: 0, clip: 0, store: 0, photos: 0, faces: 0 };
+  return { wait: 0, decode: 0, detectPrep: 0, detect: 0, facePrep: 0, embed: 0, clipPrep: 0, clip: 0, ocr: 0, store: 0, photos: 0, faces: 0 };
 }
 
 export type Stage = Exclude<keyof StageTimes, "photos" | "faces">;

@@ -143,12 +143,43 @@ fn raw_drawable_source(path: &Path, mime: &str, orientation: u32) -> Option<(Str
 }
 
 /// Decode a file the engine cannot draw (or a drawable one that is on its side) at full
-/// resolution, upright, as a JPEG data URL.
+/// resolution, upright, as a JPEG data URL. A camera RAW the OS cannot decode gives the preview
+/// it embeds.
 fn decode_full_res_source(path: &Path, orientation: u32) -> Result<(String, u32, u32), String> {
-    let jpeg = decode_full_res_to_jpeg(path, orientation)?;
+    let ext = crate::local_file::extension_of(&path.to_string_lossy());
+    let jpeg = match decode_full_res_to_jpeg(path, orientation) {
+        Err(_) if crate::video_compress::ff::draws_still(path) => decode_still_full_res(path)?,
+        Err(_) if crate::file_types::is_raw_extension(&ext) => return raw_preview_source(path, &ext),
+        decoded => decoded?,
+    };
     let (width, height) =
         jpeg_sof_dimensions(&jpeg).ok_or("the decoded image reported no size")?;
     Ok((data_url("image/jpeg", &jpeg), width, height))
+}
+
+/// A RAW's embedded preview for the editor. Turned upright by Windows where it can be; elsewhere
+/// handed over with its orientation tag, which the engine applies when it draws it, and the size
+/// it is drawn at.
+fn raw_preview_source(path: &Path, ext: &str) -> Result<(String, u32, u32), String> {
+    let still = crate::raw_still::read(path, ext).ok_or("this RAW holds no picture that can be read")?;
+    let orientation = crate::raw_still::jpeg_orientation(&still.jpeg);
+    #[cfg(windows)]
+    {
+        let dir = std::env::temp_dir().join("pfp-edit");
+        std::fs::create_dir_all(&dir).map_err(|_| "the edit staging folder could not be created".to_string())?;
+        let staged = dir.join(crate::local_file::staged_name());
+        let upright = std::fs::write(&staged, &still.jpeg)
+            .map_err(|_| "the preview could not be staged".to_string())
+            .and_then(|()| decode_full_res_to_jpeg(&staged, orientation as u32));
+        let _ = std::fs::remove_file(&staged);
+        if let Ok(jpeg) = upright {
+            let (width, height) = jpeg_sof_dimensions(&jpeg).ok_or("the decoded image reported no size")?;
+            return Ok((data_url("image/jpeg", &jpeg), width, height));
+        }
+    }
+    let (width, height) = jpeg_sof_dimensions(&still.jpeg).ok_or("the preview reported no size")?;
+    let (width, height) = if orientation >= 5 { (height, width) } else { (width, height) };
+    Ok((data_url("image/jpeg", &still.jpeg), width, height))
 }
 
 /// One `data:` URL, built into a single string with its capacity reserved up front so
@@ -502,7 +533,8 @@ fn decode_full_res_to_jpeg(src: &Path, orientation: u32) -> Result<Vec<u8>, Stri
         let mut source: IWICBitmapSource =
             frame.cast().map_err(|_| "unreadable image".to_string())?;
 
-        if let Some(transform) = wic_transform_for(orientation) {
+        let container = decoder.GetContainerFormat().unwrap_or_default();
+        if let Some(transform) = wic_transform_for(crate::local_file::orientation_after_wic(container, orientation)) {
             let rotator = factory
                 .CreateBitmapFlipRotator()
                 .map_err(|_| "this image could not be turned upright".to_string())?;
@@ -526,6 +558,19 @@ fn decode_full_res_to_jpeg(src: &Path, orientation: u32) -> Result<Vec<u8>, Stri
 #[cfg(not(windows))]
 fn decode_full_res_to_jpeg(_src: &Path, _orientation: u32) -> Result<Vec<u8>, String> {
     Err(crate::local_file::ERR_NO_CODEC.to_string())
+}
+
+/// A HEIC, HEIF, JPEG XL or BMP the OS cannot read, decoded at full resolution by the app's ffmpeg.
+fn decode_still_full_res(src: &Path) -> Result<Vec<u8>, String> {
+    let dir = std::env::temp_dir().join("pfp-edit");
+    std::fs::create_dir_all(&dir)
+        .map_err(|_| "the edit staging folder could not be created".to_string())?;
+    let dest = dir.join(crate::local_file::staged_name());
+    let result = crate::local_file::decode_still_with_ffmpeg(src, &dest, |_, _| Ok(None)).and_then(|()| {
+        std::fs::read(&dest).map_err(|_| "the decoded image could not be read".to_string())
+    });
+    let _ = std::fs::remove_file(&dest);
+    result
 }
 
 // ---- Saving the edited photo ----
@@ -879,7 +924,7 @@ fn to_dms(value: f64, positive: char, negative: char) -> (Vec<uR64>, String) {
 /// pixel size a decoder uses. Scans the marker segments; standalone and entropy-coded
 /// markers are stepped over, and the scan stops at the first frame header or at the start
 /// of scan data.
-fn jpeg_sof_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn jpeg_sof_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         return None;
     }
@@ -1224,6 +1269,7 @@ fn write_new_copy(dir: &Path, stem: &str, stamp: &Stamp, ext: &str, bytes: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_path::TestPath;
 
     /// A minimal but marker-valid JPEG carrying a start-of-frame with the given size, so
     /// the dimension reader and the metadata writers have something real to work on
@@ -1295,7 +1341,7 @@ mod tests {
         assert_eq!(edit_file_name("DSC_0001", "20240102_130405", 2, "jpg"), "DSC_0001_edit_20240102_130405_2.jpg");
         assert_eq!(edit_file_name("DSC_0001", "20240102_130405", 1, "webp"), "DSC_0001_edit_20240102_130405.webp");
 
-        let dir = std::env::temp_dir().join(format!("pfp-edit-name-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-edit-name-{}", std::process::id())));
         std::fs::create_dir_all(&dir).unwrap();
         let stamp = "20240102_130405";
         // Nothing there yet: the first candidate wins.
@@ -1307,12 +1353,11 @@ mod tests {
         assert_eq!(next_free_name(&dir, "IMG", stamp, "jpg"), "IMG_edit_20240102_130405_3.jpg");
         // Another format is another name.
         assert_eq!(next_free_name(&dir, "IMG", stamp, "png"), "IMG_edit_20240102_130405.png");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn write_new_copy_never_overwrites_and_returns_the_path() {
-        let dir = std::env::temp_dir().join(format!("pfp-edit-write-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-edit-write-{}", std::process::id())));
         std::fs::create_dir_all(&dir).unwrap();
         let stamp = Stamp { year: 2024, month: 3, day: 4, hour: 5, minute: 6, second: 7 };
 
@@ -1325,7 +1370,6 @@ mod tests {
         assert!(second.ends_with("pic_edit_20240304_050607_2.jpg"));
         assert_eq!(std::fs::read(&first).unwrap(), b"one", "the first copy is untouched");
         assert_eq!(std::fs::read(&second).unwrap(), b"two");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

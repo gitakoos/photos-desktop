@@ -83,12 +83,12 @@ export function Confirm({
   return createPortal(
     // The click never reaches the lightbox or grid underneath.
     <div className="cf-backdrop" {...backdropClose(onCancel)}>
-      <div className="cf-panel" role="alertdialog" onClick={(e) => e.stopPropagation()}>
+      <div className={`cf-panel${altLabel && onAlt ? " wide" : ""}`} role="alertdialog" onClick={(e) => e.stopPropagation()}>
         <h3 className="cf-title">{title}</h3>
         <p className="cf-msg">{message}</p>
         <div className="cf-actions">
           {!noCancel && (
-            <button className="cf-btn" autoFocus={irreversible} onClick={onCancel}>
+            <button className="cf-btn cancel" autoFocus={irreversible} onClick={onCancel}>
               {cancelLabel ?? t("common.cancel")}
             </button>
           )}

@@ -20,9 +20,21 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import sharp from "sharp";
 import { describe, it, expect, vi } from "vitest";
 
-import { addCopyToAlbum, cameraOf, downloadToBuffer, editedName, joinSourceAlbum, locationOf, savedEditName } from "./editor.ts";
+import {
+  addCopyToAlbum,
+  cameraOf,
+  downloadToBuffer,
+  editedName,
+  editorPixels,
+  joinSourceAlbum,
+  locationOf,
+  pixelCapEdge,
+  saveCloudEdit,
+  savedEditName,
+} from "./editor.ts";
 import { isStall } from "./stallGuard.ts";
 
 describe("editedName", () => {
@@ -202,5 +214,125 @@ describe("a download under a time limit", () => {
     await expect(downloadToBuffer(client, "vol~a", 20)).rejects.toSatisfy(isStall);
     state.free();
     await vi.waitFor(() => expect(state.released).toBe(1));
+  });
+});
+
+describe("editorPixels", () => {
+  const solid = (width: number, height: number) =>
+    sharp({ create: { width, height, channels: 3, background: { r: 40, g: 90, b: 160 } } });
+
+  it("opens an upright JPEG larger than 4096 px at its own size, byte for byte", async () => {
+    const bytes = await solid(6000, 4000).jpeg().toBuffer();
+
+    const pixels = await editorPixels(bytes);
+
+    expect(pixels).toEqual({ bytes, mediaType: "image/jpeg", width: 6000, height: 4000 });
+  });
+
+  it("opens an upright PNG as it is, under its own media type", async () => {
+    const bytes = await solid(300, 200).png().toBuffer();
+
+    const pixels = await editorPixels(bytes);
+
+    expect(pixels).toEqual({ bytes, mediaType: "image/png", width: 300, height: 200 });
+  });
+
+  it("turns a photo with an EXIF rotation upright, its sides swapped", async () => {
+    const bytes = await solid(600, 400).jpeg().withMetadata({ orientation: 6 }).toBuffer();
+
+    const pixels = await editorPixels(bytes);
+
+    expect([pixels.mediaType, pixels.width, pixels.height]).toEqual(["image/jpeg", 400, 600]);
+    expect((await sharp(pixels.bytes).metadata()).orientation ?? 1).toBe(1);
+  });
+
+  it("keeps the long side within the edge it is given", async () => {
+    const bytes = await solid(6000, 4000).jpeg().toBuffer();
+
+    const pixels = await editorPixels(bytes, 1200);
+
+    expect([pixels.mediaType, pixels.width, pixels.height]).toEqual(["image/jpeg", 1200, 800]);
+  });
+
+  it("keeps a wide photo within the pixels it is given, its height kept in proportion", async () => {
+    const bytes = await solid(6000, 1000).jpeg().toBuffer();
+
+    const pixels = await editorPixels(bytes, undefined, 1_500_000);
+
+    expect([pixels.mediaType, pixels.width, pixels.height]).toEqual(["image/jpeg", 3000, 500]);
+  });
+
+  it("never enlarges a photo smaller than the edge it is given", async () => {
+    const bytes = await solid(300, 200).jpeg().toBuffer();
+
+    const pixels = await editorPixels(bytes, 1200);
+
+    expect([pixels.width, pixels.height]).toEqual([300, 200]);
+  });
+
+  it("re-encodes a format the webview cannot open as a full-size JPEG", async () => {
+    const bytes = await solid(5000, 3000).tiff().toBuffer();
+
+    const pixels = await editorPixels(bytes);
+
+    expect([pixels.mediaType, pixels.width, pixels.height]).toEqual(["image/jpeg", 5000, 3000]);
+  });
+
+  it("refuses bytes that are not an image", async () => {
+    await expect(editorPixels(Buffer.from("not an image"))).rejects.toThrow("UNSUPPORTED");
+  });
+});
+
+describe("pixelCapEdge", () => {
+  it("leaves a 108 MP photo whole", () => {
+    expect(pixelCapEdge(12000, 9000)).toBeUndefined();
+  });
+
+  it("shrinks a 200 MP photo to the long edge that fits the cap", () => {
+    expect(pixelCapEdge(16320, 12240)).toBe(13063);
+  });
+
+  it("shrinks a photo to the long edge that fits a smaller pixel limit it is given", () => {
+    expect(pixelCapEdge(12000, 2000, 6_000_000)).toBe(6000);
+  });
+});
+
+describe("saving an edited cloud photo", () => {
+  /** A photos client whose uploader writes down the name, media type and bytes it was given. */
+  function photosThatKeep() {
+    const got: { name: string; mediaType: string; bytes: Buffer }[] = [];
+    const photos = {
+      getFileUploader: async (name: string, meta: { mediaType: string }) => ({
+        uploadFromStream: async (stream: ReadableStream<Uint8Array>) => {
+          const parts: Buffer[] = [];
+          for await (const part of stream as unknown as AsyncIterable<Uint8Array>) parts.push(Buffer.from(part));
+          got.push({ name, mediaType: meta.mediaType, bytes: Buffer.concat(parts) });
+          return { completion: async () => ({ nodeUid: "vol~new" }) };
+        },
+      }),
+    };
+    return { photos, got };
+  }
+
+  const meta = { name: "shot.png", captureTime: null, camera: null, latitude: null, longitude: null };
+
+  it("goes up as a JPEG by default", async () => {
+    const jpeg = await sharp({ create: { width: 8, height: 8, channels: 3, background: "#808080" } }).jpeg().toBuffer();
+    const { photos, got } = photosThatKeep();
+
+    await saveCloudEdit(photos, jpeg.toString("base64"), meta, { name: "shot_edit.jpg" });
+
+    expect(got[0]!.mediaType).toBe("image/jpeg");
+    expect(got[0]!.bytes.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+  });
+
+  it("goes up in the format it is asked for", async () => {
+    const jpeg = await sharp({ create: { width: 8, height: 8, channels: 3, background: "#808080" } }).jpeg().toBuffer();
+    const { photos, got } = photosThatKeep();
+
+    await saveCloudEdit(photos, jpeg.toString("base64"), meta, { name: "shot.png", format: "png" });
+
+    expect(got[0]).toMatchObject({ name: "shot.png", mediaType: "image/png" });
+    expect(got[0]!.bytes.subarray(1, 4).toString("latin1")).toBe("PNG");
   });
 });

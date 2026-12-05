@@ -22,6 +22,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type { SaveFormat } from "./editorRender";
+import { isRawExtension, isVideoExtension, mediaTypeForExtension } from "./fileTypes";
 
 /**
  * A file on this machine, which the app can show without a Proton session.
@@ -52,6 +53,10 @@ export const localFileInfo = (path: string) => invoke<LocalFileInfo>("local_file
 
 /** A URL the webview can load for this file. */
 export const localFileUrl = (path: string) => invoke<string>("local_file_url", { path });
+
+/** Where a copy of a local video the Windows webview cannot play is made while it plays, and its length (0 when unknown). */
+export const localVideoConvert = (path: string) =>
+  invoke<{ url: string; durationS: number }>("local_video_convert", { path });
 
 /** A URL for a rendering the webview can draw, for the formats it cannot decode. */
 export const decodePreview = (path: string) => invoke<string>("decode_preview", { path });
@@ -104,6 +109,8 @@ export type EditorSource = {
   camera: string | null;
   latitude: number | null;
   longitude: number | null;
+  /** False where the edit cannot take the photo's place (a Drive photo of someone else's, a Live Photo). */
+  replaceable?: boolean;
 };
 
 export const localEditorSource = (path: string) =>
@@ -147,31 +154,9 @@ export function copyFormatFor(path: string): SaveFormat {
 
 /**
  * Formats the engine has no decoder for, which go straight to the host rather
- * than being tried in the webview first and failing visibly.
+ * than being tried in the webview first and failing visibly: every RAW too.
  */
-const NEEDS_DECODE = new Set([".heic", ".heif", ".dng", ".tif", ".tiff"]);
-
-const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp"]);
-
-/**
- * What the upload queue accepts, mirrored from the sidecar so the button can say
- * no up front. The sidecar is still the authority: it drops anything else from
- * the plan silently, which from here looks like an upload that never starts.
- */
-const UPLOADABLE = new Set([
-  ".jpg",
-  ".jpeg",
-  ".png",
-  ".webp",
-  ".gif",
-  ".avif",
-  ".tif",
-  ".tiff",
-  ".heic",
-  ".heif",
-  ".dng",
-  ...VIDEO_EXTENSIONS,
-]);
+const NEEDS_DECODE = new Set([".heic", ".heif", ".hif", ".tif", ".tiff", ".jxl"]);
 
 export function extensionOf(path: string): string {
   const dot = path.lastIndexOf(".");
@@ -184,14 +169,16 @@ export function baseName(path: string): string {
   return separator >= 0 ? path.slice(separator + 1) : path;
 }
 
-export const needsDecode = (path: string): boolean => NEEDS_DECODE.has(extensionOf(path));
-export const looksLikeVideo = (path: string): boolean => VIDEO_EXTENSIONS.has(extensionOf(path));
-export const canUpload = (path: string): boolean => UPLOADABLE.has(extensionOf(path));
+export const needsDecode = (path: string): boolean =>
+  NEEDS_DECODE.has(extensionOf(path)) || isRawExtension(extensionOf(path));
+export const looksLikeVideo = (path: string): boolean => isVideoExtension(extensionOf(path));
+/** What the upload queue accepts, from the sidecar's table, so the button can say no up front. */
+export const canUpload = (path: string): boolean => mediaTypeForExtension(extensionOf(path)) !== null;
 
-export type OpenFailure = "missing" | "unreadable" | "unknown";
+export type OpenFailure = "missing" | "unreadable" | "notMedia" | "unknown";
 
 /**
- * Which of the two failures worth telling apart this is.
+ * Which of the failures worth telling apart this is.
  *
  * Rust prints the Windows error code into the message verbatim ("(os error 2)"),
  * and that number is the same whichever language the OS ships in, so it beats
@@ -202,6 +189,8 @@ export function classifyFailure(error: unknown): OpenFailure {
   if (/os error (2|3)\b/.test(message) || /\bnot found\b/i.test(message)) return "missing";
   // 5 is access denied, 32 is another program holding the file open.
   if (/os error (5|32)\b/.test(message)) return "unreadable";
+  // The host's own refusal of a file whose type the app does not take (`checked_media_path`).
+  if (/not a photo or a video/i.test(message)) return "notMedia";
   return "unknown";
 }
 

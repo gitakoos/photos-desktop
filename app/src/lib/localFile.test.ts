@@ -22,7 +22,16 @@
 
 
 import { describe, it, expect } from "vitest";
-import { deletePrompt, isCancelled, isNameTaken, untilNameFree } from "./localFile";
+import {
+  canUpload,
+  classifyFailure,
+  deletePrompt,
+  isCancelled,
+  isNameTaken,
+  looksLikeVideo,
+  needsDecode,
+  untilNameFree,
+} from "./localFile";
 import { en } from "./locales/en";
 import { hu } from "./locales/hu";
 import { de } from "./locales/de";
@@ -36,6 +45,32 @@ import { sk } from "./locales/sk";
 import { sl } from "./locales/sl";
 
 const locales = { en, hu, de, cs, es, fr, it: itLocale, nl, pl, sk, sl };
+
+describe("what a file opened from the disk is", () => {
+  it("sends every still the engine cannot draw to the host", () => {
+    expect(needsDecode("C:\\a\\IMG_1.HIF")).toBe(true);
+    expect(needsDecode("scan.jxl")).toBe(true);
+    expect(needsDecode("DSC_1.NEF")).toBe(true);
+    expect(needsDecode("IMG_1.cr3")).toBe(true);
+    expect(needsDecode("paint.bmp")).toBe(false);
+    expect(needsDecode("a.jpg")).toBe(false);
+  });
+
+  it("knows every video type the upload takes", () => {
+    expect(looksLikeVideo("old.wmv")).toBe(true);
+    expect(looksLikeVideo("cam.MTS")).toBe(true);
+    expect(looksLikeVideo("film.ogv")).toBe(true);
+    expect(looksLikeVideo("a.jxl")).toBe(false);
+  });
+
+  it("offers the upload for every type in the table and nothing else", () => {
+    expect(canUpload("IMG_1.hif")).toBe(true);
+    expect(canUpload("B0001.3fr")).toBe(true);
+    expect(canUpload("clip.m2ts")).toBe(true);
+    expect(canUpload("notes.txt")).toBe(false);
+    expect(canUpload("logo.svg")).toBe(false);
+  });
+});
 
 describe("deletePrompt", () => {
   it("asks the platform's own question while the host can trash the file or has not said", () => {
@@ -94,12 +129,24 @@ describe("saving an edited copy where the save dialog asks", () => {
   it("has its wording in all 11 languages", () => {
     const keys = [
       "editor.saveCopyWhereLinux",
-      "editor.saveSheet.copyComputerPickSubLinux",
-      "videoEditor.saveComputerPickLinux",
       "editor.nameTakenLinux",
     ];
     for (const [code, table] of Object.entries(locales)) {
       for (const key of keys) expect(table[key], `${code} ${key}`).toBeTruthy();
     }
+  });
+});
+
+describe("why a file from the disk did not open", () => {
+  it("is not a photo or video when the host refused its type", () => {
+    expect(classifyFailure("that file is not a photo or a video")).toBe("notMedia");
+  });
+
+  it("is missing when Windows could not find it", () => {
+    expect(classifyFailure("open failed (os error 2)")).toBe("missing");
+  });
+
+  it("is unknown for any other failure", () => {
+    expect(classifyFailure("that file belongs to the app")).toBe("unknown");
   });
 });

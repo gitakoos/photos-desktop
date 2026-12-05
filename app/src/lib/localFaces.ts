@@ -38,6 +38,8 @@ export type FaceScanStatus = {
   drive: { savedAt: number | null; failed: boolean };
   /** The search index made here: photos with a vector, those that could not be read, and the library. */
   search: { indexed: number; unreadable: number; total: number } | null;
+  /** The photos the scan could not read: waiting for another try, and skipped. */
+  misses?: { waiting: number; skipped: number } | null;
   /** Set when another device deleted the face data everywhere and face recognition went off here. */
   offByWipe?: number | null;
   /** The speed picked (null for this PC's own), this PC's own, and the one the scan runs at now. */
@@ -124,8 +126,18 @@ export function inTimelineOrder(uids: string[], order: Map<string, number>): str
   return uids.filter((u) => order.has(u)).sort((a, b) => order.get(a)! - order.get(b)!);
 }
 
-/** The status line under the switch, as a key and its values; null when there is nothing to say. */
-export function statusLine(status: FaceScanStatus | null): { key: string; values?: Record<string, string | number> } | null {
+/**
+ * The status line under the switch, as a key and its values; null when there is nothing to say. A
+ * line with `count` takes the plural form for it, and `more` is said after it.
+ */
+export type StatusLine = {
+  key: string;
+  values?: Record<string, string | number>;
+  count?: number;
+  more?: { key: string; values: Record<string, string | number> };
+};
+
+export function statusLine(status: FaceScanStatus | null): StatusLine | null {
   if (!status) return null;
   switch (status.state) {
     case "off":
@@ -150,9 +162,37 @@ export function statusLine(status: FaceScanStatus | null): { key: string; values
       return { key: "faces.state.finding", values: { done: status.done, total: status.total } };
     case "paused":
       return { key: "faces.state.paused", values: { done: status.done, total: status.total } };
-    case "done":
+    case "done": {
+      // Photos still waiting for another try were not all looked at.
+      const waiting = status.misses?.waiting ?? 0;
+      if (waiting > 0) {
+        return {
+          key: "faces.state.doneWaiting",
+          count: waiting,
+          values: { done: status.done, total: status.total, waiting },
+          more: { key: "faces.state.facesFound", values: { faces: status.faces } },
+        };
+      }
       return { key: "faces.state.done", values: { total: status.total, faces: status.faces } };
+    }
     case "failed":
       return { key: "faces.state.failed" };
   }
+}
+
+/** The scan's causes that are about the connection rather than the file. */
+const CONNECTION_CAUSES = new Set(["network", "server", "timeout", "offline", "auth"]);
+/** The causes that say a video has no picture in it to read. */
+const NO_PICTURE_CAUSES = new Set(["metadata", "noPreview", "unavailable", "empty"]);
+
+/** The reason shown for a file the scan could not read, as a text key; a skipped one waits for no connection. */
+export function missReason(cause: string, video: boolean, state: "waiting" | "skipped"): string {
+  if (cause.startsWith("gaveUp:")) return missReason(cause.slice("gaveUp:".length), video, state);
+  const [tag, detail] = cause.split(":", 2);
+  if (CONNECTION_CAUSES.has(tag)) return state === "waiting" ? "scanMisses.reason.connection" : "scanMisses.reason.unreadable";
+  if (detail === "tooLarge") return "scanMisses.reason.tooLarge";
+  if (tag === "undecodable" || tag === "crypto" || cause === "noPreview:undecodable") return "scanMisses.reason.undecodable";
+  if (video && NO_PICTURE_CAUSES.has(tag)) return "scanMisses.reason.noPicture";
+  if (cause === "noPreview:noFrame") return "scanMisses.reason.undecodable";
+  return "scanMisses.reason.unreadable";
 }

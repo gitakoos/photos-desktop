@@ -54,8 +54,9 @@ modules:
   - name: ffmpeg
     buildsystem: simple
     build-commands:
-      # From the sources build-local.sh fetched into .ffmpeg-work, checked against their commits.
-      - PFP_FFMPEG_WORK="$PWD/.ffmpeg-work" bash ffmpeg/build.sh linux /app/bin/resources/ffmpeg
+      # From the sources build-local.sh fetched into .ffmpeg-work (ffmpeg, x264, zimg, the NVENC
+      # headers, libjxl and its submodules), checked against their commits.
+      - PFP_JOBS="${PFP_JOBS:-${FLATPAK_BUILDER_N_JOBS:-}}" PFP_FFMPEG_WORK="$PWD/.ffmpeg-work" bash ffmpeg/build.sh linux /app/bin/resources/ffmpeg
     sources:
       - type: dir
         path: ..

@@ -32,6 +32,9 @@
 
 import { open, type FileHandle } from "node:fs/promises";
 
+/** Anything box headers can be read from at an offset: an open file, or a file read in ranges. */
+export type BoxSource = { read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }> };
+
 // Seconds between the QuickTime epoch (1904-01-01) and the Unix epoch (1970-01-01).
 const EPOCH_1904_TO_1970 = 2_082_844_800;
 
@@ -66,7 +69,7 @@ export function parseMvhdCreationTime(body: Buffer): Date | null {
  * costs a handful of tiny reads even in a huge file.
  */
 export async function findBox(
-  fh: FileHandle,
+  fh: BoxSource,
   from: number,
   limit: number | null,
   type: string,

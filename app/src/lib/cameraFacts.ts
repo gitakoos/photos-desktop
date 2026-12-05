@@ -83,13 +83,13 @@ export function nodeDevice(extra: Record<string, unknown> | null | undefined): s
   return typeof device === "string" && device.trim() ? device.trim() : null;
 }
 
-/** Where the node says the photo was taken, or null. */
+/** Where the node says the photo was taken, or null (a 0,0 that a camera without a fix wrote is no place). */
 export function nodePlace(extra: Record<string, unknown> | null | undefined): { lat: number; lon: number } | null {
   const loc = (extra?.Location ?? extra?.location) as Record<string, unknown> | undefined;
   const lat = Number(loc?.Latitude ?? loc?.latitude);
   const lon = Number(loc?.Longitude ?? loc?.longitude);
   if (!loc || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-  if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) return null;
   return { lat, lon };
 }
 

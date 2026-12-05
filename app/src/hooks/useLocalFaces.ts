@@ -46,6 +46,8 @@ export function useLocalFaces(
   onOffElsewhere?: () => void,
   /** How fast the scan reads the library; null for the speed this PC starts at. */
   speed: ScanSpeed | null = null,
+  /** Copy text is on: beside the search index, the words in each photo are read too. */
+  text = false,
 ) {
   const offElsewhere = useRef(onOffElsewhere);
   offElsewhere.current = onOffElsewhere;
@@ -79,7 +81,7 @@ export function useLocalFaces(
 
   useEffect(() => {
     if (!ready) return;
-    void rpc<FaceScanStatus>("faceScanSetEnabled", { on: enabled, autoMerge, findMore, sync, index, speed }).then(
+    void rpc<FaceScanStatus>("faceScanSetEnabled", { on: enabled, autoMerge, findMore, sync, index, speed, text }).then(
       setStatus,
       () => {},
     );
@@ -88,7 +90,7 @@ export function useLocalFaces(
       held.current = null;
       setPeople(null);
     }
-  }, [enabled, ready, autoMerge, findMore, sync, index, speed]);
+  }, [enabled, ready, autoMerge, findMore, sync, index, speed, text]);
 
   useEffect(() => {
     if (!ready || !active) return;
@@ -103,7 +105,7 @@ export function useLocalFaces(
           next = await rpc<FaceScanStatus>("faceWipeSeen");
         } else if (next.state === "off") {
           // A sidecar that started over has forgotten it was asked.
-          next = await rpc<FaceScanStatus>("faceScanSetEnabled", { on: enabled, autoMerge, findMore, sync, index, speed });
+          next = await rpc<FaceScanStatus>("faceScanSetEnabled", { on: enabled, autoMerge, findMore, sync, index, speed, text });
         }
         if (!live) return;
         // The same answer again keeps the old object, so the views reading it do not draw again.
@@ -122,7 +124,7 @@ export function useLocalFaces(
       live = false;
       window.clearTimeout(timer);
     };
-  }, [enabled, active, ready, autoMerge, findMore, sync, index, speed, readPeople]);
+  }, [enabled, active, ready, autoMerge, findMore, sync, index, speed, text, readPeople]);
 
   /**
    * Runs one of the face calls, then reads the status and the people again. `then` sees the

@@ -48,6 +48,9 @@ pub(crate) enum Notice {
     /// `TrashKept` is.
     #[cfg_attr(windows, allow(dead_code))]
     ReadOnly,
+    /// A file put in that is not a photo or video, so nothing was uploaded for it. Its
+    /// line depends on the count, so it is worded by `notice_lines`, not `notice_text`.
+    NotMedia,
 }
 
 /// The notice's title and text, in the app's language: `{n}` is how many photos, `{album}`
@@ -61,6 +64,7 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
         Notice::Restored => 4,
         Notice::TrashKept => 5,
         Notice::ReadOnly => 6,
+        Notice::NotMedia => return ("", ""),
     };
     let table: [(&str, &str); 7] = match lang {
         "hu" => [
@@ -166,6 +170,49 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
     table[i]
 }
 
+/// The notice's title and text with the count and the album filled in, in the app's language.
+pub(crate) fn notice_lines(lang: &str, notice: &Notice, count: usize) -> (String, String) {
+    if *notice == Notice::NotMedia {
+        return (not_media_line(lang, count), String::new());
+    }
+    let (title, body) = notice_text(lang, notice);
+    let album = match notice {
+        Notice::LeftAlbum(a) | Notice::AlbumDeleted(a) => a.as_str(),
+        _ => "",
+    };
+    let fill = |s: &str| s.replace("{n}", &count.to_string()).replace("{album}", album);
+    (fill(title), fill(body))
+}
+
+/// "{n} files skipped: not a photo or video", word for word as the window and the phone say it,
+/// in the plural form the count takes in `lang`.
+pub(crate) fn not_media_line(lang: &str, n: usize) -> String {
+    let (one, two, few, many, other) = match lang {
+        "hu" => ("{n} fájl kihagyva: nem fotó vagy videó", "{n} fájl kihagyva: nem fotó vagy videó", "{n} fájl kihagyva: nem fotó vagy videó", "{n} fájl kihagyva: nem fotó vagy videó", "{n} fájl kihagyva: nem fotó vagy videó"),
+        "de" => ("{n} Datei übersprungen: kein Foto oder Video", "{n} Dateien übersprungen: kein Foto oder Video", "{n} Dateien übersprungen: kein Foto oder Video", "{n} Dateien übersprungen: kein Foto oder Video", "{n} Dateien übersprungen: kein Foto oder Video"),
+        "es" => ("{n} archivo omitido: no es una foto ni un vídeo", "{n} archivos omitidos: no son fotos ni vídeos", "{n} archivos omitidos: no son fotos ni vídeos", "{n} archivos omitidos: no son fotos ni vídeos", "{n} archivos omitidos: no son fotos ni vídeos"),
+        "fr" => ("{n} fichier ignoré : ce n’est pas une photo ou une vidéo", "{n} fichiers ignorés : ce ne sont pas des photos ou des vidéos", "{n} fichiers ignorés : ce ne sont pas des photos ou des vidéos", "{n} fichiers ignorés : ce ne sont pas des photos ou des vidéos", "{n} fichiers ignorés : ce ne sont pas des photos ou des vidéos"),
+        "it" => ("{n} file saltato: non è una foto o un video", "{n} file saltati: non sono foto o video", "{n} file saltati: non sono foto o video", "{n} file saltati: non sono foto o video", "{n} file saltati: non sono foto o video"),
+        "nl" => ("{n} bestand overgeslagen: geen foto of video", "{n} bestanden overgeslagen: geen foto of video", "{n} bestanden overgeslagen: geen foto of video", "{n} bestanden overgeslagen: geen foto of video", "{n} bestanden overgeslagen: geen foto of video"),
+        "pl" => ("Pominięto {n} plik: to nie zdjęcie ani film", "Pominięto {n} pliku: to nie zdjęcia ani filmy", "Pominięto {n} pliki: to nie zdjęcia ani filmy", "Pominięto {n} plików: to nie zdjęcia ani filmy", "Pominięto {n} pliku: to nie zdjęcia ani filmy"),
+        "cs" => ("{n} soubor přeskočen: není to fotka ani video", "{n} souborů přeskočeno: nejsou to fotky ani videa", "{n} soubory přeskočeny: nejsou to fotky ani videa", "{n} souboru přeskočeno: nejsou to fotky ani videa", "{n} souborů přeskočeno: nejsou to fotky ani videa"),
+        "sk" => ("{n} súbor vynechaný: nie je to fotka ani video", "{n} súborov vynechaných: nie sú to fotky ani videá", "{n} súbory vynechané: nie sú to fotky ani videá", "{n} súboru vynechaného: nie sú to fotky ani videá", "{n} súborov vynechaných: nie sú to fotky ani videá"),
+        "sl" => ("{n} datoteka preskočena: ni fotografija ali video", "{n} datoteki preskočeni: nista fotografiji ali videa", "{n} datoteke preskočene: niso fotografije ali videi", "{n} datotek preskočenih: niso fotografije ali videi", "{n} datotek preskočenih: niso fotografije ali videi"),
+        _ => ("{n} file skipped: not a photo or video", "{n} files skipped: not a photo or video", "{n} files skipped: not a photo or video", "{n} files skipped: not a photo or video", "{n} files skipped: not a photo or video"),
+    };
+    let form = match (lang, n) {
+        (_, 1) => one,
+        ("sl", _) if n % 100 == 1 => one,
+        ("sl", _) if n % 100 == 2 => two,
+        ("sl", _) if matches!(n % 100, 3 | 4) => few,
+        ("cs" | "sk", 2..=4) => few,
+        ("pl", _) if matches!(n % 10, 2..=4) && !matches!(n % 100, 12..=14) => few,
+        ("pl", _) => many,
+        _ => other,
+    };
+    form.replace("{n}", &n.to_string())
+}
+
 /// The app's language on Windows: the one chosen in its settings, else the language
 /// Windows shows itself in, which is what the window picks too.
 #[cfg(windows)]
@@ -214,13 +261,8 @@ pub(crate) fn tell(app: &tauri::AppHandle, notice: Notice) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let count = pending().lock().unwrap().remove(&notice).unwrap_or(1);
-        let (title, body) = notice_text(&app_language(&app), &notice);
-        let album = match &notice {
-            Notice::LeftAlbum(a) | Notice::AlbumDeleted(a) => a.as_str(),
-            _ => "",
-        };
-        let fill = |s: &str| s.replace("{n}", &count.to_string()).replace("{album}", album);
-        if let Err(e) = toast(&fill(title), &fill(body)) {
+        let (title, body) = notice_lines(&app_language(&app), &notice, count);
+        if let Err(e) = toast(&title, &body) {
             crate::note(&app, &format!("[explorer] notification not shown: {e}"));
         }
     });
@@ -318,5 +360,38 @@ mod tests {
         }
         // An unknown language reads English.
         assert_eq!(notice_text("xx", &Notice::Trashed), notice_text("en", &Notice::Trashed));
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_photo_is_counted_in_one_line() {
+        assert_eq!(not_media_line("en", 1), "1 file skipped: not a photo or video");
+        assert_eq!(not_media_line("en", 3), "3 files skipped: not a photo or video");
+        assert_eq!(not_media_line("xx", 2), "2 files skipped: not a photo or video");
+        assert_eq!(not_media_line("hu", 2), "2 fájl kihagyva: nem fotó vagy videó");
+    }
+
+    #[test]
+    fn the_skipped_line_takes_each_language_s_plural_form() {
+        assert_eq!(not_media_line("cs", 3), "3 soubory přeskočeny: nejsou to fotky ani videa");
+        assert_eq!(not_media_line("cs", 5), "5 souborů přeskočeno: nejsou to fotky ani videa");
+        assert_eq!(not_media_line("pl", 22), "Pominięto 22 pliki: to nie zdjęcia ani filmy");
+        assert_eq!(not_media_line("pl", 12), "Pominięto 12 plików: to nie zdjęcia ani filmy");
+        assert_eq!(not_media_line("sl", 2), "2 datoteki preskočeni: nista fotografiji ali videa");
+        assert_eq!(not_media_line("sl", 101), "101 datoteka preskočena: ni fotografija ali video");
+        assert_eq!(not_media_line("sk", 4), "4 súbory vynechané: nie sú to fotky ani videá");
+    }
+
+    #[test]
+    fn the_skipped_notice_is_its_line_alone() {
+        assert_eq!(
+            notice_lines("en", &Notice::NotMedia, 2),
+            ("2 files skipped: not a photo or video".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn a_counted_notice_fills_its_count_and_album() {
+        let (title, _) = notice_lines("en", &Notice::LeftAlbum("Trip".into()), 3);
+        assert_eq!(title, "Removed from “Trip” (3)");
     }
 }

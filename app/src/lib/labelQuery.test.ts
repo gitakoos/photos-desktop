@@ -76,6 +76,11 @@ describe("the label keyword", () => {
     expect(parse("«a, b» labels")).toEqual({ rest: "«a, b»", name: null });
   });
 
+  it("stays file name text in a name: term", () => {
+    expect(parse("name:labels")).toBeNull();
+    expect(parse("name:IMG labels:x")).toEqual({ rest: "name:IMG", name: "x" });
+  });
+
   it("names nothing yet with an empty colon", () => {
     expect(parse("labels:")).toEqual({ rest: "", name: "" });
     expect(parse("címkék: ")).toEqual({ rest: "", name: "" });

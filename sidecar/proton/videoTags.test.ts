@@ -60,6 +60,15 @@ function udtaText(type: string, text: string): Buffer {
   return box(type, length, Buffer.from(text, "utf8"));
 }
 
+/** A 3GPP `loci` box: language, name, role, then longitude, latitude and altitude as 16.16 fixed point. */
+function loci(lat: number, lon: number, name: Buffer = Buffer.from("Home\0", "utf8")): Buffer {
+  const fixed = Buffer.alloc(12);
+  fixed.writeInt32BE(Math.round(lon * 65536), 0);
+  fixed.writeInt32BE(Math.round(lat * 65536), 4);
+  fixed.writeInt32BE(120 * 65536, 8);
+  return box("loci", u32(0), Buffer.from([0x15, 0xc7]), name, Buffer.from([0]), fixed, Buffer.from("earth\0\0", "latin1"));
+}
+
 function video(name: string, ...moovChildren: Buffer[]): string {
   const path = join(dir, name);
   const ftyp = box("ftyp", Buffer.from("qt  ", "latin1"), u32(0));
@@ -118,6 +127,29 @@ describe("readVideoTags", () => {
   it("reads an Android phone's place from udta", async () => {
     const path = video("android.mp4", box("udta", udtaText("©xyz", "-33.8568+151.2153/")));
     expect(await readVideoTags(path)).toEqual({ latitude: -33.8568, longitude: 151.2153 });
+  });
+
+  it("reads a 3GPP location box in udta", async () => {
+    const tags = await readVideoTags(video("loci.3gp", box("udta", loci(47.4979, 19.0402))));
+    expect(tags.latitude).toBeCloseTo(47.4979, 4);
+    expect(tags.longitude).toBeCloseTo(19.0402, 4);
+  });
+
+  it("reads a location box whose name is in UTF-16, and one west and south", async () => {
+    const name = Buffer.from([0xfe, 0xff, 0, 0x48, 0, 0x69, 0, 0]);
+    const tags = await readVideoTags(video("loci16.mp4", box("udta", loci(-33.8568, -70.6693, name))));
+    expect(tags.latitude).toBeCloseTo(-33.8568, 4);
+    expect(tags.longitude).toBeCloseTo(-70.6693, 4);
+  });
+
+  it("takes the text place over the location box when both are there", async () => {
+    const tags = await readVideoTags(video("both.mp4", box("udta", loci(10, 20), udtaText("©xyz", "+01.0000+002.0000/"))));
+    expect(tags.latitude).toBe(1);
+  });
+
+  it("says nothing of a location box cut short", async () => {
+    const short = box("loci", u32(0), Buffer.from([0x15, 0xc7]), Buffer.from("Home\0", "utf8"), Buffer.from([0, 1, 2]));
+    expect((await readVideoTags(video("short.mp4", box("udta", short)))).latitude).toBeUndefined();
   });
 
   it("reads a camera's make and model from udta", async () => {

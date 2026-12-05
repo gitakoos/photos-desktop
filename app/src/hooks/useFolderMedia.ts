@@ -134,6 +134,12 @@ export function requestThumbnail(path: string, cb: (url: string | null) => void)
 /** Windows does not distinguish two paths by case, so neither may this. */
 const samePath = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
+/** Drops a file's kept picture, so the next ask reads the file again. */
+export function forgetThumbnail(path: string): void {
+  for (const key of [...cache.keys()]) if (samePath(key, path)) cache.delete(key);
+}
+
+
 export type FolderMedia = {
   /** Absent until the first listing lands, and for a folder holding only this file. */
   list: ViewerList | null;
@@ -149,7 +155,7 @@ export type FolderMedia = {
  * driven from here rather than from the path, so an arrow press is an index change and
  * a page lookup, and never another listing.
  */
-export function useFolderMedia(anchor: string, onPick: (path: string) => void): FolderMedia {
+export function useFolderMedia(anchor: string, onPick: (path: string) => void, rewritten = 0): FolderMedia {
   const [dir, setDir] = useState("");
   const [total, setTotal] = useState(0);
   const [index, setIndex] = useState(-1);
@@ -253,9 +259,16 @@ export function useFolderMedia(anchor: string, onPick: (path: string) => void): 
     [dir, filled],
   );
 
+  // A new identity each time a file in the folder is written over, so the tiles ask again.
+  const thumb = useCallback(
+    (key: string, cb: (url: string | null) => void) => requestThumbnail(key, cb),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rewritten],
+  );
+
   const list = useMemo<ViewerList | null>(
-    () => (total > 1 ? { count: total, index, at, thumb: requestThumbnail, go } : null),
-    [total, index, at, go],
+    () => (total > 1 ? { count: total, index, at, thumb, go } : null),
+    [total, index, at, thumb, go],
   );
 
   return {

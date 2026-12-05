@@ -27,12 +27,14 @@ import { CloseIcon } from "./icons";
 import { FILTER_LEAVE_MS, LabelPage } from "./FilterPanel";
 import { SearchField } from "./TopStrip";
 import { useT } from "../lib/i18n";
-import { locale } from "../lib/format";
+import { monthYearLabel } from "../lib/scrollPills";
 import { useLabelKeywords, useLabelSearch } from "../hooks/useLabelSearch";
 import { useLeaving } from "../hooks/useLeaving";
+import { useNamePills } from "../hooks/useNamePills";
 import { NO_LABELS, applyLabels, withLabels, type LabelFilter } from "../lib/labelFilter";
 import type { LabelUsage } from "../lib/labelQuery";
-import { alternatives, matchesAlternatives } from "../lib/searchQuery";
+import { alternatives, matchesAlternatives, matchesNamePills, quotedPhrases } from "../lib/searchQuery";
+import { usePhotoText } from "../hooks/usePhotoText";
 import "../styles/AlbumAddPhotos.css";
 
 /** A timeline photo offered for adding: the uid, when it was taken (for the month
@@ -43,6 +45,12 @@ type Candidate = { uid: string; captureTime: number; tags?: number[] };
 export type PickerSearch = {
   /** A photo's folded texts: its name and type once indexed, and its people and labels unless `namesOff`. */
   fieldsOf: (uid: string, namesOff: boolean) => (string | undefined)[];
+  /** A photo's folded file name once indexed, the only text a `name:` term is matched against. */
+  nameOf: (uid: string) => string | undefined;
+  /** What a quoted term also reaches in a photo: its year, month, kind and categories. */
+  describedOf: (uid: string) => string | undefined;
+  /** The words read in each photo are kept, so a quoted term is looked for in them too. */
+  textOn: boolean;
   /** The labels with photos, most used first. */
   labels: LabelUsage[];
   /** Every label's name by its key. */
@@ -56,12 +64,6 @@ export type PickerSearch = {
 function monthKey(ts: number): string {
   const d = new Date(ts);
   return `${d.getFullYear()}-${d.getMonth()}`;
-}
-function monthLabel(ts: number): string {
-  return new Date(ts).toLocaleDateString(locale, {
-    month: "long",
-    year: "numeric",
-  });
 }
 
 /**
@@ -136,14 +138,19 @@ export function AlbumAddPhotos({
     },
   });
   const typing = labelSearch.typing;
+  const [namePillTexts, setNamePillTexts] = useState<string[]>([]);
+  const namePills = useNamePills({ query, setQuery, pills: namePillTexts, setPills: setNamePillTexts, off: typing !== null });
+  const namePillsFolded = namePills.folded;
   const text = typing ? typing.rest : query;
   const alts = useMemo(() => alternatives(text), [text]);
+  const phrases = useMemo(() => quotedPhrases(alts), [alts]);
+  const inText = usePhotoText(phrases, !!search?.textOn && phrases.length > 0);
   const namesOff = labelFilter.keys.length > 0 || typing !== null;
 
   const onActive = search?.onActive;
   useEffect(() => {
-    onActive?.(focused || query.trim() !== "");
-  }, [onActive, focused, query]);
+    onActive?.(focused || query.trim() !== "" || namePillTexts.length > 0);
+  }, [onActive, focused, query, namePillTexts]);
   useEffect(() => () => onActive?.(false), [onActive]);
 
   // Escape steps back: the Labels page first, then the typed text, then the picker itself.
@@ -161,12 +168,25 @@ export function AlbumAddPhotos({
   }, [onClose, labelsAt, query]);
 
   const fieldsOf = search?.fieldsOf;
+  const nameOf = search?.nameOf;
+  const describedOf = search?.describedOf;
   const labelsOfPhoto = search?.labelsOfPhoto;
   const shown = useMemo(() => {
     let list = labelsOfPhoto ? applyLabels(candidates, labelFilter, labelsOfPhoto) : candidates;
-    if (fieldsOf && alts.length > 0) list = list.filter((c) => matchesAlternatives(alts, fieldsOf(c.uid, namesOff)));
+    if (nameOf && namePillsFolded.length > 0) list = list.filter((c) => matchesNamePills(nameOf(c.uid), namePillsFolded));
+    if (fieldsOf && alts.length > 0) {
+      const quoted = phrases.length > 0;
+      list = list.filter((c) =>
+        matchesAlternatives(
+          alts,
+          fieldsOf(c.uid, namesOff),
+          quoted && !namesOff ? { fields: [describedOf?.(c.uid)], inText: (phrase) => inText(phrase, c.uid) } : undefined,
+          nameOf?.(c.uid),
+        ),
+      );
+    }
     return list;
-  }, [candidates, labelFilter, labelsOfPhoto, fieldsOf, alts, namesOff]);
+  }, [candidates, labelFilter, labelsOfPhoto, fieldsOf, nameOf, namePillsFolded, describedOf, alts, phrases, inText, namesOff]);
 
   const sections = useMemo(() => {
     const map = new Map<string, { label: string; items: Candidate[] }>();
@@ -174,7 +194,7 @@ export function AlbumAddPhotos({
       const k = monthKey(it.captureTime);
       let s = map.get(k);
       if (!s) {
-        s = { label: monthLabel(it.captureTime), items: [] };
+        s = { label: monthYearLabel(it.captureTime), items: [] };
         map.set(k, s);
       }
       s.items.push(it);
@@ -206,9 +226,12 @@ export function AlbumAddPhotos({
               className="ap-search"
               query={query}
               onQuery={setQuery}
-              pills={labelSearch.pills}
-              onClearAll={() => setQuery("")}
-              clearable={query !== ""}
+              pills={[...namePills.pills, ...labelSearch.pills]}
+              onClearAll={() => {
+                setQuery("");
+                setNamePillTexts([]);
+              }}
+              clearable={query !== "" || namePillTexts.length > 0}
               suggestions={[]}
               labelChips={labelSearch.chips}
               placeholder={t("search.pickerHint")}
@@ -249,7 +272,7 @@ export function AlbumAddPhotos({
 
         {labelsShown.value && labels.length > 0 && (
           <div
-            className={`fp ap-labels${labelsShown.leaving ? " closing" : ""}`}
+            className={`cm fp ap-labels${labelsShown.leaving ? " closing" : ""}`}
             style={labelsShown.value}
             role="dialog"
             aria-label={t("library.labels")}

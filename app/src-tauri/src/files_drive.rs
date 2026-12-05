@@ -61,7 +61,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::notices::{notice_text, Notice};
+use crate::notices::{notice_lines, Notice};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 /// The sidebar entry's name, and the mark that tells our bookmark from the user's own.
@@ -74,13 +74,12 @@ const PREFS_FILE: &str = "files-drive.json";
 const DROP_DIR: &str = "pfp-drop";
 const HYDRATE_DIR: &str = "pfp-hyd";
 
-/// What the sidecar uploads: its `IMAGE_TYPES` and `VIDEO_TYPES`. Anything else dropped
-/// in is refused up front, where the file manager can say so, rather than accepted and
-/// then silently skipped by the upload.
-const UPLOADABLE: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "avif", "tif", "tiff", "heic", "heif", "dng", "mp4",
-    "mov", "m4v", "webm", "mkv", "3gp",
-];
+/// Whether the sidecar uploads a file of this name (file_types.rs). Anything else dropped in is
+/// refused up front, where the file manager can say so, rather than accepted and then silently
+/// skipped by the upload.
+fn uploadable(name: &str) -> bool {
+    crate::file_types::is_upload_extension(&crate::local_file::extension_of(name))
+}
 
 /// A listing older than this is rebuilt in the background when the file manager next
 /// looks, which is what picks up changes made on other devices.
@@ -2593,7 +2592,8 @@ fn put(d: &Arc<Drive>, request: &mut Request, segs: &[String]) -> Answer {
     if name.starts_with('.') || !valid_name(name) {
         return text(403, "Not a photo or a video");
     }
-    if !UPLOADABLE.contains(&crate::local_file::extension_of(name).as_str()) {
+    if !uploadable(name) {
+        tell(d, Notice::NotMedia);
         return text(415, "Only photos and videos can be uploaded to Proton Photos");
     }
 
@@ -2618,6 +2618,12 @@ fn put(d: &Arc<Drive>, request: &mut Request, segs: &[String]) -> Answer {
             };
         }
     };
+    // A .ts or .mts name is also TypeScript's: only its content tells, so it is read once here.
+    if !crate::file_types::is_media_file(&path, &crate::local_file::extension_of(name)) {
+        let _ = std::fs::remove_dir_all(&folder);
+        tell(d, Notice::NotMedia);
+        return text(415, "Only photos and videos can be uploaded to Proton Photos");
+    }
     d.staged.lock().unwrap().push(Staged {
         dir: key_of(parent),
         name: name.clone(),
@@ -2706,7 +2712,7 @@ fn leftover(folder: &Path) -> Leftover {
         .unwrap_or_default();
     let staged = files.into_iter().find(|p| {
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        !name.starts_with('.') && p.is_file() && UPLOADABLE.contains(&crate::local_file::extension_of(&name).as_str())
+        !name.starts_with('.') && p.is_file() && uploadable(&name)
     });
     let Some(path) = staged else { return Leftover::CutShort };
     let size = path.metadata().map(|m| m.len()).unwrap_or(0);
@@ -3273,13 +3279,8 @@ fn tell(d: &Drive, notice: Notice) {
         std::thread::sleep(Duration::from_secs(2));
         let Some(d) = drive() else { return };
         let count = d.notices.lock().unwrap().remove(&notice).unwrap_or(1);
-        let (title, body) = notice_text(&app_language(&d.app), &notice);
-        let album = match &notice {
-            Notice::LeftAlbum(a) | Notice::AlbumDeleted(a) => a.as_str(),
-            _ => "",
-        };
-        let fill = |s: &str| s.replace("{n}", &count.to_string()).replace("{album}", album);
-        send_notification(&fill(title), &fill(body));
+        let (title, body) = notice_lines(&app_language(&d.app), &notice, count);
+        send_notification(&title, &body);
     });
 }
 
@@ -3533,6 +3534,7 @@ pub fn reap(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_path::TestPath;
 
     #[test]
     fn a_peer_is_found_by_its_ports_and_answers_with_its_uid() {
@@ -4163,8 +4165,8 @@ mod tests {
         assert!(NameBook::from_stored(&book.to_stored().unwrap(), "me").is_some());
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pfp-drive-test-{name}-{}", std::process::id()));
+    fn scratch(name: &str) -> TestPath {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-drive-test-{name}-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -4190,9 +4192,6 @@ mod tests {
 
         let empty = scratch("empty");
         assert_eq!(stage_body(&empty, "c.jpg", &mut &[][..], None, None), Err(Staging::Empty));
-        for d in [dir, short, empty] {
-            let _ = std::fs::remove_dir_all(d);
-        }
     }
 
     #[test]
@@ -4213,9 +4212,6 @@ mod tests {
         std::fs::write(older.join("e.jpg"), b"1234").unwrap();
         std::fs::write(older.join(ALBUM_NOTE), "album").unwrap();
         assert_eq!(leftover(&older), Leftover::Whole(older.join("e.jpg")));
-        for d in [cut, damaged, older] {
-            let _ = std::fs::remove_dir_all(d);
-        }
     }
 
     #[test]
@@ -4255,6 +4251,5 @@ mod tests {
         assert_eq!(std::fs::read(&kept).unwrap(), b"photo");
         assert!(!other.join(KEPT_NOTE).exists());
         assert_eq!(std::fs::read_dir(cache.join(ORIGINALS_DIR)).unwrap().count(), 0);
-        let _ = std::fs::remove_dir_all(&cache);
     }
 }

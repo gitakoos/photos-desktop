@@ -33,10 +33,11 @@ import {
   type WheelEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { rpc } from "../lib/rpc";
+import { useFollowOpenPhoto } from "../lib/viewerFollow";
 import { refreshSharedBackup } from "../lib/backupRefresh";
+import { PlaceRetries } from "../lib/placeRetries";
 import { timelineReadOnReturn } from "../lib/timelineRefresh";
 import { formatBytes, locale } from "../lib/format";
 import { downloadMessage, downloadPhotos, type SaveProgress } from "../lib/download";
@@ -60,28 +61,41 @@ import {
   type AlbumPhotoOrder,
   type AlbumSort,
 } from "../lib/albumView";
-import { CalendarView, type CalendarMonth } from "../components/CalendarView";
+import { CalendarLayoutSwitch, CalendarView, type CalendarMonth } from "../components/CalendarView";
+import { readCalendarLayout } from "../lib/calendarScroll";
+import { monthYearLabel } from "../lib/scrollPills";
+import { albumAddMessage } from "../lib/albumAdd";
+import { shownAlbums } from "../lib/albumSearch";
 import { Shared, type Invitation, type SharedItem, type Tab } from "./Shared";
 import { Trash } from "./Trash";
 import { Duplicates } from "./Duplicates";
 import { FixDates } from "./FixDates";
 import { Hidden, type HiddenAccess } from "./Hidden";
 import { useHidden } from "../hooks/useHidden";
+import { MyFiles, type MyFilesFocus } from "./MyFiles";
+import { Computers } from "./Computers";
+import { myFilesApi } from "../lib/myFilesApi";
+import { readTrashPrefs } from "../lib/trashView";
+import { myFilesOffered, OFFLINE_FOLDER, SHARED_BY_ME, searchGoesOn, stripUploadTarget, type MyFilesHit, type MyFilesPlace, type MyFilesUploadInto } from "../lib/myFiles";
 import { useAlbumOrder } from "../hooks/useAlbumOrder";
 import {
   CallMadeIcon,
   CallMergeIcon,
   CalendarViewIcon,
   CallReceivedIcon,
+  CheckIcon,
   ChevronLeftIcon,
   CloseIcon,
   CollectionsIcon,
+  ComputerIcon,
   ContentCopyIcon,
   DownloadIcon,
   FaceIcon,
   FolderOpenIcon,
   UploadArrowIcon,
+  FileIcon,
   FilterIcon,
+  FolderIcon,
   HeartIcon,
   LabelIcon,
   ListIcon,
@@ -95,6 +109,8 @@ import {
   NavSharedIcon,
   NavTrashIcon,
   OfflinePinIcon,
+  OpenInNewIcon,
+  RefreshIcon,
   PencilIcon,
   PlusIcon,
   SearchIcon,
@@ -103,6 +119,7 @@ import {
   TrashIcon,
   VisibilityIcon,
   VisibilityOffIcon,
+  PrivacyTipIcon,
 } from "../components/icons";
 import {
   ArrowDownIcon,
@@ -125,7 +142,7 @@ import {
   TextIcon,
 } from "../components/icons";
 import { dateLabel, inDate, type DateQuery } from "../lib/dateQuery";
-import { MEDIA_EXTENSIONS, Upload } from "../components/Upload";
+import { pickForUpload, Upload } from "../components/Upload";
 import {
   CollectionPage,
   EntryGrid,
@@ -146,6 +163,7 @@ import { LabelPicker } from "../components/LabelPicker";
 import { PhotoLabels } from "../components/PhotoLabels";
 import { useLocalLabels } from "../hooks/useLocalLabels";
 import { useLabelKeywords, useLabelSearch } from "../hooks/useLabelSearch";
+import { useNamePills } from "../hooks/useNamePills";
 import { useLeaving } from "../hooks/useLeaving";
 import { NO_LABELS, labelIndex, labelUsage, matchesLabels, pruneLabels, type LabelFilter } from "../lib/labelFilter";
 import { labelKey } from "../lib/labels";
@@ -153,20 +171,33 @@ import {
   FIELD,
   alternatives,
   dateAtEnd,
+  describedText,
   foldText,
-  hasQuote,
+  isExact,
   matchesAlternatives,
+  matchesNamePills,
   metaText,
+  monthNames,
+  nameOfMetaText,
   pillText,
+  quotedPhrases,
   restAfterPill,
   resultsTitle,
   stripped,
+  withoutNameTerms,
 } from "../lib/searchQuery";
 import { indexNames, unsettledUids, type IndexedName } from "../lib/nameIndex";
 import { coalesced } from "../lib/coalesced";
 import { Lightbox } from "../components/Lightbox";
 import { Confirm } from "../components/Confirm";
 import { ContextMenu, type MenuAction, type MenuAt } from "../components/ContextMenu";
+import { photoMenu as photoMenuRows } from "../lib/photoMenu";
+import { offeredFor, photoRowsFor } from "../lib/hiddenActions";
+import { narrowByFilter, orderTimeline } from "../lib/timelineView";
+import { contextTarget, fromKeyboard, keyboardTarget, menuPoint } from "../lib/contextTarget";
+import { menuOf } from "../lib/menuGroups";
+import { backgroundMenuItems, type BackgroundItem } from "../lib/backgroundMenu";
+import { startView } from "../lib/startPage";
 import { AlbumPicker, AlbumPhotoLossDialog, NameDialog } from "../components/AlbumDialogs";
 import { ShareDialog } from "../components/ShareDialog";
 import { FILTER_LEAVE_MS, FilterPanel, type FilterPage, type MediaType } from "../components/FilterPanel";
@@ -176,12 +207,15 @@ import {
   cachedThumbnail,
   connectThumbServer,
   disconnectThumbServer,
+  previewsKept,
   thumbUrl,
 } from "../lib/thumbStore";
 import { useThumbnails } from "../hooks/useThumbnails";
 import { DebugHud } from "../components/DebugHud";
 import { Marquee, SelectionBar, useSelection } from "../hooks/useSelection";
 import { useLocalFaces } from "../hooks/useLocalFaces";
+import { usePhotoText } from "../hooks/usePhotoText";
+import { useComputerSyncNotice } from "../hooks/useComputerSync";
 import { driveReadKinds, migrateSettings, peopleOnOffer, searchFromCopiesOnly, searchOnOffer } from "../lib/driveModel";
 import { inTimelineOrder, isScanSpeed, scanBusy, statusLine, type PersonView } from "../lib/localFaces";
 import { PersonActions, PersonPicker } from "../components/PersonActions";
@@ -191,7 +225,7 @@ import { PlaceEditPanel } from "../components/PlaceEditPanel";
 import { MetaEditPanel, type MetaKind } from "../components/MetaEditPanel";
 import { GifMaker } from "../components/GifMaker";
 import { Collage } from "../components/Collage";
-import { canSelectForCollage } from "../lib/collageLayout";
+import { collageSelection } from "../lib/collageLayout";
 import { photoSpanLabel } from "../lib/albumSpan";
 import type { DateEditMode, DateEditStatus } from "../lib/dateEdit";
 import type { CompressStatus } from "../lib/compression";
@@ -200,14 +234,15 @@ import { useWarmViews } from "../hooks/useWarmViews";
 import { CATEGORIES, isVideo, TAG, withFavorite } from "../lib/tags";
 import { cachedMediaType } from "../lib/mediaTypes";
 import { useUploads } from "../hooks/useUploads";
-import { LANGS, useLang, useT } from "../lib/i18n";
+import { LANGS, useLang, useT, useTn } from "../lib/i18n";
 import { applyValues, changedValues, chosenValues, type AppliedValue } from "../lib/settingsSyncMap";
-import { isMac, isWindows } from "../lib/platform";
+import { isWindows } from "../lib/platform";
 import { onThisDay, seasons } from "../lib/memories";
 import { matchTheme, pillsByItself, themeEntries, themeNameKey, themePhotos, THEME_ROW_LIMIT, type ThemesReply } from "../lib/themes";
 import { dropPreview, prefetchAfter } from "../lib/previewStore";
 import { unwarmedBatches, warmWholeBatch } from "../lib/warmBatches";
 import { forgetNames } from "../lib/photoNames";
+import { useAppToast } from "../lib/appToast";
 import "../styles/Photos.css";
 
 /** Each category's mark in the filter menu, where there is one to draw. */
@@ -229,7 +264,12 @@ type TimelineItem = { uid: string; captureTime: number; tags: number[] };
 const PLACES_BATCH = 2000;
 type NodeMeta = { name: string; mediaType: string | null };
 const NO_ENTRIES: LibraryEntry[] = [];
-type View = "photos" | "albums" | "shared" | "trash";
+/** What an action works on: the standing selection, or items a menu was opened on outside it. */
+type Acting = string[] | "selection";
+type View = "photos" | "albums" | "shared" | "trash" | "myfiles" | "computers";
+/** The most names one My files search lists, and the most photos the search beside it lists. */
+const MY_FILES_HITS = 50;
+const PHOTO_HITS = 8;
 
 /**
  * What to tell the viewer a photo is, and only when it is actually known.
@@ -277,6 +317,8 @@ const DRIVE_REFRESH_ON_FOCUS_MS = 5 * 60 * 1000;
 /** A search by what a photo shows waits for this much typed, and for the typing to settle. */
 const SEMANTIC_MIN_CHARS = 3;
 const SEMANTIC_SETTLE_MS = 350;
+/** How often the search text model is asked for again while a metered connection holds it back. */
+const TEXT_MODEL_RETRY_MS = 60 * 1000;
 /** How often the themes are asked again while the classification is still catching up. */
 const THEMES_POLL_MS = 2500;
 const WHEEL_STEP_MS = 140;
@@ -297,12 +339,6 @@ const ALBUM_SORTS: { key: AlbumSort; labelKey: string }[] = [
 function monthKey(ts: number): string {
   const d = new Date(ts);
   return `${d.getFullYear()}-${d.getMonth()}`;
-}
-function monthLabel(ts: number): string {
-  return new Date(ts).toLocaleDateString(locale, {
-    month: "long",
-    year: "numeric",
-  });
 }
 
 /** The open album's date for the masthead, in the reader's locale. Proton times can
@@ -369,6 +405,7 @@ export function Photos({
   onSignOut: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const [allItems, setItems] = useState<TimelineItem[]>([]);
   // What is hidden stays out of every list below; only the Hidden page reads `allItems`.
   const hidden = useHidden(true);
@@ -427,8 +464,6 @@ export function Photos({
     back: LibraryPageKind | "albums";
     /** A person found on this computer, whose name and photos the page can change. */
     personId?: string;
-    /** Hidden photos shown too: a look into the Hidden page. */
-    includeHidden?: boolean;
     /** The Offline page, which also shows the photos of albums kept offline. */
     offline?: boolean;
     /** The Favorites page: whatever carries the heart now, so un-favouriting takes it off. */
@@ -461,11 +496,21 @@ export function Photos({
     setSettingsPage(page);
     setSettingsOpen(true);
   };
-  const openUpload = () => {
+  /** The My files folder the open Upload page uploads into; null for Photos. */
+  const [uploadInto, setUploadInto] = useState<MyFilesUploadInto | null>(null);
+  const openUpload = (into: MyFilesUploadInto | null = null) => {
     setSettingsOpen(false);
+    setUploadInto(into);
     setUploadOpen(true);
   };
+  const myFilesUpload = useRef<MyFilesUploadInto | null>(null);
+  const claimMyFilesUpload = useCallback((to: MyFilesUploadInto | null) => {
+    myFilesUpload.current = to;
+  }, []);
+  const stripUpload = () => openUpload(stripUploadTarget(view, !!myFilesUpload.current) === "myFiles" ? myFilesUpload.current : null);
   const goToView = (next: View) => {
+    // The strip's search reads as My files' own search on that page, so it starts empty either way.
+    if ((next === "myfiles") !== (view === "myfiles")) setQuery("");
     setUploadOpen(false);
     setSettingsOpen(false);
     setLibraryPage(null);
@@ -509,9 +554,7 @@ export function Photos({
     try {
       await hidden.set("photos", uids, hide);
       setToast(
-        t(hide ? (uids.length === 1 ? "hidden.hiddenToast.one" : "hidden.hiddenToast.other") : "hidden.shownToast", {
-          count: uids.length,
-        }),
+        hide ? tn("hidden.hiddenToast", uids.length) : t("hidden.shownToast"),
       );
     } catch (e) {
       setToast(String(e));
@@ -533,7 +576,6 @@ export function Photos({
     uids: Set<string>;
     back: LibraryPageKind | "albums";
     personId?: string;
-    includeHidden?: boolean;
     offline?: boolean;
     favorites?: boolean;
   }) => {
@@ -548,11 +590,14 @@ export function Photos({
   }, [view, loadInvitations]);
   // Lifted so the trash's count and its empty button can share the top bar row.
   const [trashCount, setTrashCount] = useState<number | null>(null);
+  /** How many of them the trash's filter shows; null while it loads. */
+  const [trashShown, setTrashShown] = useState<number | null>(null);
   /** What the Trash view lists: Empty trash destroys these and nothing trashed since. */
   const trashListed = useRef<string[]>([]);
-  const onTrashListed = useCallback((uids: string[] | null) => {
+  const onTrashListed = useCallback((uids: string[] | null, shown: number) => {
     trashListed.current = uids ?? [];
     setTrashCount(uids ? uids.length : null);
+    setTrashShown(uids ? shown : null);
   }, []);
   /** What the emptying under way is destroying, then what it destroyed and how many it could not. */
   const emptyingListed = useRef<string[]>([]);
@@ -566,12 +611,14 @@ export function Photos({
   const [trashReload, setTrashReload] = useState(0);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
 
-  const [confirmTrash, setConfirmTrash] = useState(false);
+  const [confirmTrash, setConfirmTrash] = useState<Acting | null>(null);
   /** Empty trash waiting for its confirm, with what the Trash view listed when it was asked. */
   const [confirmEmpty, setConfirmEmpty] = useState<string[] | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [saveProgress, setSaveProgress] = useState<SaveProgress | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  useAppToast(setToast);
+  useComputerSyncNotice();
   // Compress on Drive: the photos waiting for the confirm, and the run it started, followed while it lasts.
   const [compressAsk, setCompressAsk] = useState<string[] | null>(null);
   // The video the GIF maker is open for.
@@ -582,8 +629,18 @@ export function Photos({
   const [compressStatus, setCompressStatus] = useState<CompressStatus | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   // Escape belongs to the lightbox while it is open.
-  const sel = useSelection(scrollRef, lightboxIdx === null);
+  const sel = useSelection(
+    scrollRef,
+    lightboxIdx === null && view !== "myfiles" && view !== "computers",
+    () => setConfirmTrash("selection"),
+    (uid, at) => view === "photos" && setPhotoMenu({ ...at, target: uid }),
+  );
   const { selected } = sel;
+  const uidsOf = (acting: Acting) => (acting === "selection" ? [...selected] : acting);
+  /** Done with an action: the selection it acted on is let go; one item acted on alone leaves it as it was. */
+  const settle = (acting: Acting) => {
+    if (acting === "selection") sel.clear();
+  };
   // Whether one of the selection's actions is still working, so the bar can stand
   // down instead of taking a second click on work already in flight. The ref is what
   // actually bars it: the right-click menu offers the same actions and does not wait
@@ -606,6 +663,8 @@ export function Photos({
 
   const [searchFocused, setSearchFocused] = useState(false);
   const [query, setQuery] = useState("");
+  // The file-name terms the search turned into pills, as typed.
+  const [namePillTexts, setNamePillTexts] = useState<string[]>([]);
   const [meta, setMeta] = useState<Record<string, NodeMeta>>({});
   const [indexing, setIndexing] = useState(false);
   /** The photos the search index has asked about, so a run cut short picks up with the rest. */
@@ -616,7 +675,7 @@ export function Photos({
   const searchActive = searchFocused || query.trim().length > 0;
   // The album picker's own search reads the same index.
   const [pickerSearching, setPickerSearching] = useState(false);
-  const indexWanted = searchActive || pickerSearching;
+  const indexWanted = searchActive || pickerSearching || namePillTexts.length > 0;
 
   // Once the timeline has loaded (the sidecar is signed in), fill the Explorer
   // "Proton Photos" folder with cloud-photo placeholders. Once per session.
@@ -662,6 +721,7 @@ export function Photos({
   // `localUids` above, and a different place: these never reach the Explorer folder.
   // The sidecar owns the state, so this only watches it.
   const [offlineUids, setOfflineUids] = useState<Set<string>>(new Set());
+  const [myFilesTransfer, setMyFilesTransfer] = useState<ReactNode>(null);
   useEffect(() => watchOffline((s) => setOfflineUids(new Set(s.pinned))), []);
   // The photos of the albums kept offline, read when the Offline page opens: an album can hold
   // photos that are on no timeline, and they belong on that page too.
@@ -830,6 +890,8 @@ export function Photos({
   const [addPhotosOpen, setAddPhotosOpen] = useState(false);
   /** Where the open album's "Add photos" choice opens: from the library or from disk. */
   const [addPhotosAt, setAddPhotosAt] = useState<{ x: number; y: number } | null>(null);
+  /** Where a right-click on a page's empty space opened its menu. */
+  const [backgroundAt, setBackgroundAt] = useState<{ x: number; y: number } | null>(null);
   const [albumRenaming, setAlbumRenaming] = useState(false);
   // Which album the share dialog is for: the open one when the top bar asks, the
   // right-clicked one when the list or the sidebar does. One target serves all three.
@@ -837,7 +899,7 @@ export function Photos({
   const [albumConfirmDelete, setAlbumConfirmDelete] = useState(false);
   const [albumStranded, setAlbumStranded] = useState<number | null>(null);
   const [albumBusy, setAlbumBusy] = useState(false);
-  const [pickAlbum, setPickAlbum] = useState(false);
+  const [pickAlbum, setPickAlbum] = useState<Acting | null>(null);
   /** The photos the label picker is open for, by their Drive link ids. */
   const [pickLabels, setPickLabels] = useState<string[] | null>(null);
   // Creating an album from the sidebar's own "New album" affordance, which the grid
@@ -860,6 +922,12 @@ export function Photos({
   // a photo back in the timeline. Stable identity, so the upload poller is not
   // restarted on every render.
   const bumpReload = useCallback(() => setReloadKey((k) => k + 1), []);
+  const reloadHidden = hidden.reload;
+  // A hidden album deleted from the list leaves its photos hidden one by one.
+  const reloadWithHidden = useCallback(() => {
+    void reloadHidden();
+    bumpReload();
+  }, [reloadHidden, bumpReload]);
   // Reads the timeline again and nothing else (no album walk, no search index from the top): for
   // a photo changed on Drive from another device, which the sidecar hears from Drive's event feed.
   const [timelineKey, setTimelineKey] = useState(0);
@@ -890,6 +958,13 @@ export function Photos({
     };
   }, [bumpReload]);
   const uploads = useUploads(bumpReload);
+  // Drops onto the Upload page opened from My files go into that folder.
+  useEffect(() => {
+    if (!uploadOpen || !uploadInto) return;
+    uploads.divertDrops((paths) => void uploadInto.upload(paths));
+    return () => uploads.divertDrops(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uploadOpen, uploadInto]);
 
   // This window is only mounted while the account is unlocked, so the thumbnail server's
   // token is asked for here and let go on the way out, which is a lock or a sign-out.
@@ -902,22 +977,32 @@ export function Photos({
     };
   }, []);
 
-  /** Photos and videos picked from this computer, uploaded straight into `album`. */
-  async function uploadIntoAlbum(album: Album) {
-    const picked = await openDialog({
-      multiple: true,
-      filters: [{ name: t("upload.filterName"), extensions: MEDIA_EXTENSIONS }],
-    }).catch(() => null);
-    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
-    if (paths.length === 0) return;
+  /**
+   * Files or a folder picked from this computer and uploaded, into `album` when one is given, the
+   * way the Upload page's own buttons do. The page opens first, so a camera's copying shows there.
+   */
+  async function pickAndUpload(directory: boolean, album?: Album) {
+    const wasOpen = uploadOpen;
     openUpload();
-    await uploads.start(paths, { uid: album.uid, name: album.name });
+    try {
+      const paths = await pickForUpload(directory, t("upload.filterName"));
+      if (paths.length === 0) {
+        if (!wasOpen) setUploadOpen(false);
+        return;
+      }
+      await uploads.start(paths, album && { uid: album.uid, name: album.name });
+    } catch (e) {
+      setToast(String(e));
+    }
   }
+  const uploadIntoAlbum = (album: Album) => pickAndUpload(false, album);
+  /** Set while the album being named is to take files from this computer once it exists. */
+  const uploadIntoCreated = useRef(false);
 
   // Albums, Shared and the trash are mounted only while they are on screen, so
   // each arrival would start from nothing. Read them once the timeline has
   // settled, and only while the timeline is what is on screen.
-  const warm = useWarmViews(!loading && items.length > 0, view === "photos", reloadKey);
+  const warm = useWarmViews(!loading && items.length > 0, view === "photos", reloadKey, myFilesOffered(settings));
 
   // The tray "Sync now" button asks the open window to reload its data (timeline,
   // albums, account), like a manual refresh.
@@ -936,6 +1021,16 @@ export function Photos({
     };
   }, [bumpTimeline]);
 
+  // The sidecar made pictures of photos Drive keeps no preview of.
+  useEffect(() => {
+    const un = listen<unknown>("previews-kept", (e) => {
+      if (Array.isArray(e.payload)) previewsKept(e.payload.filter((uid): uid is string => typeof uid === "string"));
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, []);
+
   // A brief confirmation toast (download results) that clears itself.
   useEffect(() => {
     if (!toast) return;
@@ -951,6 +1046,9 @@ export function Photos({
   useEffect(() => {
     if (uploads.nothingFound) setToast(t("upload.nothingFound"));
   }, [uploads.nothingFound, t]);
+  useEffect(() => {
+    if (uploads.notMedia > 0) setToast(tn("upload.notMedia", uploads.notMedia));
+  }, [uploads.notMedia, tn]);
 
   // Account identity and Drive storage, for the avatar arc and the profile menu.
   useEffect(() => {
@@ -986,6 +1084,7 @@ export function Photos({
           }
           settingsRef.current = merged;
           setSettings(merged);
+          if (startView(merged) === "myfiles") setView("myfiles");
           applyTheme(merged.theme, merged.palette, merged.amoled);
           if (merged.whatsNewSeen !== WHATS_NEW_ID) setWhatsNewOpen(true);
         } else {
@@ -1368,6 +1467,7 @@ export function Photos({
     settings.localSearch,
     facesOffElsewhere,
     settings.scanSpeed,
+    settings.copyText,
   );
   // The labels kept on this computer: the phone's copies are put together with them on every read.
   const localLabels = useLocalLabels(settingsLoaded && settings.driveLabels);
@@ -1422,8 +1522,9 @@ export function Photos({
   }, [localEntries]);
 
   // People picked on the People page, the right-click menu over one, and what it asked for.
-  const [peopleSel, setPeopleSel] = useState<Set<string>>(new Set());
-  const peopleAnchor = useRef<string | null>(null);
+  const peopleOn = view === "albums" && libraryPage === "people";
+  const peopleSelection = useSelection(scrollRef, peopleOn && lightboxIdx === null);
+  const { selected: peopleSel, setSelected: setPeopleSel } = peopleSelection;
   const [peopleMenu, setPeopleMenu] = useState<{ x: number; y: number; entry: LibraryEntry } | null>(null);
   const [mergeFor, setMergeFor] = useState<LibraryEntry | null>(null);
   const [rejectPeople, setRejectPeople] = useState<string[] | null>(null);
@@ -1524,7 +1625,7 @@ export function Photos({
     setCompressAsk(null);
     try {
       await rpc("startCloudCompress", { uids });
-      sel.clear();
+      sel.settleAfter(uids);
       setCompressRun(true);
     } catch (e) {
       setToast(String(e));
@@ -1587,20 +1688,10 @@ export function Photos({
       return kept.length === sel.size ? sel : new Set(kept);
     });
   }, [allPeople]);
+  peopleSelection.order.current = peopleOn ? allPeople.map((e) => e.personId!) : [];
   const togglePerson = (entry: LibraryEntry, range: boolean) => {
-    const id = entry.personId!;
-    setPeopleSel((sel) => {
-      const next = new Set(sel);
-      const order = allPeople.map((e) => e.personId!);
-      const from = peopleAnchor.current ? order.indexOf(peopleAnchor.current) : -1;
-      if (range && from >= 0) {
-        const to = order.indexOf(id);
-        for (let i = Math.min(from, to); i <= Math.max(from, to); i++) next.add(order[i]);
-      } else if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-    peopleAnchor.current = id;
+    if (peopleSelection.wasDragging()) return;
+    peopleSelection.toggle(entry.personId!, { shiftKey: range });
   };
   /** Puts people together under the named one among them (the one in most photos first). */
   const mergeIntoOne = async (ids: string[]) => {
@@ -1628,22 +1719,17 @@ export function Photos({
   };
   const { lang } = useLang();
   const memoryEntries = useMemo(() => {
-    const plural = new Intl.PluralRules(lang);
     const entry = (name: string, uids: string[]): LibraryEntry => ({ name, uids, cover: uids[0] ?? null, box: null });
     return {
-      onThisDay: onThisDay(items).map(({ yearsAgo, uids }) => {
-        const key = `library.yearsAgo.${plural.select(yearsAgo)}`;
-        const label = t(key, { count: yearsAgo });
-        return entry(label === key ? t("library.yearsAgo.other", { count: yearsAgo }) : label, uids);
-      }),
+      onThisDay: onThisDay(items).map(({ yearsAgo, uids }) => entry(tn("library.yearsAgo", yearsAgo), uids)),
       seasons: seasons(items).map(({ season, year, uids }) => entry(`${t(`library.season.${season}`)} ${year}`, uids)),
     };
-  }, [items, lang, t]);
+  }, [items, t, tn]);
   const labelEntries = useMemo(
     () => toEntries(localLabels.labels.map((l) => ({ name: l.name, keys: l.keys, cover: null, box: null }))),
     [toEntries, localLabels.labels],
   );
-  const openLabelPicker = () => setPickLabels([...selected].map((uid) => uid.slice(uid.indexOf("~") + 1)));
+  const openLabelPicker = (acting: Acting = "selection") => setPickLabels(uidsOf(acting).map((uid) => uid.slice(uid.indexOf("~") + 1)));
   // The labels with photos, most used first, and each photo's labels: read live from the labels,
   // so a label put on or taken off a photo filters again at once.
   const labelsByUse = useMemo(() => labelUsage(labelEntries), [labelEntries]);
@@ -1686,10 +1772,18 @@ export function Photos({
     onMore: () => openFilter("labels"),
   });
   const labelTyping = labelSearch.typing;
+  const namePills = useNamePills({
+    query,
+    setQuery,
+    pills: namePillTexts,
+    setPills: setNamePillTexts,
+    off: labelTyping !== null,
+  });
+  const namePillsFolded = namePills.folded;
   // A label search finds exactly the labelled photos: no content, theme, name or album matches.
   const labelSearching = labelFilter.keys.length > 0 || labelTyping !== null;
-  // A quoted term asks for that exact text only, so neither content nor theme search runs.
-  const contentSearchOff = labelSearching || hasQuote(query);
+  // A quoted or `name:` term asks for that exact text only, so neither content nor theme search runs.
+  const contentSearchOff = labelSearching || isExact(query) || namePillTexts.length > 0;
   // A month and a year at the end of the strip's search ("2026 january", "jan 2026") are a
   // date, as on Android: the photos of that month, year, or month of every year. Never inside
   // quotes, nor in the label keyword's text.
@@ -1700,15 +1794,15 @@ export function Photos({
   // People picked into the search as pills: their photos only, every pill at once.
   const [namePins, setNamePins] = useState<{ name: string; uids: Set<string> }[]>([]);
   useEffect(() => {
-    if (!dateQ) return;
+    if (!dateQ || view === "myfiles") return;
     const id = setTimeout(() => {
       setDatePin({ year: dateQ.year, month: dateQ.month, rest: "" });
       setQuery(dateQ.rest);
     }, DATE_PILL_MS);
     return () => clearTimeout(id);
-  }, [dateQ]);
+  }, [dateQ, view]);
   const activeDate = dateQ ?? datePin;
-  const searching = query.trim() !== "" || datePin !== null || namePins.length > 0;
+  const searching = query.trim() !== "" || datePin !== null || namePins.length > 0 || namePillTexts.length > 0;
   // Each photo's people and labels, folded and joined so a quoted phrase never spans two names.
   const namesOfPhoto = useMemo(() => {
     const out = new Map<string, string>();
@@ -1731,6 +1825,26 @@ export function Photos({
     }
     return text;
   };
+  // What a quoted term also reaches, as on the phone: the year, month, kind and categories of a photo.
+  const months = useMemo(() => monthNames(lang), [lang]);
+  const describedOf = (it: TimelineItem): string =>
+    describedText(
+      it.captureTime,
+      isVideo(it.tags, meta[it.uid]?.mediaType ?? cachedMediaType(it.uid)) ?? false,
+      CATEGORIES.filter((c) => it.tags?.some((tg) => c.tags.includes(tg))).map((c) => t(`category.${c.key}`)),
+      months,
+    );
+  const itemByUid = useMemo(() => new Map(items.map((it) => [it.uid, it])), [items]);
+  const pickerDescribedOf = useCallback(
+    (uid: string) => {
+      const it = itemByUid.get(uid);
+      return it ? describedOf(it) : undefined;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [itemByUid, meta, months, t],
+  );
+  // The words read in each photo, kept while the search index and Copy text are both on.
+  const photoTextOn = settings.localSearch && settings.copyText;
   // The album picker searches its photos by the same texts and labels.
   const pickerFieldsOf = useCallback(
     (uid: string, namesOff: boolean) => {
@@ -1740,28 +1854,40 @@ export function Photos({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [meta, namesOfPhoto],
   );
+  const fileNameOf = (uid: string): string | undefined => {
+    const m = meta[uid];
+    return m ? nameOfMetaText(metaTextOf(m)) : undefined;
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const pickerNameOf = useCallback(fileNameOf, [meta]);
   const pickerSearch = useMemo<PickerSearch>(
-    () => ({ fieldsOf: pickerFieldsOf, labels: labelsByUse, labelNames, labelsOfPhoto, onActive: setPickerSearching }),
-    [pickerFieldsOf, labelsByUse, labelNames, labelsOfPhoto],
+    () => ({
+      fieldsOf: pickerFieldsOf,
+      nameOf: pickerNameOf,
+      describedOf: pickerDescribedOf,
+      textOn: photoTextOn,
+      labels: labelsByUse,
+      labelNames,
+      labelsOfPhoto,
+      onActive: setPickerSearching,
+    }),
+    [pickerFieldsOf, pickerNameOf, pickerDescribedOf, photoTextOn, labelsByUse, labelNames, labelsOfPhoto],
   );
   // Comma for any, space for all, a quoted span as one exact term.
   const textAlternatives = useMemo(() => alternatives(textQuery), [textQuery]);
   const hasText = textAlternatives.length > 0;
+  const namesSearched = hasText || namePillTexts.length > 0;
+  // A quoted term is also looked for in the words read in each photo.
+  const textPhrases = useMemo(() => (labelSearching ? [] : quotedPhrases(textAlternatives)), [labelSearching, textAlternatives]);
+  const inText = usePhotoText(textPhrases, photoTextOn && textPhrases.length > 0);
 
   const filtered = useMemo(() => {
     // A person, a label or the offline set is the whole question: no category, search or
     // album hiding narrows it further, as none of their controls is shown with it.
-    const ordered = (list: TimelineItem[]) => {
-      if (timelineSort.by === "name") {
-        const dir = timelineSort.asc ? 1 : -1;
-        const nameOf = (it: TimelineItem) => meta[it.uid]?.name ?? "";
-        return [...list].sort((a, b) => dir * nameOf(a).localeCompare(nameOf(b), undefined, { numeric: true }));
-      }
-      return timelineSort.asc ? [...list].reverse() : list;
-    };
+    const ordered = (list: TimelineItem[]) => orderTimeline(list, timelineSort, (it) => meta[it.uid]?.name ?? "");
     if (uidFilter?.favorites) return ordered(items.filter((it) => it.tags?.includes(TAG.Favorite)));
     if (uidFilter) {
-      const base = uidFilter.includeHidden ? allItems : items;
+      const base = items;
       // An album kept offline can hold photos that are in no timeline: they come from the album.
       const inBase = new Set(base.map((it) => it.uid));
       const extra = uidFilter.offline ? offlineAlbumItems.filter((it) => !inBase.has(it.uid) && !hidden.isPhoto(it.uid)) : [];
@@ -1805,20 +1931,24 @@ export function Photos({
 
     if (activeDate) base = base.filter((it) => inDate(it.captureTime, activeDate));
     for (const pin of namePins) base = base.filter((it) => pin.uids.has(it.uid));
+    if (namePillsFolded.length > 0) base = base.filter((it) => matchesNamePills(fileNameOf(it.uid), namePillsFolded));
     if (labelFilter.keys.length > 0) base = base.filter((it) => matchesLabels(it.uid, labelFilter, labelsOfPhoto));
     if (hasText) {
       base = base.filter((it) => {
         // A photo not indexed yet is found only by its people and labels.
         const m = meta[it.uid];
-        return matchesAlternatives(textAlternatives, [
-          m ? metaTextOf(m) : undefined,
-          labelSearching ? undefined : namesOfPhoto.get(it.uid),
-        ]);
+        const text = m ? metaTextOf(m) : undefined;
+        return matchesAlternatives(
+          textAlternatives,
+          [text, labelSearching ? undefined : namesOfPhoto.get(it.uid)],
+          textPhrases.length > 0 ? { fields: [describedOf(it)], inText: (phrase) => inText(phrase, it.uid) } : undefined,
+          text === undefined ? undefined : nameOfMetaText(text),
+        );
       });
     }
     return ordered(base);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, allItems, categories, mediaType, labelFilter, labelsOfPhoto, textAlternatives, labelSearching, activeDate, namePins, searching, timelineSort, meta, settings.hideAlbumPhotos, albumMembers, uidFilter, namesOfPhoto, offlineAlbumItems, hidden]);
+  }, [items, allItems, categories, mediaType, labelFilter, labelsOfPhoto, textAlternatives, labelSearching, activeDate, namePins, namePillsFolded, searching, timelineSort, meta, settings.hideAlbumPhotos, albumMembers, uidFilter, namesOfPhoto, offlineAlbumItems, hidden, textPhrases, inText, months, t]);
 
 
   // The photos the Calendar lays out are the timeline's own, hidden ones out, and the ones
@@ -1946,8 +2076,20 @@ export function Photos({
   const semanticOn = settings.localSearch ? (localFaces.status?.search?.indexed ?? 0) > 0 : searchOnOffer(settings, copyPhotos);
   // With indexing off the query is embedded by the text model, fetched once the copies hold vectors.
   const textModelNeeded = searchFromCopiesOnly(settings, copyPhotos);
+  // Fetched only off a metered connection, as the phone does, so it is asked again while it is held.
   useEffect(() => {
-    if (textModelNeeded) void rpc("semanticModelDownload").catch(() => {});
+    if (!textModelNeeded) return;
+    let live = true;
+    let timer = 0;
+    const ask = async () => {
+      const status = await rpc<{ state: string }>("semanticModelDownload", { whenUnmetered: true }).catch(() => null);
+      if (live && status?.state === "absent") timer = window.setTimeout(ask, TEXT_MODEL_RETRY_MS);
+    };
+    void ask();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
   }, [textModelNeeded]);
   const [semanticHits, setSemanticHits] = useState<TimelineItem[]>([]);
   // The themes (Food, Beach, ...) of the same index: asked while the Collection is open or a typed
@@ -2017,16 +2159,67 @@ export function Photos({
         (seen.add(it.uid), true) &&
         (!activeDate || inDate(it.captureTime, activeDate)) &&
         namePins.every((pin) => pin.uids.has(it.uid)) &&
+        matchesNamePills(fileNameOf(it.uid), namePillsFolded) &&
         (selectedCats.length === 0 || selectedCats.some((cat) => it.tags?.some((tg) => cat.tags.includes(tg)))) &&
         (mediaType === "all" ||
           (isVideo(it.tags, meta[it.uid]?.mediaType ?? cachedMediaType(it.uid)) ?? false) === (mediaType === "video")),
     );
-  }, [semanticHits, themeSlug, themeGroups, byLinkId, searching, uidFilter, filtered, activeDate, namePins, categories, mediaType, meta]);
+  }, [semanticHits, themeSlug, themeGroups, byLinkId, searching, uidFilter, filtered, activeDate, namePins, namePillsFolded, categories, mediaType, meta]);
   /** What the grid shows, in its order: the photos found by their words, then by what they show.
    *  The viewer and the selection walk this. */
   const shown = useMemo(
     () => (semanticItems.length > 0 ? [...filtered, ...semanticItems] : filtered),
     [filtered, semanticItems],
+  );
+  const hiddenPhotos = useMemo(
+    () => allItems.filter((it) => hidden.photos.has(it.uid.slice(it.uid.lastIndexOf("~") + 1))),
+    [allItems, hidden],
+  );
+  // The Hidden grid takes the timeline's sort and its category and media filters, as the timeline shows them.
+  const hiddenShown = useMemo(
+    () =>
+      orderTimeline(
+        narrowByFilter(
+          hiddenPhotos,
+          CATEGORIES.filter((c) => categories.has(c.key)).map((c) => c.tags),
+          mediaType,
+          (it) => isVideo(it.tags, meta[it.uid]?.mediaType ?? cachedMediaType(it.uid)),
+        ),
+        timelineSort,
+        (it) => meta[it.uid]?.name ?? "",
+      ),
+    [hiddenPhotos, categories, mediaType, timelineSort, meta],
+  );
+  const hiddenFilterCount = categories.size + (mediaType === "all" ? 0 : 1);
+  const hiddenTools = view === "albums" && libraryPage === "hidden" && hiddenAccess !== "locked";
+  // On the Hidden page the viewer walks the hidden photos, and closing it leaves the page where it was.
+  const viewerList = hiddenTools ? hiddenShown : shown;
+  const hiddenToolButtons = hiddenTools && (
+    <div className="g-tools">
+      <button
+        className="g-tool"
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setToolMenu({ kind: "sort", x: r.right, y: r.bottom + 6 });
+        }}
+        title={t("sort.title")}
+      >
+        <SortIcon size={18} />
+        <ChevronDownIcon size={15} />
+      </button>
+      <button
+        ref={filterToolRef}
+        data-filter-trigger
+        className={`g-tool${hiddenFilterCount > 0 || filterOpen ? " on" : ""}`}
+        onClick={() => (filterOpen ? closeFilter() : openFilter("filters"))}
+        title={t("filter.title")}
+        aria-expanded={filterOpen}
+      >
+        <FilterIcon size={16} />
+        {hiddenFilterCount > 0 && <span className="g-toolbadge">{hiddenFilterCount}</span>}
+        <ChevronDownIcon size={15} />
+      </button>
+    </div>
   );
   // A photo to open in the viewer as soon as the list it was opened into is on screen.
   const [openOnShow, setOpenOnShow] = useState<string | null>(null);
@@ -2038,6 +2231,128 @@ export function Photos({
     setLightboxIdx(at);
   }, [openOnShow, view, shown]);
 
+  // On the My files page the strip's search looks for names there, and lists the library's own
+  // results beside them, from the same search the timeline runs.
+  const [myFilesFocus, setMyFilesFocus] = useState<MyFilesFocus | null>(null);
+  const [myFilesOnly, setMyFilesOnly] = useState(false);
+  const [myFilesFound, setMyFilesFound] = useState<{ hits: MyFilesHit[]; complete: boolean } | null>(null);
+  const [myFilesHitThumbs, setMyFilesHitThumbs] = useState<Record<string, string>>({});
+  const myFilesQuery = view === "myfiles" ? query.trim() : "";
+  useEffect(() => {
+    setMyFilesFound(null);
+    if (!myFilesQuery) return;
+    const stop = new AbortController();
+    const id = window.setTimeout(async () => {
+      for (;;) {
+        const result = await myFilesApi.search(myFilesQuery, MY_FILES_HITS, stop.signal).catch(() => null);
+        if (stop.signal.aborted || !result) return;
+        setMyFilesFound({ hits: result.hits, complete: result.complete || !searchGoesOn(result, myFilesQuery) });
+        if (!searchGoesOn(result, myFilesQuery)) return;
+      }
+    }, SEMANTIC_SETTLE_MS);
+    return () => {
+      stop.abort();
+      window.clearTimeout(id);
+    };
+  }, [myFilesQuery]);
+  useEffect(() => {
+    const wanted = (myFilesFound?.hits ?? []).filter((h) => h.isMedia && !(h.uid in myFilesHitThumbs)).map((h) => h.uid);
+    if (wanted.length === 0) return;
+    const stop = new AbortController();
+    void myFilesApi
+      .thumbs(wanted.slice(0, 48), stop.signal)
+      .catch(() => (stop.signal.aborted ? null : ({} as Record<string, string>)))
+      .then((got) => {
+        if (!got) return;
+        setMyFilesHitThumbs((before) => ({ ...before, ...Object.fromEntries(wanted.slice(0, 48).map((uid) => [uid, got[uid] ?? ""])) }));
+      });
+    return () => stop.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myFilesFound]);
+  const photoHits = useMemo(
+    () => (myFilesQuery && searching && !myFilesOnly ? shown.slice(0, PHOTO_HITS) : []),
+    [myFilesQuery, searching, myFilesOnly, shown],
+  );
+  const photoHitUids = useMemo(() => photoHits.map((it) => it.uid), [photoHits]);
+  const photoHitThumbs = useThumbnails(photoHitUids);
+  /** A name found in My files: its folder opened there, with it selected. */
+  const openMyFilesHit = (hit: MyFilesHit) => {
+    stripSearch.current?.blur();
+    setQuery("");
+    setSettingsOpen(false);
+    setUploadOpen(false);
+    setMyFilesFocus({ folderUid: hit.parentUid, uid: hit.uid, folderPath: hit.parentPath });
+  };
+  /** A photo found beside them: the library's results opened on it, as the search does. */
+  const openPhotoHit = (uid: string) => {
+    stripSearch.current?.blur();
+    setSettingsOpen(false);
+    setUploadOpen(false);
+    setLibraryPage(null);
+    setUidFilter(null);
+    setView("photos");
+    setOpenOnShow(uid);
+  };
+  const myFilesHits = myFilesFound?.hits ?? [];
+  const myFilesDropdown =
+    view === "myfiles" && query.trim() ? (
+      <>
+        <button className="mfs-scope" aria-pressed={myFilesOnly} onClick={() => setMyFilesOnly((on) => !on)}>
+          <span className={`lp-mark ${myFilesOnly ? "all" : "none"}`}>{myFilesOnly ? <CheckIcon size={12} /> : null}</span>
+          {t("myFilesView.onlyMyFiles")}
+        </button>
+        <div className="mfs-head">{t("myFilesView.title")}</div>
+        {myFilesHits.map((hit) => (
+          <button key={hit.uid} className="g-strip-option" onClick={() => openMyFilesHit(hit)}>
+            <span className="mfs-th">
+              {myFilesHitThumbs[hit.uid] ? (
+                <img src={myFilesHitThumbs[hit.uid]} alt="" draggable={false} />
+              ) : hit.isMedia && myFilesHitThumbs[hit.uid] === undefined ? (
+                <span className="g-skel mfs-skelfill" />
+              ) : hit.kind === "folder" ? (
+                <FolderIcon size={18} />
+              ) : (
+                <FileIcon size={18} />
+              )}
+            </span>
+            <span className="g-strip-optlabel">{hit.name}</span>
+            <span className="g-strip-optkind">
+              {hit.parentPath ? hit.parentPath.split("/").join(" › ") : t("myFilesView.title")}
+            </span>
+          </button>
+        ))}
+        {!myFilesFound &&
+          [0, 1, 2].map((i) => (
+            <div key={i} className="g-strip-option mfs-skel" aria-hidden>
+              <span className="mfs-th">
+                <span className="g-skel mfs-skelfill" />
+              </span>
+              <span className="g-skel mfv-skelline" />
+            </div>
+          ))}
+        {!myFilesFound?.complete ? (
+          <div className="mfs-more">{t("myFilesView.searching")}</div>
+        ) : (
+          myFilesHits.length === 0 && <div className="mfs-more">{t("myFilesView.noHits")}</div>
+        )}
+        {!myFilesOnly && (
+          <>
+            <div className="mfs-head">{t("nav.photos")}</div>
+            {photoHits.map((it) => (
+              <button key={it.uid} className="g-strip-option" onClick={() => openPhotoHit(it.uid)}>
+                <span className="mfs-th">
+                  {photoHitThumbs[it.uid] ? <img src={photoHitThumbs[it.uid]!} alt="" draggable={false} /> : <ImageIcon size={18} />}
+                </span>
+                <span className="g-strip-optlabel">{meta[it.uid]?.name ?? ""}</span>
+                <span className="g-strip-optkind">{albumDateLabel(it.captureTime)}</span>
+              </button>
+            ))}
+            {photoHits.length === 0 && <div className="mfs-more">{t("photos.noMatches")}</div>}
+          </>
+        )}
+      </>
+    ) : undefined;
+
   // The places, newest photos first and a batch at a time, so the map fills as they come. Once
   // the map has been opened, photos that arrive later are looked up too, and only they are.
   // The progress line shows only while places are read from Drive: the ones this computer has
@@ -2046,7 +2361,21 @@ export function Photos({
   const placesAsked = useRef(new Set<string>());
   const placesFound = useRef(new Map<string, { lat: number; lon: number }>());
   const placesBusy = useRef(false);
+  const placesShown = useRef({ count: -1, finished: false });
   const [placesRound, setPlacesRound] = useState(0);
+  // A photo whose request failed, or whose file is still being read for a place, is asked about again later.
+  const placesRetries = useRef<PlaceRetries | null>(null);
+  if (!placesRetries.current) {
+    placesRetries.current = new PlaceRetries((uids) => {
+      for (const uid of uids) placesAsked.current.delete(uid);
+      setPlacesRound((n) => n + 1);
+    });
+  }
+  useEffect(() => () => placesRetries.current?.stop(), []);
+  useEffect(() => {
+    if (libraryPage === "map") placesRetries.current?.resume();
+    else placesRetries.current?.pause();
+  }, [libraryPage]);
   useEffect(() => {
     if ((libraryPage !== "map" && placesAsked.current.size === 0) || placesBusy.current || items.length === 0) return;
     const fresh = items.map((it) => it.uid).filter((uid) => !placesAsked.current.has(uid));
@@ -2055,22 +2384,36 @@ export function Photos({
     fresh.forEach((uid) => placesAsked.current.add(uid));
     const takenAt = new Map(items.map((it) => [it.uid, it.captureTime]));
     const publish = (done: number, finished: boolean, reading: boolean) => {
+      // A round asking again about files still being read redraws the map only when it found a place.
+      const shown = placesShown.current;
+      if (!reading && shown.finished && placesFound.current.size === shown.count) return;
+      placesShown.current = { count: placesFound.current.size, finished };
       const points: MapPoint[] = [];
       for (const [uid, at] of placesFound.current) points.push({ uid, ...at, captureTime: takenAt.get(uid) ?? 0 });
       setPlaces({ points, done, total: fresh.length, finished, reading });
     };
     void (async () => {
       let reading = false;
+      const pending: string[] = [];
+      const failed: string[] = [];
       for (let at = 0; at < fresh.length; at += PLACES_BATCH) {
-        const found = await rpc<{ points: { uid: string; lat: number; lon: number }[]; read: number }>("getLocations", {
-          uids: fresh.slice(at, at + PLACES_BATCH),
-        }).catch(() => ({ points: [], read: 0 }));
-        for (const f of found.points) placesFound.current.set(f.uid, { lat: f.lat, lon: f.lon });
-        if (found.read > 0) reading = true;
+        const batch = fresh.slice(at, at + PLACES_BATCH);
+        const found = await rpc<{ points: { uid: string; lat: number; lon: number }[]; read: number; pending?: string[] }>(
+          "getLocations",
+          { uids: batch },
+        ).catch(() => null);
+        if (found) {
+          for (const f of found.points) placesFound.current.set(f.uid, { lat: f.lat, lon: f.lon });
+          pending.push(...(found.pending ?? []));
+          if (found.read > 0) reading = true;
+        } else {
+          failed.push(...batch);
+        }
         const done = Math.min(fresh.length, at + PLACES_BATCH);
         publish(done, done >= fresh.length, reading);
       }
       placesBusy.current = false;
+      placesRetries.current?.settle(pending, failed);
       // Photos that arrived while this round ran are taken in the next.
       setPlacesRound((n) => n + 1);
     })();
@@ -2176,7 +2519,10 @@ export function Photos({
       key: "calendar",
       label: t("library.calendar"),
       icon: <CalendarViewIcon size={18} />,
-      onClick: () => openLibrary("calendar"),
+      onClick: () => {
+        if (readCalendarLayout(settings.calendarLayout) === "scroll") setCalendarMonth(null);
+        openLibrary("calendar");
+      },
     },
     {
       key: "people",
@@ -2192,9 +2538,9 @@ export function Photos({
     },
     {
       key: "offline",
-      label: t(isMac ? "library.offlineMac" : "library.offline"),
+      label: t("library.offline"),
       icon: <OfflinePinIcon size={18} />,
-      onClick: () => openFiltered({ name: t(isMac ? "library.offlineMac" : "library.offline"), uids: new Set(offlineUids), back: "albums", offline: true }),
+      onClick: () => openFiltered({ name: t("library.offline"), uids: new Set(offlineUids), back: "albums", offline: true }),
     },
     { key: "hidden", label: t("library.hidden"), icon: <LockIcon size={18} />, onClick: () => openLibrary("hidden") },
   ];
@@ -2211,7 +2557,79 @@ export function Photos({
         ? [{ key, label: tile.label, icon: tile.icon, badge: tile.badge, selected: librarySelected === key, onClick: tile.onClick }]
         : [];
     });
+  // My files, at the top of the sidebar while its switch is on. Its uids never reach the state above.
+  const myFilesOn = myFilesOffered(settings);
+  const trashPrefs = readTrashPrefs(settings.trashView);
+  /** Where the Trash view puts its sort, filter and layout tools, in the page head. */
+  const [trashTools, setTrashTools] = useState<HTMLDivElement | null>(null);
+  const [myFilesPlace, setMyFilesPlace] = useState<MyFilesPlace>("files");
+  useEffect(() => {
+    if (myFilesOn || (view !== "myfiles" && view !== "computers")) return;
+    // Turned off from Settings: the page under it changes, and Settings stays open.
+    if (settingsOpen) {
+      if (view === "myfiles") setQuery("");
+      setView("photos");
+    } else goToView("photos");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myFilesOn, view]);
+  const myFilesSection: SidebarSection[] = myFilesOn
+    ? [
+        {
+          key: "myfiles",
+          title: t("myFilesView.title"),
+          entries: [
+            {
+              key: "myfiles",
+              label: t("myFilesView.title"),
+              icon: <FolderIcon size={19} />,
+              selected: view === "myfiles" && myFilesPlace === "files",
+              onClick: () => {
+                goToView("myfiles");
+                if (myFilesPlace !== "files") setMyFilesFocus({ folderUid: "", uid: "" });
+              },
+            },
+            {
+              key: "myfilesOffline",
+              label: t("myFilesView.offlineFiles"),
+              icon: <OfflinePinIcon size={19} />,
+              selected: view === "myfiles" && myFilesPlace === "offline",
+              onClick: () => {
+                goToView("myfiles");
+                setMyFilesFocus({ folderUid: OFFLINE_FOLDER, uid: "" });
+              },
+            },
+            {
+              key: "myfilesShared",
+              label: t("nav.shared"),
+              icon: <NavSharedIcon size={19} />,
+              selected: view === "myfiles" && myFilesPlace === "shared",
+              onClick: () => {
+                goToView("myfiles");
+                setMyFilesFocus({ folderUid: SHARED_BY_ME, uid: "" });
+              },
+            },
+            {
+              key: "computers",
+              label: t("computers.title"),
+              icon: <ComputerIcon size={19} />,
+              selected: view === "computers" || (view === "myfiles" && myFilesPlace === "computers"),
+              onClick: () => goToView("computers"),
+            },
+          ],
+        },
+      ]
+    : [];
+  const sidebarBottom: SidebarEntry[] = [
+    {
+      key: "trash",
+      label: t("nav.trash"),
+      icon: <NavTrashIcon size={19} />,
+      selected: view === "trash",
+      onClick: () => goToView("trash"),
+    },
+  ];
   const sidebarSections: SidebarSection[] = [
+    ...myFilesSection,
     {
       key: "photos",
       title: t("nav.photos"),
@@ -2235,6 +2653,7 @@ export function Photos({
     {
       key: "collections",
       title: t("sidebar.collections"),
+      nested: true,
       entries: [
         {
           key: "albums",
@@ -2249,6 +2668,7 @@ export function Photos({
     {
       key: "utilities",
       title: t("sidebar.utilities"),
+      nested: true,
       entries: [
         {
           key: "duplicates",
@@ -2265,13 +2685,6 @@ export function Photos({
           onClick: () => openLibrary("fixdates"),
         },
         ...fromTiles(["hidden"]),
-        {
-          key: "trash",
-          label: t("nav.trash"),
-          icon: <NavTrashIcon size={19} />,
-          selected: view === "trash",
-          onClick: () => goToView("trash"),
-        },
       ],
     },
   ];
@@ -2281,8 +2694,8 @@ export function Photos({
   // because the viewer takes the array's identity as "the list changed", and a
   // fresh one built on every render would restart its thumbnail loading.
   const viewerItems = useMemo(
-    () => shown.map((it) => ({ uid: it.uid, name: meta[it.uid]?.name, video: videoKind(it) === "video" })),
-    [shown, meta],
+    () => viewerList.map((it) => ({ uid: it.uid, name: meta[it.uid]?.name, video: videoKind(it) === "video" })),
+    [viewerList, meta],
   );
 
   // Un-favouriting under the Favorites filter drops the open photo out of the
@@ -2290,9 +2703,11 @@ export function Photos({
   // keys and marquee disabled, so pull it back in range (or close).
   useEffect(() => {
     setLightboxIdx((i) =>
-      i === null || i < shown.length ? i : shown.length > 0 ? shown.length - 1 : null,
+      i === null || i < viewerList.length ? i : viewerList.length > 0 ? viewerList.length - 1 : null,
     );
-  }, [shown.length]);
+  }, [viewerList.length]);
+
+  useFollowOpenPhoto(lightboxIdx, setLightboxIdx, viewerList);
 
   // Saving an edit writes a copy and reloads the timeline, which moves the photos after it along
   // by one. Once the new timeline is in, the viewer goes to the copy, or back to the photo it
@@ -2300,7 +2715,7 @@ export function Photos({
   // Before the paint, so the photo that slid into place is never shown.
   const editFocus = useRef<{ copy?: string; from: string; items: TimelineItem[] } | null>(null);
   function handleEdited(copy?: string) {
-    const from = lightboxIdx !== null ? shown[lightboxIdx]?.uid : undefined;
+    const from = lightboxIdx !== null ? viewerList[lightboxIdx]?.uid : undefined;
     if (from) editFocus.current = { copy, from, items: allItems };
     bumpReload();
   }
@@ -2309,10 +2724,16 @@ export function Photos({
     if (!focus || focus.items === allItems) return;
     editFocus.current = null;
     if (lightboxIdx === null) return;
-    const at = focus.copy ? shown.findIndex((f) => f.uid === focus.copy) : -1;
-    const back = shown.findIndex((f) => f.uid === focus.from);
+    const at = focus.copy ? viewerList.findIndex((f) => f.uid === focus.copy) : -1;
+    const back = viewerList.findIndex((f) => f.uid === focus.from);
     if (at >= 0 || back >= 0) setLightboxIdx(at >= 0 ? at : back);
-  }, [allItems, shown]);
+  }, [allItems, viewerList]);
+  // A viewer closed, or moved to another photo, before the new timeline came in stays where it is.
+  useLayoutEffect(() => {
+    const focus = editFocus.current;
+    if (focus && (lightboxIdx === null || viewerList[lightboxIdx]?.uid !== focus.from)) editFocus.current = null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lightboxIdx]);
 
   const sections = useMemo(() => {
     if (timelineSort.by === "name") return [{ label: "name", items: filtered }];
@@ -2321,7 +2742,7 @@ export function Photos({
       const k = monthKey(it.captureTime);
       let s = map.get(k);
       if (!s) {
-        s = { label: monthLabel(it.captureTime), items: [] };
+        s = { label: monthYearLabel(it.captureTime), items: [] };
         map.set(k, s);
       }
       s.items.push(it);
@@ -2338,10 +2759,14 @@ export function Photos({
     return semanticItems.length > 0 ? [...base, { key: t("search.byContent"), items: semanticItems }] : base;
   }, [shownSections, semanticItems, t]);
 
-  const hiddenPhotos = useMemo(
-    () => allItems.filter((it) => hidden.photos.has(it.uid.slice(it.uid.lastIndexOf("~") + 1))),
-    [allItems, hidden],
-  );
+  // The Hidden page's own selection, on the same scroll area as the timeline's, so a band starts anywhere on it.
+  const hiddenSel = useSelection(scrollRef, hiddenTools && lightboxIdx === null, () => setConfirmTrash([...hiddenSel.selected]));
+  hiddenSel.order.current = hiddenTools ? hiddenShown.map((p) => p.uid) : [];
+  const clearHiddenSel = hiddenSel.clear;
+  const pageBandStart = useRef<((e: React.MouseEvent) => void) | null>(null);
+  useEffect(() => {
+    if (!hiddenTools) clearHiddenSel();
+  }, [hiddenTools, clearHiddenSel]);
   // The hidden albums are asked for only once the page is open: no other list carries them.
   const [hiddenAlbums, setHiddenAlbums] = useState<Album[]>([]);
   const hiddenOpen = libraryPage === "hidden" && hiddenAccess !== "locked";
@@ -2367,7 +2792,7 @@ export function Photos({
     return items.filter((it) => !inAlbum.has(it.uid));
   }, [items, albumPhotoUids]);
 
-  // The photos the collage's replace picker offers: every timeline photo that is not a video.
+  // The photos the collage's add and replace pickers offer: every timeline photo that is not a video.
   const collageCandidates = useMemo(
     () => items.filter((it) => !isVideo(it.tags, cachedMediaType(it.uid))),
     [items],
@@ -2384,7 +2809,7 @@ export function Photos({
   // The top strip's search also finds albums by name, shown in a row over the photos it
   // finds. Only in the sidebar layout, where that one search stands for the whole library.
   const albumMatches = useMemo(() => {
-    const q = fold(stripped(textQuery));
+    const q = fold(stripped(withoutNameTerms(textQuery)));
     if (!q || labelSearching) return [];
     return (warm.albums ?? []).filter((a) => !hidden.isAlbum(a.uid) && fold(a.name ?? "").includes(q)).slice(0, 40);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2474,6 +2899,7 @@ export function Photos({
     setQuery("");
     setDatePin(null);
     setNamePins([]);
+    setNamePillTexts([]);
     setCategories(new Set());
     setMediaType("all");
   };
@@ -2510,6 +2936,7 @@ export function Photos({
       icon: <FaceIcon size={15} />,
       onRemove: () => setNamePins((pins) => pins.filter((p) => p !== pin)),
     })),
+    ...namePills.pills,
     ...labelSearch.pills,
   ];
   // The clear button empties what the search made; label pills go one by one.
@@ -2522,7 +2949,7 @@ export function Photos({
   /** The strip's search reaches the whole library, so a query takes the page to its results. */
   const onGlobalQuery = (q: string) => {
     setQuery(q);
-    if (q.trim() && (view !== "photos" || uidFilter || uploadOpen)) goToView("photos");
+    if (q.trim() && view !== "myfiles" && (view !== "photos" || uidFilter || uploadOpen)) goToView("photos");
   };
   // Ctrl + F goes to that search, as it does in the system's own Photos app.
   useEffect(() => {
@@ -2545,7 +2972,7 @@ export function Photos({
     setItems((prev) => prev.filter((it) => it.uid !== uid));
     setLightboxIdx((i) => {
       if (i === null) return null;
-      const remaining = shown.length - 1;
+      const remaining = viewerList.length - 1;
       if (remaining <= 0) return null;
       return Math.min(i, remaining - 1);
     });
@@ -2573,8 +3000,8 @@ export function Photos({
    * the ones the server refuses flip back, so the grid never keeps a heart Proton
    * does not have.
    */
-  async function favoriteSelected(favorite: boolean) {
-    const uids = [...selected];
+  async function favoriteSelected(favorite: boolean, acting: Acting = "selection") {
+    const uids = uidsOf(acting);
     if (uids.length === 0) return;
     uids.forEach((u) => handleFavoriteChanged(u, favorite));
     try {
@@ -2644,14 +3071,9 @@ export function Photos({
     }
   }
 
-  /**
-   * A right-click acts on what is highlighted, so a photo outside the selection
-   * becomes the selection first — the way a file manager does it. Right-clicking
-   * inside a selection leaves it alone, so a menu can act on all of it.
-   */
-  function onCellContext(uid: string, e: { clientX: number; clientY: number }) {
-    if (!selected.has(uid)) sel.setSelected(new Set([uid]));
-    setPhotoMenu({ x: e.clientX, y: e.clientY, target: uid });
+  /** A right-click on a photo outside the selection acts on that photo alone; the selection stays. */
+  function onCellContext(uid: string, e: React.MouseEvent) {
+    setPhotoMenu({ ...menuPoint(e, (e.currentTarget as HTMLElement | null)?.getBoundingClientRect()), target: uid });
   }
 
   // The SDK offers no prefetch, so we warm the neighbours ourselves. The sidecar
@@ -2660,25 +3082,25 @@ export function Photos({
   // the one the user is actually waiting for on the single channel.
   useEffect(() => {
     if (lightboxIdx === null) return;
-    const current = shown[lightboxIdx];
+    const current = viewerList[lightboxIdx];
     if (!current) return;
     const uids: string[] = [];
     for (let d = 1; d <= PREFETCH_RADIUS; d++) {
-      const next = shown[lightboxIdx + d];
-      const prev = shown[lightboxIdx - d];
+      const next = viewerList[lightboxIdx + d];
+      const prev = viewerList[lightboxIdx - d];
       if (next) uids.push(next.uid);
       if (prev) uids.push(prev.uid);
     }
     return prefetchAfter(current.uid, uids);
-  }, [lightboxIdx, filtered]);
+  }, [lightboxIdx, viewerList]);
 
   /**
    * Moves the selection to the trash. Only what actually went leaves the grid,
    * and the count says so: a photo the server kept is still there, and saying
    * nothing about it would leave the grid disagreeing with the trash.
    */
-  async function trashSelected() {
-    const uids = [...selected];
+  async function trashSelected(acting: Acting) {
+    const uids = uidsOf(acting);
     if (uids.length === 0) return;
     setError("");
     try {
@@ -2686,12 +3108,12 @@ export function Photos({
       const gone = new Set(results.filter((r) => r.ok).map((r) => r.uid));
       gone.forEach(dropPreview);
       setItems((prev) => prev.filter((it) => !gone.has(it.uid)));
-      sel.clear();
+      settle(acting);
       const failed = results.length - gone.size;
       setToast(
         failed > 0
           ? t("trash.movedPartial", { ok: gone.size, failed })
-          : t("trash.moved", { count: gone.size }),
+          : tn("trash.moved", gone.size),
       );
     } catch (e) {
       setError(String(e));
@@ -2744,6 +3166,8 @@ export function Photos({
   const emptyingServer = emptying?.stage === "server";
   const tRef = useRef(t);
   tRef.current = t;
+  const tnRef = useRef(tn);
+  tnRef.current = tn;
   useEffect(() => {
     if (!emptyingServer) return;
     let live = true;
@@ -2759,11 +3183,12 @@ export function Photos({
         // The Trash view may not be open: what it keeps for next time loses them too.
         const destroyed = new Set(gone);
         warm.putTrash((warm.trash ?? []).filter((row) => !destroyed.has(row.uid)));
+        warm.putTrashFiles((warm.trashFiles ?? []).filter((row) => !destroyed.has(row.uid)));
         setTrashReload((n) => n + 1);
         setToast(
           failed > 0
             ? tRef.current("trash.partial", { ok: gone.length, failed })
-            : tRef.current("trash.deleted", { count: gone.length }),
+            : tnRef.current("trash.deleted", gone.length),
         );
         return;
       }
@@ -2786,8 +3211,8 @@ export function Photos({
     // `warm` and `bumpReload` are read as they stand when the emptying ends.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [emptyingServer]);
-  /** The trash's count as shown: what Proton still holds while it empties. */
-  const shownTrashCount = emptying?.left ?? trashCount;
+  /** The trash's count as shown: what the filter shows, or what Proton still holds while it empties. */
+  const shownTrashCount = emptying?.left ?? trashShown;
   const emptyingLine = emptying && (
     <span className="g-emptying" aria-live="polite">
       <SpinnerIcon size={14} />
@@ -2802,29 +3227,24 @@ export function Photos({
    * call: the SDK batches it to the server's ten-link cap itself, counting the
    * related parts a photo brings with it.
    */
-  async function addSelectedToAlbum(albumUid: string) {
-    const uids = [...selected];
+  async function addSelectedToAlbum(albumUid: string, acting: Acting) {
+    const uids = uidsOf(acting);
     if (uids.length === 0) return;
     setAlbumBusy(true);
     try {
-      const results = await rpc<{ uid: string; ok: boolean }[]>("addPhotosToAlbum", {
+      const results = await rpc<{ uid: string; ok: boolean; already?: boolean }[]>("addPhotosToAlbum", {
         albumUid,
         uids,
       });
       const added = results.filter((r) => r.ok).length;
-      const failed = results.length - added;
-      setToast(
-        failed > 0
-          ? t("albums.addPartial", { ok: added, failed })
-          : t("albums.added", { count: added }),
-      );
-      setPickAlbum(false);
-      sel.clear();
+      setToast(albumAddMessage(results, t, tn));
+      setPickAlbum(null);
+      settle(acting);
       // The album now owns them, which the timeline hides if asked to.
       if (added > 0) bumpReload();
     } catch (e) {
       setToast(String(e));
-      setPickAlbum(false);
+      setPickAlbum(null);
     } finally {
       setAlbumBusy(false);
     }
@@ -2838,6 +3258,10 @@ export function Photos({
       setView("albums");
       setAlbumOpen(album);
       bumpReload();
+      if (uploadIntoCreated.current) {
+        uploadIntoCreated.current = false;
+        void uploadIntoAlbum(album);
+      }
     } catch (e) {
       setToast(String(e));
       setAlbumCreating(false);
@@ -2891,6 +3315,7 @@ export function Photos({
       // Closing the album only makes sense when it is the one that just went.
       setAlbumOpen((o) => (o?.uid === target.uid ? null : o));
       setToast(t("albums.deleted"));
+      void hidden.reload();
       bumpReload();
     } catch (e) {
       setAlbumStranded(null);
@@ -2904,15 +3329,15 @@ export function Photos({
   // Explorer mount on (their placeholders hydrate in place, ending as a green check),
   // or save the originals into a folder the user picks with it off. `downloadPhotos`
   // picks the mode.
-  async function downloadSelected() {
-    const all = [...selected];
+  async function downloadSelected(acting: Acting = "selection") {
+    const all = uidsOf(acting);
     if (all.length === 0) return;
     // Skip photos already downloaded; re-selecting one of those is a no-op. Nothing is
     // downloaded with the mount off, so there the whole selection goes.
     const uids = all.filter((u) => !localUids.has(u));
     if (uids.length === 0) {
       setToast(t("download.alreadyDownloaded"));
-      sel.clear();
+      settle(acting);
       return;
     }
     try {
@@ -2921,9 +3346,9 @@ export function Photos({
         onProgress: setSaveProgress,
       });
       if (result.mode === "cancelled") return;
-      sel.clear();
+      settle(acting);
       const message = downloadMessage(result);
-      if (message) setToast(t(message.key, message.vars));
+      if (message) setToast(message.n === undefined ? t(message.key, message.vars) : tn(message.key, message.n));
     } catch (e) {
       setToast(String(e));
     } finally {
@@ -2949,7 +3374,7 @@ export function Photos({
       });
       if (result.mode === "cancelled") return;
       const message = downloadMessage(result);
-      if (message) setToast(t(message.key, message.vars));
+      if (message) setToast(message.n === undefined ? t(message.key, message.vars) : tn(message.key, message.n));
     } catch (e) {
       setToast(String(e));
     } finally {
@@ -2973,7 +3398,7 @@ export function Photos({
       });
       if (result.mode === "cancelled") return;
       const message = downloadMessage(result);
-      if (message) setToast(t(message.key, message.vars));
+      if (message) setToast(message.n === undefined ? t(message.key, message.vars) : tn(message.key, message.n));
     } catch (e) {
       setToast(String(e));
     } finally {
@@ -2988,17 +3413,12 @@ export function Photos({
     if (!albumOpen || uids.length === 0) return;
     setAlbumBusy(true);
     try {
-      const results = await rpc<{ uid: string; ok: boolean }[]>("addPhotosToAlbum", {
+      const results = await rpc<{ uid: string; ok: boolean; already?: boolean }[]>("addPhotosToAlbum", {
         albumUid: albumOpen.uid,
         uids,
       });
       const added = results.filter((r) => r.ok).length;
-      const failed = results.length - added;
-      setToast(
-        failed > 0
-          ? t("albums.addPartial", { ok: added, failed })
-          : t("albums.added", { count: added }),
-      );
+      setToast(albumAddMessage(results, t, tn));
       setAddPhotosOpen(false);
       if (added > 0) bumpReload();
     } catch (e) {
@@ -3021,7 +3441,7 @@ export function Photos({
     try {
       const freed = await invoke<number>("free_up_selected", { uids });
       sel.clear();
-      setToast(freed === 0 ? t("download.freedUpNone") : t("download.freedUp", { count: freed }));
+      setToast(freed === 0 ? t("download.freedUpNone") : tn("download.freedUp", freed));
     } catch (e) {
       setToast(String(e));
     }
@@ -3029,34 +3449,34 @@ export function Photos({
 
   // Keep the selection inside the app, encrypted, so it opens with no connection.
   // Nothing is written to the Proton Photos folder: that is Download's job, above.
-  async function offlineAddSelected() {
-    const uids = [...selected].filter((u) => !offlineUids.has(u));
+  async function offlineAddSelected(acting: Acting = "selection") {
+    const uids = uidsOf(acting).filter((u) => !offlineUids.has(u));
     if (uids.length === 0) {
       setToast(t("offline.alreadyOffline"));
-      sel.clear();
+      settle(acting);
       return;
     }
     try {
       const added = await pinOffline(uids);
-      sel.clear();
-      setToast(t(added === 1 ? "offline.added.one" : "offline.added.other", { count: added }));
+      settle(acting);
+      setToast(tn("offline.added", added));
     } catch (e) {
       setToast(String(e));
     }
   }
 
   /** Drop the app's own copies and reclaim the space they held. */
-  async function offlineRemoveSelected() {
-    const uids = [...selected].filter((u) => offlineUids.has(u));
+  async function offlineRemoveSelected(acting: Acting = "selection") {
+    const uids = uidsOf(acting).filter((u) => offlineUids.has(u));
     if (uids.length === 0) {
       setToast(t("offline.noneOffline"));
-      sel.clear();
+      settle(acting);
       return;
     }
     try {
       const removed = await unpinOffline(uids);
-      sel.clear();
-      setToast(t(removed === 1 ? "offline.removed.one" : "offline.removed.other", { count: removed }));
+      settle(acting);
+      setToast(tn("offline.removed", removed));
     } catch (e) {
       setToast(String(e));
     }
@@ -3192,60 +3612,49 @@ export function Photos({
           ? { kind: "sync", label: syncInfo.title, why: syncInfo.why }
           : null;
 
-  const current = lightboxIdx !== null ? shown[lightboxIdx] : null;
+  const current = lightboxIdx !== null ? viewerList[lightboxIdx] : null;
+  const currentHidden = !!current && hidden.isPhoto(current.uid);
+  const showLabels = settings.driveLabels && offeredFor(currentHidden, "labels");
+  const showFaces = settings.localFaces && offeredFor(currentHidden, "faces");
 
   // Rename and delete are the album header's own actions, pointed at whichever
   // album the click picked out rather than at a second copy of them.
   const albumActions: MenuAction[] = albumMenu
-    ? [
-        {
-          key: "rename",
-          label: t("albums.rename"),
-          icon: <PencilIcon size={14} />,
-          onSelect: () => {
-            setAlbumTarget(albumMenu.target);
-            setAlbumRenaming(true);
+    ? menuOf<MenuAction>([
+        [
+          {
+            key: "rename",
+            label: t("albums.rename"),
+            icon: <PencilIcon />,
+            onSelect: () => {
+              setAlbumTarget(albumMenu.target);
+              setAlbumRenaming(true);
+            },
           },
-        },
-        {
-          key: "share",
-          label: t("albums.share"),
-          icon: <ShareIcon size={14} />,
-          onSelect: () => setAlbumShareTarget(albumMenu.target),
-        },
-        {
-          key: "download",
-          label: t("selection.download"),
-          icon: <DownloadIcon size={14} />,
-          onSelect: () => void downloadAlbumFromList(albumMenu.target),
-        },
-        {
-          key: "hide",
-          label: t("hidden.hideAlbum"),
-          icon: <VisibilityOffIcon size={14} />,
-          onSelect: () => setConfirmHideAlbum(albumMenu.target),
-        },
-        {
-          key: "delete",
-          label: t("albums.delete"),
-          icon: <TrashIcon size={14} />,
-          separator: true,
-          danger: true,
-          onSelect: () => {
-            setAlbumTarget(albumMenu.target);
-            setAlbumConfirmDelete(true);
+        ],
+        [
+          { key: "share", label: t("albums.share"), icon: <ShareIcon />, onSelect: () => setAlbumShareTarget(albumMenu.target) },
+          { key: "download", label: t("selection.download"), icon: <DownloadIcon />, onSelect: () => void downloadAlbumFromList(albumMenu.target) },
+        ],
+        [{ key: "hide", label: t("hidden.hideAlbum"), icon: <VisibilityOffIcon />, onSelect: () => setConfirmHideAlbum(albumMenu.target) }],
+        [
+          {
+            key: "delete",
+            label: t("albums.delete"),
+            icon: <TrashIcon />,
+            danger: true,
+            onSelect: () => {
+              setAlbumTarget(albumMenu.target);
+              setAlbumConfirmDelete(true);
+            },
           },
-        },
-      ]
+        ],
+      ])
     : [];
 
-  // The right-clicked photo settles what the heart says; the action then applies
-  // to everything highlighted, which is that photo unless a selection was already
-  // standing. Renaming is the one thing a selection cannot share, so it is offered
-  // only when there is exactly one photo to name. Trashing sits last, past the
-  // things that can be taken back, as it does in the selection bar.
+  // The right-clicked photo settles what the heart says; the action then applies to the menu's target.
   const photoFavorite = !!photoMenu &&
-    !!items.find((it) => it.uid === photoMenu.target)?.tags?.includes(TAG.Favorite);
+    !!allItems.find((it) => it.uid === photoMenu.target)?.tags?.includes(TAG.Favorite);
   // Same rule for the offline copy: the photo under the cursor decides which way the
   // one entry points, so the menu never offers both at once.
   const photoOffline = !!photoMenu && offlineUids.has(photoMenu.target);
@@ -3257,156 +3666,142 @@ export function Photos({
     [selected, offlineUids],
   );
   // A GIF is made of one video: offered when the selection is exactly that.
-  const oneVideo = useMemo(() => {
-    if (selected.size !== 1) return null;
-    const uid = [...selected][0];
-    const item = items.find((it) => it.uid === uid);
-    return item && isVideo(item.tags, cachedMediaType(uid)) ? uid : null;
-  }, [selected, items]);
-  // A collage is made of two to nine photos, none of them a video.
-  const collageUids = useMemo(() => {
-    if (!canSelectForCollage(selected.size)) return null;
-    const uids = [...selected];
-    const found = uids.map((u) => items.find((it) => it.uid === u));
-    return found.every((it) => it && !isVideo(it.tags, cachedMediaType(it.uid))) ? uids : null;
-  }, [selected, items]);
-  const photoActions: MenuAction[] = photoMenu
-    ? [
-        {
-          key: "album",
-          label: t("selection.addToAlbum"),
-          icon: <LibraryAddIcon size={14} />,
-          onSelect: () => setPickAlbum(true),
+  const oneVideoOf = (uids: string[]) => {
+    if (uids.length !== 1) return null;
+    const item = items.find((it) => it.uid === uids[0]);
+    return item && isVideo(item.tags, cachedMediaType(uids[0])) ? uids[0] : null;
+  };
+  const oneVideo = useMemo(() => oneVideoOf([...selected]), [selected, items]);
+  const selectedVideoCount = useMemo(
+    () =>
+      items.filter((it) => selected.has(it.uid) && isVideo(it.tags, cachedMediaType(it.uid))).length,
+    [selected, items],
+  );
+  // A collage takes the selection's photos, two to nine of them; its videos are left out.
+  const collageOf = (uids: string[]) =>
+    collageSelection(uids, (u) => {
+      const it = items.find((x) => x.uid === u);
+      return !!it && !isVideo(it.tags, cachedMediaType(it.uid));
+    });
+  const collageUids = useMemo(() => collageOf([...selected]), [selected, items]);
+  const photoTarget = photoMenu ? contextTarget(selected, photoMenu.target) : null;
+  const acting: Acting = !photoTarget || photoTarget.fromSelection ? "selection" : photoTarget.uids;
+  const targetVideo = photoTarget ? oneVideoOf(photoTarget.uids) : null;
+  const targetCollage = photoTarget ? collageOf(photoTarget.uids) : null;
+  const photoActions: MenuAction[] = photoMenu && photoTarget
+    ? photoMenuRows<MenuAction>(photoRowsFor<MenuAction>(uidFilter?.back === "hidden", {
+        open: photoTarget.uids.length === 1 && {
+          key: "open",
+          label: t("selection.open"),
+          icon: <OpenInNewIcon />,
+          onSelect: () => setLightboxIdx(shown.findIndex((f) => f.uid === photoMenu.target)),
         },
-        ...(settings.driveLabels
-          ? [{ key: "labels", label: t("selection.labels"), icon: <LabelIcon size={14} />, onSelect: openLabelPicker }]
-          : []),
-        {
-          key: "editDate",
-          label: t("selection.editDate"),
-          icon: <CalendarIcon size={14} />,
-          onSelect: () => openDateEdit([...selected]),
-        },
-        {
-          key: "editPlace",
-          label: t("selection.editPlace"),
-          icon: <PlaceIcon size={14} />,
-          onSelect: () => openPlaceEdit([...selected]),
-        },
-        {
-          key: "editText",
-          label: t("metaEdit.menuText"),
-          icon: <TextIcon size={14} />,
-          onSelect: () => openMetaEdit([...selected], "text"),
-        },
-        {
-          key: "stripMeta",
-          label: t("metaEdit.menuStrip"),
-          icon: <VisibilityOffIcon size={14} />,
-          onSelect: () => openMetaEdit([...selected], "strip"),
-        },
-        ...(oneVideo
-          ? [
-              {
-                key: "makeGif",
-                label: t("selection.makeGif"),
-                icon: <GifIcon size={14} />,
-                onSelect: () => setGifFor(oneVideo),
-              },
-            ]
-          : []),
-        ...(collageUids
-          ? [
-              {
-                key: "makeCollage",
-                label: t("selection.makeCollage"),
-                icon: <CollageIcon size={14} />,
-                onSelect: () => setCollageFor(collageUids),
-              },
-            ]
-          : []),
-        {
-          key: "compress",
-          label: t("selection.compress"),
-          icon: <CompressIcon size={14} />,
-          onSelect: () => setCompressAsk([...selected]),
-        },
-        {
+        album: { key: "album", label: t("selection.addToAlbum"), icon: <LibraryAddIcon />, onSelect: () => setPickAlbum(acting) },
+        labels: settings.driveLabels && { key: "labels", label: t("selection.labels"), icon: <LabelIcon />, onSelect: () => openLabelPicker(acting) },
+        favorite: {
           key: "favorite",
           label: photoFavorite ? t("selection.unfavorite") : t("selection.favorite"),
-          icon: <HeartIcon size={14} filled={photoFavorite} />,
-          onSelect: () => void favoriteSelected(!photoFavorite),
+          icon: <HeartIcon filled={photoFavorite} />,
+          onSelect: () => void favoriteSelected(!photoFavorite, acting),
         },
+        editDate: { key: "editDate", label: t("selection.editDate"), icon: <CalendarIcon />, onSelect: () => openDateEdit(photoTarget.uids) },
+        editPlace: { key: "editPlace", label: t("selection.editPlace"), icon: <PlaceIcon />, onSelect: () => openPlaceEdit(photoTarget.uids) },
+        editText: { key: "editText", label: t("metaEdit.menuText"), icon: <TextIcon />, onSelect: () => openMetaEdit(photoTarget.uids, "text") },
+        stripMeta: { key: "stripMeta", label: t("metaEdit.menuStrip"), icon: <PrivacyTipIcon />, onSelect: () => openMetaEdit(photoTarget.uids, "strip") },
         // Renaming and sharing both name one node, so neither is offered while
         // a selection stands: there would be no saying which one they meant.
-        ...(selected.size === 1
-          ? [
-              {
-                key: "rename",
-                label: t("selection.rename"),
-                icon: <PencilIcon size={14} />,
-                onSelect: () => void openRenamePhoto(photoMenu.target),
-              },
-              {
-                key: "share",
-                label: t("selection.share"),
-                icon: <ShareIcon size={14} />,
-                onSelect: () => void openSharePhoto(photoMenu.target),
-              },
-            ]
-          : []),
-        {
+        rename: photoTarget.uids.length === 1 && {
+          key: "rename",
+          label: t("selection.rename"),
+          icon: <PencilIcon />,
+          onSelect: () => void openRenamePhoto(photoMenu.target),
+        },
+        compress: { key: "compress", label: t("selection.compress"), icon: <CompressIcon />, onSelect: () => setCompressAsk(photoTarget.uids) },
+        makeGif: !!targetVideo && { key: "makeGif", label: t("selection.makeGif"), icon: <GifIcon />, onSelect: () => setGifFor(targetVideo) },
+        makeCollage: !!targetCollage && {
+          key: "makeCollage",
+          label: t("selection.makeCollage"),
+          icon: <CollageIcon />,
+          onSelect: () => setCollageFor(targetCollage),
+        },
+        share: photoTarget.uids.length === 1 && {
+          key: "share",
+          label: t("selection.share"),
+          icon: <ShareIcon />,
+          onSelect: () => void openSharePhoto(photoMenu.target),
+        },
+        offline: {
           key: "offline",
           label: photoOffline ? t("selection.offlineRemove") : t("selection.offlineAdd"),
-          icon: <OfflinePinIcon size={14} />,
+          icon: <OfflinePinIcon />,
+          onSelect: () => void runSelection(() => (photoOffline ? offlineRemoveSelected(acting) : offlineAddSelected(acting))),
+        },
+        download: { key: "download", label: t("selection.download"), icon: <DownloadIcon />, onSelect: () => void runSelection(() => downloadSelected(acting)) },
+        reveal: photoTarget.uids.length === 1 &&
+          localUids.has(photoMenu.target) && {
+            key: "reveal",
+            label: t("selection.showInFolder"),
+            icon: <FolderOpenIcon />,
+            onSelect: () => void invoke("reveal_photo", { uid: photoMenu.target }).catch((e) => setToast(String(e))),
+          },
+        unhide: uidFilter?.back === "hidden" && {
+          key: "unhide",
+          label: t("selection.unhide"),
+          icon: <VisibilityIcon />,
           onSelect: () =>
-            void runSelection(photoOffline ? offlineRemoveSelected : offlineAddSelected),
+            void runSelection(async () => {
+              await hidePhotos(photoTarget.uids, false);
+              settle(acting);
+            }),
         },
-        {
-          key: "download",
-          label: t("selection.download"),
-          icon: <DownloadIcon size={14} />,
-          onSelect: () => void runSelection(downloadSelected),
+        hide: uidFilter?.back !== "hidden" && {
+          key: "hide",
+          label: t("selection.hide"),
+          icon: <VisibilityOffIcon />,
+          onSelect: () => setConfirmHide(photoTarget.uids),
         },
-        ...(selected.size === 1 && localUids.has(photoMenu.target)
-          ? [
-              {
-                key: "reveal",
-                label: t("selection.showInFolder"),
-                icon: <FolderOpenIcon size={14} />,
-                onSelect: () =>
-                  void invoke("reveal_photo", { uid: photoMenu.target }).catch((e) =>
-                    setToast(String(e)),
-                  ),
-              },
-            ]
-          : []),
-        uidFilter?.back === "hidden"
-          ? {
-              key: "unhide",
-              label: t("selection.unhide"),
-              icon: <VisibilityIcon size={14} />,
-              onSelect: () => void runSelection(async () => {
-                await hidePhotos([...selected], false);
-                sel.clear();
-              }),
-            }
-          : {
-              key: "hide",
-              label: t("selection.hide"),
-              icon: <VisibilityOffIcon size={14} />,
-              onSelect: () => setConfirmHide([...selected]),
-            },
-        {
-          key: "trash",
-          label: t("selection.trash"),
-          icon: <TrashIcon size={14} />,
-          separator: true,
-          danger: true,
-          onSelect: () => setConfirmTrash(true),
-        },
-      ]
+        trash: { key: "trash", label: t("selection.trash"), icon: <TrashIcon />, danger: true, onSelect: () => setConfirmTrash(acting) },
+      }))
     : [];
+
+  const backgroundRows: Record<BackgroundItem, MenuAction> = {
+    uploadFiles: { key: "uploadFiles", label: t("upload.files"), icon: <FileIcon size={17} />, onSelect: () => void pickAndUpload(false) },
+    uploadFolder: { key: "uploadFolder", label: t("upload.folder"), icon: <FolderIcon size={17} />, onSelect: () => void pickAndUpload(true) },
+    newAlbum: { key: "newAlbum", label: t("albums.newAlbum"), icon: <LibraryAddIcon />, onSelect: () => setAlbumCreating(true) },
+    uploadFolderAsAlbum: {
+      key: "uploadFolderAsAlbum",
+      label: t("upload.folderAsAlbum"),
+      icon: <FolderIcon size={17} />,
+      onSelect: () => void pickAndUpload(true),
+    },
+    uploadIntoNewAlbum: {
+      key: "uploadIntoNewAlbum",
+      label: t("upload.filesIntoNewAlbum"),
+      icon: <FileIcon size={17} />,
+      onSelect: () => {
+        uploadIntoCreated.current = true;
+        setAlbumCreating(true);
+      },
+    },
+    addFromLibrary: { key: "addFromLibrary", label: t("albums.addFromLibrary"), icon: <LibraryAddIcon />, onSelect: () => setAddPhotosOpen(true) },
+    addFromComputer: {
+      key: "addFromComputer",
+      label: t("albums.addFromComputer"),
+      icon: <UploadArrowIcon />,
+      onSelect: () => albumOpen && void uploadIntoAlbum(albumOpen),
+    },
+    reload: { key: "reload", label: t("menu.reload"), icon: <RefreshIcon />, onSelect: () => window.dispatchEvent(new Event("pfp-refresh")) },
+  };
+  const backgroundActions: MenuAction[] = menuOf<MenuAction>(
+    backgroundMenuItems({
+      view,
+      filtered: !!uidFilter,
+      albumOpen: !!albumOpen,
+      arranging: photoArranging || albumArranging,
+      libraryPage,
+      overPage: uploadOpen || settingsOpen,
+    }).map((group) => group.map((item) => backgroundRows[item])),
+  );
 
   return (
     <div className={`gallery${sidebar ? " has-sidebar" : ""}`}>
@@ -3417,12 +3812,13 @@ export function Photos({
           onQuery={onGlobalQuery}
           pills={searchPills}
           onClearAll={clearSearch}
-          suggestions={searchSuggestions}
+          suggestions={view === "myfiles" ? [] : searchSuggestions}
           labelChips={labelSearch.chips}
           clearable={searchClearable}
+          dropdown={myFilesDropdown}
           activity={activity}
           dragging={uploads.dragging}
-          onUpload={() => openUpload()}
+          onUpload={stripUpload}
           onSettings={() => openSettings()}
         />
       )}
@@ -3430,6 +3826,7 @@ export function Photos({
       {sidebar && (
         <Sidebar
           sections={sidebarSections}
+          bottom={sidebarBottom}
           onSettings={() => openSettings()}
           onSignOut={onSignOut}
           collapsed={settings.sidebarCollapsed}
@@ -3441,13 +3838,14 @@ export function Photos({
         />
       )}
       <div className={`g-main${sidebar && view === "albums" && libraryPage === "map" ? " map-full" : ""}`}>
+      {view !== "myfiles" && view !== "computers" && (
       <div className="g-topbar">
         {view === "photos" && uidFilter && sidebar && uidFilter.back === "albums" && (
           <>
             <div className="g-pagehead">
               <h1 className="g-pagetitle">{uidFilter.name}</h1>
               <span className="g-pagesub">
-                {t(filtered.length === 1 ? "common.photoCount.one" : "common.photoCount.other", { count: filtered.length })}
+                {tn("common.photoCount", filtered.length)}
               </span>
             </div>
             <div className="g-spacer" data-tauri-drag-region="" />
@@ -3486,7 +3884,7 @@ export function Photos({
             </button>
             <span className="g-crumbtitle">{uidFilter.name}</span>
             <span className="g-crumbcount">
-              {t(filtered.length === 1 ? "common.photoCount.one" : "common.photoCount.other", { count: filtered.length })}
+              {tn("common.photoCount", filtered.length)}
             </span>
             <div className="g-spacer" data-tauri-drag-region={sidebar ? "" : undefined} />
             {uidFilter.personId && settings.localFaces && (
@@ -3538,6 +3936,7 @@ export function Photos({
                         query.trim(),
                         datePin ? dateLabel(datePin, lang) : "",
                         ...namePins.map((p) => p.name),
+                        ...namePillTexts,
                         ...labelSearch.pills.map((p) => p.label),
                       ]
                         .filter(Boolean)
@@ -3548,7 +3947,7 @@ export function Photos({
               </h1>
               <span className="g-pagesub">
                 {hidingKnown && !(loading && items.length === 0)
-                  ? t(shown.length === 1 ? "common.photoCount.one" : "common.photoCount.other", { count: shown.length })
+                  ? tn("common.photoCount", shown.length)
                   : " "}
               </span>
             </div>
@@ -3638,8 +4037,20 @@ export function Photos({
                               : "library.map",
                 )}
               </h1>
+              {libraryPage === "hidden" && hiddenAccess !== "locked" && (
+                <span className="g-pagesub">{tn("common.photoCount", hiddenShown.length)}</span>
+              )}
             </div>
             <div className="g-spacer" data-tauri-drag-region="" />
+            {hiddenToolButtons}
+            {libraryPage === "calendar" && (
+              <div className="g-tools">
+                <CalendarLayoutSwitch
+                  layout={readCalendarLayout(settings.calendarLayout)}
+                  onLayout={(calendarLayout) => updateSettings({ ...settings, calendarLayout })}
+                />
+              </div>
+            )}
           </>
         )}
         {view === "albums" && libraryPage && !(sidebar && !(libraryPage === "collection" && collectionSection)) && (
@@ -3680,7 +4091,19 @@ export function Photos({
                               : "library.map",
                   )}
             </span>
+            {libraryPage === "hidden" && hiddenAccess !== "locked" && (
+              <span className="g-crumbcount">{tn("common.photoCount", hiddenShown.length)}</span>
+            )}
             <div className="g-spacer" data-tauri-drag-region={sidebar ? "" : undefined} />
+            {hiddenToolButtons}
+            {libraryPage === "calendar" && (
+              <div className="g-tools">
+                <CalendarLayoutSwitch
+                  layout={readCalendarLayout(settings.calendarLayout)}
+                  onLayout={(calendarLayout) => updateSettings({ ...settings, calendarLayout })}
+                />
+              </div>
+            )}
           </>
         )}
         {view === "albums" && !albumOpen && !libraryPage && sidebar && (
@@ -3693,7 +4116,7 @@ export function Photos({
                 {arranging
                   ? t("albums.arrangeSub")
                   : warm.albums
-                    ? t(warm.albums.length === 1 ? "albums.countLabel.one" : "albums.countLabel.other", { count: warm.albums.length })
+                    ? tn("albums.countLabel", shownAlbums(warm.albums, albumQuery, hidden.isAlbum).length)
                     : "\u00a0"}
               </span>
             </div>
@@ -3710,6 +4133,10 @@ export function Photos({
                 }} title={t("sort.title")}>
                   <SortIcon size={18} />
                   <ChevronDownIcon size={15} />
+                </button>
+                <button className="mfv-btn" onClick={() => setAlbumCreating(true)} title={t("albums.newAlbum")}>
+                  <LibraryAddIcon size={16} />
+                  <span>{t("albums.newAlbum")}</span>
                 </button>
               </div>
             )}
@@ -3828,24 +4255,25 @@ export function Photos({
         {view === "trash" && sidebar && (
           <>
             <div className="g-pagehead">
-              <div className="g-pagetitlerow">
-                <h1 className="g-pagetitle">{t("nav.trash")}</h1>
-                {!!trashCount && (
-                  <button
-                    className="g-titleact danger"
-                    disabled={!!emptying}
-                    onClick={() => setConfirmEmpty([...trashListed.current])}
-                    title={t("trash.emptyAction")}
-                    aria-label={t("trash.emptyAction")}
-                  >
-                    <DeleteForeverIcon size={19} />
-                  </button>
-                )}
-              </div>
-              <span className="g-pagesub">{t(shownTrashCount === 1 ? "common.photoCount.one" : "common.photoCount.other", { count: shownTrashCount ?? 0 })}</span>
+              <h1 className="g-pagetitle">{t("nav.trash")}</h1>
+              <span className="g-pagesub">
+                {shownTrashCount === null ? "\u00a0" : tn(myFilesOn ? "myFilesView.selectedCount" : "common.photoCount", shownTrashCount)}
+              </span>
               {emptyingLine}
             </div>
             <div className="g-spacer" data-tauri-drag-region="" />
+            <div ref={setTrashTools} />
+            {!!trashCount && (
+              <button
+                className="mfv-btn danger"
+                disabled={!!emptying}
+                onClick={() => setConfirmEmpty([...trashListed.current])}
+                title={t("trash.emptyAction")}
+              >
+                <DeleteForeverIcon size={16} />
+                <span>{t("trash.emptyAction")}</span>
+              </button>
+            )}
           </>
         )}
         {view === "trash" && !sidebar && (
@@ -3900,6 +4328,7 @@ export function Photos({
           />
         )}
       </div>
+      )}
 
       {menuOpen && !sidebar && (
         <ProfileMenu
@@ -3927,20 +4356,20 @@ export function Photos({
       )}
 
 
-      {view === "photos" && filterShown.value && (
+      {(view === "photos" || hiddenTools) && filterShown.value && (
         <FilterPanel
           categories={categories}
           onToggleCategory={toggleCategory}
           mediaType={mediaType}
           onMediaType={setMediaType}
-          labels={labelsByUse}
+          labels={hiddenTools ? [] : labelsByUse}
           labelFilter={labelFilter}
           onLabelFilter={pickLabelsInPanel}
           page={filterPage}
           onPage={setFilterPage}
           omitVideoCategory={sidebar}
           anchor={sidebar ? filterAnchor : undefined}
-          activeCount={activeFilterCount}
+          activeCount={hiddenTools ? hiddenFilterCount : activeFilterCount}
           onReset={resetFilter}
           onClose={closeFilter}
           closing={filterShown.leaving}
@@ -3973,7 +4402,38 @@ export function Photos({
         </div>
       )}
 
-      {/* Albums and Shared run their own selection, so only bind ours here. */}
+      {view === "myfiles" ? (
+        <MyFiles
+          active={!settingsOpen && !uploadOpen}
+          layout={readAlbumLayout(settings.myFilesLayout)}
+          onLayout={(myFilesLayout) => updateSettings({ ...settings, myFilesLayout })}
+          reloadKey={reloadKey}
+          focus={myFilesFocus}
+          divertDrops={uploads.divertDrops}
+          claimUpload={claimMyFilesUpload}
+          onImport={(files, move) => {
+            void uploads.startMyFilesImport([], files, move, true);
+            openUpload();
+          }}
+          onToast={setToast}
+          onTransfer={setMyFilesTransfer}
+          onPlace={setMyFilesPlace}
+          onComputers={() => goToView("computers")}
+          offline={offline}
+        />
+      ) : view === "computers" ? (
+        <Computers
+          reloadKey={reloadKey}
+          layout={readAlbumLayout(settings.computersLayout)}
+          onLayout={(computersLayout) => updateSettings({ ...settings, computersLayout })}
+          onToast={setToast}
+          onOpen={(device) => {
+            goToView("myfiles");
+            setMyFilesFocus({ folderUid: device.rootFolderUid, uid: "", device: device.name });
+          }}
+        />
+      ) : (
+      /* Albums and Shared run their own selection, so only bind ours here. */
       <div
         className={`g-scroll${view === "albums" && libraryPage === "map" ? " map-mode" : ""}${
           (findOpen && view === "photos" && uidFilter?.personId) ||
@@ -3983,7 +4443,26 @@ export function Photos({
         }`}
         ref={scrollRef}
         onWheel={onWheel}
-        {...(view === "photos" ? sel.containerProps : {})}
+        onContextMenu={(e) => {
+          // The empty space answers here, so the shell's own menu does not open over the page.
+          e.preventDefault();
+          e.stopPropagation();
+          const onDialog = (e.target as HTMLElement).closest(".cf-backdrop, .st-backdrop, .ap-veil, .lbx");
+          const keyed = view === "photos" && !onDialog && fromKeyboard(e) ? keyboardTarget(selected) : null;
+          if (keyed) {
+            const cell = scrollRef.current?.querySelector(`[data-uid="${CSS.escape(keyed.uids[0])}"]`);
+            setPhotoMenu({ ...menuPoint(e, cell?.getBoundingClientRect()), target: keyed.uids[0] });
+          } else if (!onDialog && backgroundActions.length > 0) setBackgroundAt({ x: e.clientX, y: e.clientY });
+        }}
+        {...(view === "photos"
+          ? sel.containerProps
+          : hiddenTools
+            ? hiddenSel.containerProps
+            : peopleOn
+              ? peopleSelection.containerProps
+              : view === "trash" || (view === "albums" && (albumOpen || !libraryPage || libraryPage === "duplicates"))
+                ? { onMouseDown: (e: React.MouseEvent) => pageBandStart.current?.(e) }
+                : {})}
       >
         {/* A gentle cross-fade on the view swap, keyed to the view, so switching tabs
             fades in rather than snapping. */}
@@ -3999,14 +4478,9 @@ export function Photos({
                 sub={
                   photoArranging
                     ? arrangeState.selected > 0
-                      ? t(arrangeState.selected === 1 ? "selection.count.one" : "selection.count.other", {
-                          count: arrangeState.selected,
-                        })
+                      ? tn("selection.count", arrangeState.selected)
                       : t("albums.arrangePhotosSub")
-                    : `${albumSpan ? photoSpanLabel(albumSpan, locale) : albumDateLabel(albumOpen.lastActivityTime)} · ${t(
-                        albumOpen.photoCount === 1 ? "common.photoCount.one" : "common.photoCount.other",
-                        { count: albumOpen.photoCount },
-                      )}`
+                    : `${albumSpan ? photoSpanLabel(albumSpan, locale) : albumDateLabel(albumOpen.lastActivityTime)} · ${tn("common.photoCount", albumOpen.photoCount)}`
                 }
               >
                 {photoArranging ? (
@@ -4089,6 +4563,7 @@ export function Photos({
             {libraryPage === "calendar" ? (
               <CalendarView
                 items={calendarItems}
+                layout={readCalendarLayout(settings.calendarLayout)}
                 month={calendarMonth}
                 onMonth={setCalendarMonth}
                 onOpenDay={(title, uids) => openFiltered({ name: title, uids: new Set(uids), back: "calendar" })}
@@ -4149,27 +4624,42 @@ export function Photos({
                 loaded={localEntries.loaded}
                 scanning={scanLine}
                 cardSize={Math.round((albumCellSize * 140) / 190)}
-                onOpen={(entry) =>
-                  openFiltered({ name: entry.name, uids: new Set(entry.uids), back: "people", personId: entry.personId })
-                }
+                onOpen={(entry) => {
+                  if (!peopleSelection.wasDragging())
+                    openFiltered({ name: entry.name, uids: new Set(entry.uids), back: "people", personId: entry.personId });
+                }}
               />
             ) : libraryPage === "hidden" ? (
               <Hidden
                 access={hiddenAccess}
                 onAccess={setHiddenAccess}
-                photos={hiddenPhotos}
+                photos={hiddenShown}
+                byName={timelineSort.by === "name"}
+                filterActive={hiddenFilterCount > 0}
+                sel={hiddenSel}
                 albums={hiddenAlbums}
                 cellSize={cellSize}
                 cardSize={Math.round((albumCellSize * 140) / 190)}
                 onOpenPhoto={(uid) => {
-                  openFiltered({ name: t("hidden.title"), uids: new Set(hiddenPhotos.map((p) => p.uid)), back: "hidden", includeHidden: true });
-                  setOpenOnShow(uid);
+                  const at = hiddenShown.findIndex((p) => p.uid === uid);
+                  if (at >= 0) setLightboxIdx(at);
                 }}
                 onOpenAlbum={(album) => {
                   setLibraryPage(null);
                   setAlbumOpen(album);
                 }}
                 onEditDate={openDateEdit}
+                onEditPlace={openPlaceEdit}
+                onEditMeta={openMetaEdit}
+                onFavorite={(uids, favorite) => void favoriteSelected(favorite, uids)}
+                onRename={(uid) => void openRenamePhoto(uid)}
+                onDownload={(uids) => void runSelection(() => downloadSelected(uids))}
+                offline={offlineUids}
+                onOffline={(uids, keep) =>
+                  void runSelection(() => (keep ? offlineAddSelected(uids) : offlineRemoveSelected(uids)))
+                }
+                onTrash={setConfirmTrash}
+                busy={selectionBusy}
                 onUnhidePhotos={(uids) => void hidePhotos(uids, false)}
                 onUnhideAlbum={(album) => void hideAlbum(album, false)}
               />
@@ -4185,6 +4675,7 @@ export function Photos({
               />
             ) : libraryPage === "duplicates" ? (
               <Duplicates
+                bandStart={pageBandStart}
                 onView={(uids, at) => {
                   openFiltered({ name: t("duplicates.title"), uids: new Set(uids), back: "duplicates" });
                   setOpenOnShow(at);
@@ -4235,7 +4726,7 @@ export function Photos({
                   offlineUids={offlineUids}
                   reloadKey={reloadKey}
                   initial={warm.albums}
-                  onChanged={bumpReload}
+                  onChanged={reloadWithHidden}
                   onPhotoUids={setAlbumPhotoUids}
                   onSpan={setAlbumSpan}
                   onEditDate={openDateEdit}
@@ -4253,6 +4744,7 @@ export function Photos({
                   onFavoriteChanged={handleFavoriteChanged}
                   onData={warm.putAlbums}
                   hidden={hidden}
+                  bandStart={pageBandStart}
                 />
               </>
             )}
@@ -4272,9 +4764,7 @@ export function Photos({
                       : []),
                   ...(sharedCount != null
                     ? [
-                        t(sharedCount === 1 ? "common.photoCount.one" : "common.photoCount.other", {
-                          count: sharedCount,
-                        }),
+                        tn("common.photoCount", sharedCount),
                       ]
                     : []),
                 ].join(" · ")}
@@ -4316,10 +4806,10 @@ export function Photos({
               tab={sharedTab}
               open={sharedAlbumOpen}
               onOpenChange={setSharedAlbumOpen}
-              // Only the tab the warm read covers; the other one reads itself.
-              initial={sharedTab === "by" ? warm.shared : null}
+              reloadKey={reloadKey}
+              initial={sharedTab === "by" ? warm.shared : warm.sharedWithMe}
               onCount={setSharedCount}
-              onData={(rows) => sharedTab === "by" && warm.putShared(rows)}
+              onData={(rows) => (sharedTab === "by" ? warm.putShared(rows) : warm.putSharedWithMe(rows))}
               onPhotoUids={setSharedAlbumPhotoUids}
               onSpan={setSharedSpan}
               invitations={invitations}
@@ -4331,12 +4821,19 @@ export function Photos({
           </>
         ) : view === "trash" ? (
           <Trash
+            bandStart={pageBandStart}
             cellSize={cellSize}
             reloadKey={reloadKey + trashReload}
             initial={warm.trash}
+            initialFiles={warm.trashFiles}
             onListed={onTrashListed}
+            myFiles={myFilesOn}
             onRestored={bumpReload}
             onData={warm.putTrash}
+            onFilesData={warm.putTrashFiles}
+            prefs={trashPrefs}
+            onPrefs={(trashView) => updateSettings({ ...settings, trashView })}
+            toolsSlot={trashTools}
           />
         ) : (
           <>
@@ -4365,9 +4862,7 @@ export function Photos({
                       </span>
                       <span className="g-sres-name">{a.name || t("albums.untitled")}</span>
                       <span className="g-sres-count">
-                        {t(a.photoCount === 1 ? "common.photoCount.one" : "common.photoCount.other", {
-                          count: a.photoCount,
-                        })}
+                        {tn("common.photoCount", a.photoCount)}
                       </span>
                     </button>
                   ))}
@@ -4378,12 +4873,12 @@ export function Photos({
             {!loading && hidingKnown && shown.length === 0 && albumMatches.length === 0 && !error && (
               <div className="g-empty">
                 <p className="g-empty-title">
-                  {activeFilterCount > 0 || hasText ? t("photos.noMatches") : t("photos.noPhotos")}
+                  {activeFilterCount > 0 || namesSearched ? t("photos.noMatches") : t("photos.noPhotos")}
                 </p>
-                {!(activeFilterCount > 0 || hasText) && (
+                {!(activeFilterCount > 0 || namesSearched) && (
                   <p className="g-empty-sub">{t("photos.noPhotosSub")}</p>
                 )}
-                {hasText && indexing && (
+                {namesSearched && indexing && (
                   <p className="g-empty-sub">{t("photos.stillIndexing")}</p>
                 )}
               </div>
@@ -4393,13 +4888,15 @@ export function Photos({
               scrollRef={scrollRef}
               sections={virtualSections}
               cellSize={cellSize}
+              pills={{
+                label: timelineSort.by === "name" ? undefined : (s) => (s.key === t("search.byContent") ? null : s.key),
+                toTop: selected.size === 0,
+              }}
               header={timelineSort.by === "name" ? undefined : (s) => (
                 <div className="g-monthhdr">
                   <span className="g-monthtitle">{s.key}</span>
                   <span className="g-monthcount">
-                    {t(s.items.length === 1 ? "common.photoCount.one" : "common.photoCount.other", {
-                      count: s.items.length,
-                    })}
+                    {tn("common.photoCount", s.items.length)}
                   </span>
                 </div>
               )}
@@ -4411,6 +4908,7 @@ export function Photos({
                   onToggle={sel.toggle}
                   onOpen={onCellClick}
                   onContext={onCellContext}
+                  outlined={photoTarget?.outlined}
                   offlineUids={offlineUids}
                   localUids={localUids}
                 />
@@ -4420,6 +4918,7 @@ export function Photos({
         )}
         </div>
       </div>
+      )}
       {dateEditUids && (view === "photos" || view === "albums") && (
         <DateEditPanel
           key={`${dateEditMode}-${dateEditOpens}`}
@@ -4429,7 +4928,7 @@ export function Photos({
           onStarted={() => {
             setDateStatus(null); // not the last run's result until the first reading of this one
             startedRun("date");
-            sel.clear();
+            sel.settleAfter(dateEditUids);
           }}
           onClose={() => setDateEditUids(null)}
           top={scrollRef.current?.offsetTop ?? 0}
@@ -4441,7 +4940,7 @@ export function Photos({
           status={dateStatus}
           onStarted={() => {
             startedRun("place");
-            sel.clear();
+            sel.settleAfter(placeEditUids);
           }}
           onClose={() => setPlaceEditUids(null)}
           top={scrollRef.current?.offsetTop ?? 0}
@@ -4455,7 +4954,7 @@ export function Photos({
           status={dateStatus}
           onStarted={() => {
             startedRun("meta");
-            sel.clear();
+            sel.settleAfter(metaEdit.uids);
           }}
           onClose={() => setMetaEdit(null)}
           top={scrollRef.current?.offsetTop ?? 0}
@@ -4471,6 +4970,7 @@ export function Photos({
           top={scrollRef.current?.offsetTop ?? 0}
         />
       )}
+      {peopleOn && <Marquee rect={peopleSelection.marquee} />}
       {view === "albums" && libraryPage === "people" && settings.localFaces && (
         <SelectionBar
           count={peopleSel.size}
@@ -4514,14 +5014,14 @@ export function Photos({
             {
               key: "merge",
               label: t("faces.mergeWith"),
-              icon: <CallMergeIcon size={17} />,
+              icon: <CallMergeIcon />,
               separator: true,
               onSelect: () => setMergeFor(peopleMenu.entry),
             },
             {
               key: "hide",
               label: t("faces.hide"),
-              icon: <VisibilityOffIcon size={17} />,
+              icon: <VisibilityOffIcon />,
               onSelect: () => setHidePeople([peopleMenu.entry.personId!]),
             },
             {
@@ -4546,7 +5046,7 @@ export function Photos({
       {explorerOff !== null && (
         <Confirm
           title={t("explorerOff.title")}
-          message={explorerOff > 0 ? t("explorerOff.messageLeft", { count: explorerOff.toLocaleString() }) : t("explorerOff.message")}
+          message={explorerOff > 0 ? tn("explorerOff.messageLeft", explorerOff, { count: explorerOff.toLocaleString(locale) }) : t("explorerOff.message")}
           confirmLabel={t("explorerOff.openSettings")}
           cancelLabel={t("common.close")}
           onCancel={() => setExplorerOff(null)}
@@ -4606,12 +5106,17 @@ export function Photos({
           account={account}
           onSignOut={onSignOut}
           activity={activity}
-          onOpenActivity={openUpload}
+          onOpenActivity={() => openUpload()}
           onMyFilesImport={(folders, files, move) => {
             void uploads.startMyFilesImport(folders, files, move);
             openUpload();
           }}
           onOpenDuplicates={sidebar ? undefined : () => openLibrary("duplicates")}
+          onOpenPhoto={(uid, uids) => {
+            setSettingsOpen(false);
+            openFiltered({ name: t("scanMisses.title"), uids: new Set(uids), back: "people" });
+            setOpenOnShow(uid);
+          }}
         />
       )}
       {uploadOpen && (
@@ -4620,12 +5125,23 @@ export function Photos({
           running={uploads.running}
           error={uploads.error}
           nothingFound={uploads.nothingFound}
+          notMedia={uploads.notMedia}
           start={uploads.start}
           startImport={uploads.startImport}
           cancel={uploads.cancel}
           clear={uploads.clear}
           sync={syncInfo}
+          into={uploadInto}
           onClose={() => setUploadOpen(false)}
+          onOpenMyFilesFolder={
+            myFilesOn
+              ? (folderUid, path) => {
+                  setUploadOpen(false);
+                  goToView("myfiles");
+                  setMyFilesFocus({ folderUid, uid: "", folderPath: path });
+                }
+              : undefined
+          }
         />
       )}
       </div>
@@ -4664,25 +5180,28 @@ export function Photos({
           <Marquee rect={sel.marquee} />
           <SelectionBar
             count={selected.size}
+            videoCount={selectedVideoCount}
             busy={selectionBusy}
             onCancel={sel.clear}
-            onAddToAlbum={() => setPickAlbum(true)}
-            onLabels={settings.driveLabels ? openLabelPicker : undefined}
+            onAddToAlbum={offeredFor(uidFilter?.back === "hidden", "album") ? () => setPickAlbum("selection") : undefined}
+            onLabels={settings.driveLabels && offeredFor(uidFilter?.back === "hidden", "labels") ? () => openLabelPicker() : undefined}
             onEditDate={() => openDateEdit([...selected])}
             onEditPlace={() => openPlaceEdit([...selected])}
-            onCompress={() => setCompressAsk([...selected])}
-            onMakeGif={oneVideo ? () => setGifFor(oneVideo) : undefined}
-            onMakeCollage={collageUids ? () => setCollageFor(collageUids) : undefined}
-            onDownload={() => void runSelection(downloadSelected)}
+            onCompress={offeredFor(uidFilter?.back === "hidden", "compress") ? () => setCompressAsk([...selected]) : undefined}
+            onMakeGif={oneVideo && offeredFor(uidFilter?.back === "hidden", "makeGif") ? () => setGifFor(oneVideo) : undefined}
+            onMakeCollage={
+              collageUids && offeredFor(uidFilter?.back === "hidden", "makeCollage") ? () => setCollageFor(collageUids) : undefined
+            }
+            onDownload={() => void runSelection(() => downloadSelected())}
             // Local copies to free exist only in the File Explorer folder, on Windows.
             onFreeUp={isWindows ? () => void runSelection(freeUpSelected) : undefined}
             onOfflineAdd={
-              allSelectedOffline ? undefined : () => void runSelection(offlineAddSelected)
+              allSelectedOffline ? undefined : () => void runSelection(() => offlineAddSelected())
             }
             onOfflineRemove={
-              allSelectedOffline ? () => void runSelection(offlineRemoveSelected) : undefined
+              allSelectedOffline ? () => void runSelection(() => offlineRemoveSelected()) : undefined
             }
-            onTrash={() => setConfirmTrash(true)}
+            onTrash={() => setConfirmTrash("selection")}
             onHide={uidFilter?.back === "hidden" ? undefined : () => setConfirmHide([...selected])}
             onUnhide={
               uidFilter?.back === "hidden"
@@ -4730,21 +5249,21 @@ export function Photos({
                   {
                     key: "taken",
                     label: t("sort.taken"),
-                    icon: <CalendarIcon size={17} />,
+                    icon: <CalendarIcon />,
                     checked: timelineSort.by === "taken",
                     onSelect: () => setTimelineSort((s) => ({ ...s, by: "taken" })),
                   },
                   {
                     key: "name",
                     label: t("sort.name"),
-                    icon: <TextIcon size={17} />,
+                    icon: <TextIcon />,
                     checked: timelineSort.by === "name",
                     onSelect: () => setTimelineSort((s) => ({ ...s, by: "name" })),
                   },
                   {
                     key: "asc",
                     label: t("sort.ascending"),
-                    icon: <ArrowUpIcon size={17} />,
+                    icon: <ArrowUpIcon />,
                     checked: timelineSort.asc,
                     separator: true,
                     onSelect: () => setTimelineSort((s) => ({ ...s, asc: true })),
@@ -4752,7 +5271,7 @@ export function Photos({
                   {
                     key: "desc",
                     label: t("sort.descending"),
-                    icon: <ArrowDownIcon size={17} />,
+                    icon: <ArrowDownIcon />,
                     checked: !timelineSort.asc,
                     onSelect: () => setTimelineSort((s) => ({ ...s, asc: false })),
                   },
@@ -4769,6 +5288,10 @@ export function Photos({
           onClose={() => setAlbumSortAt(null)}
           actions={albumViewActions}
         />
+      )}
+
+      {backgroundAt && backgroundActions.length > 0 && (
+        <ContextMenu x={backgroundAt.x} y={backgroundAt.y} actions={backgroundActions} onClose={() => setBackgroundAt(null)} />
       )}
 
       {albumMenu && (
@@ -4790,13 +5313,13 @@ export function Photos({
             {
               key: "library",
               label: t("albums.addFromLibrary"),
-              icon: <LibraryAddIcon size={14} />,
+              icon: <LibraryAddIcon />,
               onSelect: () => setAddPhotosOpen(true),
             },
             {
               key: "computer",
               label: t("albums.addFromComputer"),
-              icon: <UploadArrowIcon size={14} />,
+              icon: <UploadArrowIcon />,
               onSelect: () => void uploadIntoAlbum(albumOpen),
             },
           ]}
@@ -4813,13 +5336,13 @@ export function Photos({
             {
               key: "slideshow",
               label: t("slideshow.albumPlay"),
-              icon: <SlideshowIcon size={14} />,
+              icon: <SlideshowIcon />,
               onSelect: () => setAlbumSlideshow((n) => n + 1),
             },
             {
               key: "contents",
               label: t("viewer.contents"),
-              icon: <ListIcon size={14} />,
+              icon: <ListIcon />,
               onSelect: () => setAlbumContents((n) => n + 1),
             },
             {
@@ -4844,14 +5367,14 @@ export function Photos({
             {
               key: "photos:arrange",
               label: t("albums.arrangePhotos"),
-              icon: <DragHandleIcon size={14} />,
+              icon: <DragHandleIcon />,
               disabled: albumPhotoUids.length < 2,
               onSelect: () => setPhotoArranging(true),
             },
             {
               key: "rename",
               label: t("albums.rename"),
-              icon: <PencilIcon size={14} />,
+              icon: <PencilIcon />,
               onSelect: () => {
                 setAlbumTarget(albumOpen);
                 setAlbumRenaming(true);
@@ -4861,19 +5384,19 @@ export function Photos({
               ? {
                   key: "unhide",
                   label: t("hidden.unhideAlbum"),
-                  icon: <VisibilityIcon size={14} />,
+                  icon: <VisibilityIcon />,
                   onSelect: () => void hideAlbum(albumOpen, false),
                 }
               : {
                   key: "hide",
                   label: t("hidden.hideAlbum"),
-                  icon: <VisibilityOffIcon size={14} />,
+                  icon: <VisibilityOffIcon />,
                   onSelect: () => setConfirmHideAlbum(albumOpen),
                 },
             {
               key: "delete",
               label: t("albums.delete"),
-              icon: <TrashIcon size={14} />,
+              icon: <TrashIcon />,
               separator: true,
               danger: true,
               onSelect: () => {
@@ -4912,7 +5435,7 @@ export function Photos({
           onClose={() => setGifFor(null)}
           onSaved={() => {
             setGifFor(null);
-            sel.clear();
+            sel.settleAfter([gifFor]);
             setToast(t("gif.toast"));
             bumpReload();
           }}
@@ -4927,7 +5450,7 @@ export function Photos({
           onClose={() => setCollageFor(null)}
           onSaved={() => {
             setCollageFor(null);
-            sel.clear();
+            sel.settleAfter(collageFor);
             setToast(t("collage.toast"));
             bumpReload();
           }}
@@ -4937,16 +5460,18 @@ export function Photos({
       {compressAsk && (
         <Confirm
           title={t("compress.confirmTitle")}
-          message={t("compress.confirmMessage", { count: compressAsk.length })}
+          message={tn("compress.confirmMessage", compressAsk.length)}
           confirmLabel={t("compress.confirm", { count: compressAsk.length })}
           onConfirm={() => void startCompress(compressAsk)}
           onCancel={() => setCompressAsk(null)}
         />
       )}
 
-      {(downloading || toast || compressStatus) && (
+      {(downloading || toast || compressStatus || myFilesTransfer) && (
         <div className="g-toast">
-          {!downloading && !toast && compressStatus ? (
+          {!downloading && !toast && myFilesTransfer ? (
+            myFilesTransfer
+          ) : !downloading && !toast && compressStatus ? (
             <div className="g-toast-save cc-toast">
               <span>
                 {t("compress.running", {
@@ -4998,7 +5523,7 @@ export function Photos({
             setConfirmHide(null);
             void runSelection(async () => {
               await hidePhotos(uids, true);
-              sel.clear();
+              sel.settleAfter(uids);
             });
           }}
         />
@@ -5021,16 +5546,13 @@ export function Photos({
       {confirmTrash && (
         <Confirm
           title={t("confirm.trashTitle")}
-          message={t(
-            selected.size === 1 ? "confirm.trashCount.one" : "confirm.trashCount.other",
-            { count: selected.size },
-          )}
+          message={tn("confirm.trashCount", uidsOf(confirmTrash).length)}
           confirmLabel={t("confirm.trashConfirm")}
           danger
-          onCancel={() => setConfirmTrash(false)}
+          onCancel={() => setConfirmTrash(null)}
           onConfirm={() => {
-            setConfirmTrash(false);
-            void runSelection(trashSelected);
+            setConfirmTrash(null);
+            void runSelection(() => trashSelected(confirmTrash));
           }}
         />
       )}
@@ -5061,10 +5583,10 @@ export function Photos({
 
       {pickAlbum && (
         <AlbumPicker
-          count={selected.size}
+          count={uidsOf(pickAlbum).length}
           busy={albumBusy}
-          onPick={(albumUid) => void addSelectedToAlbum(albumUid)}
-          onCancel={() => setPickAlbum(false)}
+          onPick={(albumUid) => void addSelectedToAlbum(albumUid, pickAlbum)}
+          onCancel={() => setPickAlbum(null)}
         />
       )}
 
@@ -5074,7 +5596,10 @@ export function Photos({
           confirmLabel={t("albums.create")}
           busy={albumBusy}
           onConfirm={(name) => void createAlbum(name)}
-          onCancel={() => setAlbumCreating(false)}
+          onCancel={() => {
+            uploadIntoCreated.current = false;
+            setAlbumCreating(false);
+          }}
         />
       )}
 
@@ -5091,16 +5616,18 @@ export function Photos({
 
       {albumShareTarget && (
         <ShareDialog
-          uid={albumShareTarget.uid}
-          title={albumShareTarget.name || t("albums.untitled")}
+          nodeUid={albumShareTarget.uid}
+          name={albumShareTarget.name || t("albums.untitled")}
+          kind="album"
           onClose={() => setAlbumShareTarget(null)}
         />
       )}
 
       {sharingPhoto && (
         <ShareDialog
-          uid={sharingPhoto.uid}
-          title={sharingPhoto.name}
+          nodeUid={sharingPhoto.uid}
+          name={sharingPhoto.name}
+          kind="photo"
           onClose={() => setSharingPhoto(null)}
         />
       )}
@@ -5138,10 +5665,11 @@ export function Photos({
           onDateEditStarted={startedRun}
           onCompress={(uid) => setCompressAsk([uid])}
           onMakeGif={(uid) => setGifFor(uid)}
+          inHidden={currentHidden}
           detailsExtra={
-            settings.localFaces || settings.driveLabels ? (
+            showFaces || showLabels ? (
               <>
-                {settings.driveLabels && (
+                {showLabels && (
                   <PhotoLabels
                     photoKey={current.uid.slice(current.uid.indexOf("~") + 1)}
                     labels={localLabels.labels}
@@ -5149,7 +5677,7 @@ export function Photos({
                     onAdd={() => setPickLabels([current.uid.slice(current.uid.indexOf("~") + 1)])}
                   />
                 )}
-                {settings.localFaces && (
+                {showFaces && (
                   <PhotoFaces
                     uid={current.uid}
                     names={localEntries.named.map((e) => e.name)}
@@ -5171,20 +5699,34 @@ export function Photos({
           kind={videoKind(current)}
           fallbackUrl={cachedThumbnail(current.uid) ?? thumbUrl(current.uid)}
           hasPrev={lightboxIdx! > 0}
-          hasNext={lightboxIdx! < shown.length - 1}
+          hasNext={lightboxIdx! < viewerList.length - 1}
           onPrev={() => setLightboxIdx((i) => (i === null ? i : Math.max(0, i - 1)))}
           onNext={() =>
-            setLightboxIdx((i) => (i === null ? i : Math.min(shown.length - 1, i + 1)))
+            setLightboxIdx((i) => (i === null ? i : Math.min(viewerList.length - 1, i + 1)))
           }
           items={viewerItems}
           index={lightboxIdx!}
           onJump={setLightboxIdx}
-          onClose={() => setLightboxIdx(null)}
+          onClose={() => {
+            // The Hidden page stays under the viewer; it is brought to the photo the viewer ended on.
+            if (hiddenTools) document.querySelector(`.hd-page [data-uid="${CSS.escape(current.uid)}"]`)?.scrollIntoView({ block: "nearest" });
+            setLightboxIdx(null);
+          }}
           onTrashed={handleTrashed}
           onRenamed={handleRenamed}
           onEdited={handleEdited}
           isFavorite={!!current.tags?.includes(TAG.Favorite)}
           onFavoriteChanged={handleFavoriteChanged}
+          onOpenAlbum={
+            hidden.isPhoto(current.uid)
+              ? undefined
+              : (album) => {
+                  setLightboxIdx(null);
+                  setQuery("");
+                  goToView("albums");
+                  setAlbumOpen(album);
+                }
+          }
           hiding={
             hidden.photos.has(current.uid.slice(current.uid.lastIndexOf("~") + 1))
               ? { hidden: true, toggle: () => void hidePhotos([current.uid], false) }

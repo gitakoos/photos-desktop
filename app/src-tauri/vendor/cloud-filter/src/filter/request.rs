@@ -87,22 +87,12 @@ impl Request {
 
     /// The byte slice assigned to the current placeholder file/directory.
     pub fn file_blob(&self) -> &[u8] {
-        unsafe {
-            slice::from_raw_parts(
-                self.0.FileIdentity as *mut u8,
-                self.0.FileIdentityLength as usize,
-            )
-        }
+        blob(self.0.FileIdentity as *const u8, self.0.FileIdentityLength as usize)
     }
 
     /// The byte slice assigned to the current sync root on registration.
     pub fn register_blob(&self) -> &[u8] {
-        unsafe {
-            slice::from_raw_parts(
-                self.0.SyncRootIdentity as *mut u8,
-                self.0.SyncRootIdentityLength as usize,
-            )
-        }
+        blob(self.0.SyncRootIdentity as *const u8, self.0.SyncRootIdentityLength as usize)
     }
 
     // // https://docs.microsoft.com/en-us/windows/win32/api/cfapi/ne-cfapi-cf_callback_type#remarks
@@ -201,5 +191,14 @@ impl std::fmt::Debug for Process {
             .field("command_line", &self.command_line())
             .field("path", &self.path())
             .finish()
+    }
+}
+
+/// A plain folder that never became a placeholder has no identity: Windows passes a null pointer.
+fn blob<'a>(at: *const u8, len: usize) -> &'a [u8] {
+    if at.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(at, len) }
     }
 }

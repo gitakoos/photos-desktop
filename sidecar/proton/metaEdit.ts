@@ -128,6 +128,34 @@ export function applyStrip(buf: Buffer, options: StripOptions): Buffer | null {
   return isJpeg(buf) ? stripJpeg(buf, options) : stripPng(buf, options);
 }
 
+/** A JPEG or PNG with only its place taken out, with `makerNote` the maker note too; null when unreadable. */
+export function stripPlace(buf: Buffer, makerNote: boolean): Buffer | null {
+  const o: StripOptions = { location: true, camera: false, text: false };
+  const mode: StripMode = { drop: placeTiffDrop(makerNote), whole: false };
+  if (isJpeg(buf)) return stripJpeg(buf, o, mode);
+  if (isPng(buf)) return stripPng(buf, o, mode);
+  return null;
+}
+
+/** What a place strip takes from an EXIF block: the GPS directory, and with `makerNote` the maker note. */
+export function placeTiffDrop(makerNote: boolean): TiffDrop {
+  return { gps: true, exif: makerNote ? [MAKER_NOTE] : [] };
+}
+
+/** A PNG whose EXIF block is made by `edit` from the one it holds (null for none). */
+export function withPngExif(buf: Buffer, edit: (held: Buffer | null) => Buffer | null): Buffer | null {
+  if (!isPng(buf)) return null;
+  const chunks = pngChunks(buf);
+  if (!chunks) return null;
+  const held = chunks.filter((c) => c.type === "eXIf");
+  if (held.length > 1) return null;
+  const block = edit(held[0]?.data ?? null);
+  if (!block) return null;
+  const chunk = pngChunk("eXIf", block);
+  const found = held[0];
+  return found ? reassemblePng(buf, chunks, (c) => (c === found ? chunk : "keep"), []) : reassemblePng(buf, chunks, () => "keep", [chunk]);
+}
+
 export function applyMeta(buf: Buffer, change: MetaChange): Buffer | null {
   return change.kind === "strip" ? applyStrip(buf, change) : applyTextMeta(buf, change);
 }
@@ -149,6 +177,9 @@ const MAIN_TEXT = [TAG.imageDescription, TAG.copyright, 0x9c9b, 0x9c9c, 0x9c9d, 
 const MAKER_NOTE = 0x927c;
 const EXIF_CAMERA = [MAKER_NOTE, 0xa420, 0xa430, 0xa431, 0xa432, 0xa433, 0xa434, 0xa435];
 const EXIF_TEXT = [0x9286];
+
+/** What a strip takes from the EXIF block, and whether it also takes the comments and copies a place strip keeps. */
+type StripMode = { drop: TiffDrop; whole: boolean };
 
 function tiffDrop(o: StripOptions): TiffDrop {
   return {
@@ -386,17 +417,21 @@ function writeJpegText(buf: Buffer, change: TextChange): Buffer | null {
   return assemble(buf, p, (s) => replaced.get(s) ?? "keep", inserts);
 }
 
-function stripJpeg(buf: Buffer, o: StripOptions): Buffer | null {
+/** The comment the place editor leaves in a JPEG, which names the place it set. */
+const PLACE_NOTE = /^Place (set|removed) by Photos for Proton/;
+
+function stripJpeg(buf: Buffer, o: StripOptions, mode: StripMode = { drop: tiffDrop(o), whole: true }): Buffer | null {
   const p = jpegParts(buf);
   if (!p) return null;
   const decisions = new Map<Segment, Decision>();
 
   for (const s of p.segments) {
-    if (s.marker === 0xfe || idAt(buf, s, XMP_EXT_ID)) decisions.set(s, null);
+    const note = s.marker === 0xfe && PLACE_NOTE.test(buf.toString("latin1", s.start + 4, s.end));
+    if (note || (mode.whole && (s.marker === 0xfe || idAt(buf, s, XMP_EXT_ID)))) decisions.set(s, null);
   }
   for (const s of p.exif) {
     const held = exifBlock(buf, s);
-    const block = editTiff(held, {}, tiffDrop(o));
+    const block = editTiff(held, {}, mode.drop);
     if (!block) return null;
     if (block !== held) {
       const seg = appSegment(0xe1, EXIF_ID, block);
@@ -419,7 +454,7 @@ function stripJpeg(buf: Buffer, o: StripOptions): Buffer | null {
       photoshopBody(buf, s),
       (d) => !(d.record === 2 && ((o.location && IPTC_LOCATION.has(d.tag)) || (o.text && IPTC_TEXT.has(d.tag)))),
       [],
-      false,
+      !mode.whole,
     );
     if (!rebuilt) return null;
     const seg = rebuilt.length > 0 ? appSegment(0xed, PS_ID, rebuilt) : Buffer.alloc(0);
@@ -572,13 +607,16 @@ function writePngText(buf: Buffer, change: TextChange): Buffer | null {
 const PNG_CAMERA = new Set(["Software", "Source", "Hardware", "Comment"]);
 const PNG_TEXT = new Set(["Title", "Author", "Description", "Copyright", "Comment"]);
 
-function stripPng(buf: Buffer, o: StripOptions): Buffer | null {
+/** The raw profile chunks that can hold a copy of the EXIF, XMP or IPTC, and with it a place. */
+const PLACE_PROFILE = /^Raw profile type (exif|app1|xmp|iptc|8bim)$/i;
+
+function stripPng(buf: Buffer, o: StripOptions, mode: StripMode = { drop: tiffDrop(o), whole: true }): Buffer | null {
   const chunks = pngChunks(buf);
   if (!chunks) return null;
   const decisions = new Map<Chunk, Decision>();
   for (const c of chunks) {
     if (c.type === "eXIf") {
-      const block = editTiff(c.data, {}, tiffDrop(o));
+      const block = editTiff(c.data, {}, mode.drop);
       if (!block) return null;
       if (block !== c.data) decisions.set(c, pngChunk("eXIf", block));
     } else if (isTextChunk(c)) {
@@ -588,7 +626,7 @@ function stripPng(buf: Buffer, o: StripOptions): Buffer | null {
         const stripped = xml === null ? null : stripXmp(xml, o);
         if (xml === null || stripped === null) return null;
         if (stripped !== xml) decisions.set(c, itxt(XMP_KEYWORD, stripped));
-      } else if (key.startsWith("Raw profile type") || (o.camera && PNG_CAMERA.has(key)) || (o.text && PNG_TEXT.has(key))) {
+      } else if ((mode.whole ? key.startsWith("Raw profile type") : PLACE_PROFILE.test(key)) || (o.camera && PNG_CAMERA.has(key)) || (o.text && PNG_TEXT.has(key))) {
         decisions.set(c, null);
       }
     }

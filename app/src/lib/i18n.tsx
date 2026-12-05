@@ -43,6 +43,8 @@ import { pl } from "./locales/pl";
 import { cs } from "./locales/cs";
 import { sk } from "./locales/sk";
 import { sl } from "./locales/sl";
+import { setFormatLocale } from "./format";
+import { pluralKey } from "./plural";
 
 /**
  * Runtime internationalization. Strings are keyed by short stable ids and looked
@@ -109,6 +111,7 @@ export function translateNow(key: string): string {
 export function LangProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>(BROWSER_LANG);
   shownLang = lang;
+  setFormatLocale(lang);
 
   // Restore the saved choice, if any. Until it lands, the browser default shows.
   useEffect(() => {
@@ -148,6 +151,13 @@ export function LangProvider({ children }: { children: ReactNode }) {
 
 export function useLang(): LangCtx {
   return useContext(LangContext);
+}
+
+/** Translates the plural form of `key` for the count `n`, with `{n}` and `{count}` filled in unless `vars` overrides them. */
+export function useTn(): (key: string, n: number, vars?: Record<string, string | number>) => string {
+  const { lang } = useContext(LangContext);
+  const t = useT();
+  return useCallback((key, n, vars) => t(pluralKey(DICTS[lang], lang, key, n), { n, count: n, ...vars }), [lang, t]);
 }
 
 /** Returns `t(key, vars?)`: active dictionary, then English, then the key itself. */

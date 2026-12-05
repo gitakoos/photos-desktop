@@ -124,7 +124,9 @@ describe("a photo compressed for upload", () => {
       Buffer.alloc(64, 7),
     ]);
     const src = join(dir, "PXL_MOTION.jpg");
-    await writeFile(src, Buffer.concat([still, clip]));
+    const xmp = Buffer.from(`http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><rdf:Description GCamera:MotionPhoto="1"/></x:xmpmeta>`, "latin1");
+    const app1 = Buffer.concat([Buffer.from([0xff, 0xe1, (xmp.length + 2) >> 8, (xmp.length + 2) & 0xff]), xmp]);
+    await writeFile(src, Buffer.concat([still.subarray(0, 2), app1, still.subarray(2), clip]));
     expect(await compressPhoto(src, "image/jpeg", on)).toEqual({ skipped: "motion" });
   });
 

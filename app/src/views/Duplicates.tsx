@@ -25,11 +25,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Confirm } from "../components/Confirm";
 import { PlayArrowIcon } from "../components/icons";
 import { useThumbnails } from "../hooks/useThumbnails";
-import { SelectionBar } from "../hooks/useSelection";
+import { Marquee, SelectionBar, useSelection } from "../hooks/useSelection";
 import { formatBytes, locale } from "../lib/format";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { rpc } from "../lib/rpc";
-import { canMark, toggleMark, type Marks } from "../lib/duplicateMarks";
+import { canMark, marksFromPicked, toggleMark, type Marks } from "../lib/duplicateMarks";
 import { allBut, markEvery, marksWithout, planTrashCalls, plannedCount, unmarkedBulkGroups, type TrashCall } from "../lib/duplicateBulk";
 import "../styles/Duplicates.css";
 
@@ -71,13 +71,17 @@ let keptTab: Tab = "identical";
 export function Duplicates({
   onView,
   onTrashed,
+  bandStart,
 }: {
   /** Shows a group's photos in the viewer, starting at one of them. */
   onView: (uids: string[], at: string) => void;
   /** The photos moved to the trash, so the timeline drops them too. */
   onTrashed: (uids: string[]) => void;
+  /** Filled with this page's band start, which the shell hands every press on its scroll area. */
+  bandStart?: { current: ((e: React.MouseEvent) => void) | null };
 }) {
   const t = useT();
+  const tn = useTn();
   const [status, setStatus] = useState<Status | null>(null);
   const [groups, setGroups] = useState<Groups | null>(null);
   const [tab, setTabState] = useState<Tab>(keptTab);
@@ -159,6 +163,31 @@ export function Duplicates({
   const list = groups ? groups[tab] : [];
   const visible = list.slice(0, shownCount);
   const visibleUids = useMemo(() => visible.flatMap((g) => g.uids), [visible]);
+
+  // A band over the tiles marks what it sweeps, as a selection does elsewhere; the marks stay
+  // the one record, and the band's selection follows them.
+  const pageRef = useRef<HTMLDivElement>(null);
+  const banding = tab !== "ignored" && !working;
+  const sel = useSelection(pageRef, banding, () => setConfirm({ whole: null }));
+  sel.order.current = banding ? visibleUids : [];
+  const markedUids = useMemo(() => new Set([...marks.values()].flatMap((set) => [...set])), [marks]);
+  const sameAs = (a: ReadonlySet<string>, b: ReadonlySet<string>) => a.size === b.size && [...a].every((u) => b.has(u));
+  useEffect(() => {
+    if (!sameAs(sel.selected, markedUids)) sel.setSelected(new Set(markedUids));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [markedUids]);
+  useEffect(() => {
+    if (sameAs(sel.selected, markedUids)) return;
+    setMarks(marksFromPicked(marks, list, sel.selected));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sel.selected]);
+  useEffect(() => {
+    if (!bandStart) return;
+    bandStart.current = banding ? sel.containerProps.onMouseDown : null;
+    return () => {
+      bandStart.current = null;
+    };
+  });
   const thumbs = useThumbnails(visibleUids);
 
   // Names and sizes for the copies on screen, read a batch at a time.
@@ -211,7 +240,7 @@ export function Duplicates({
   }, [marks, meta]);
 
   function onTile(group: Group, uid: string) {
-    if (tab === "ignored" || working) return;
+    if (tab === "ignored" || working || sel.wasDragging()) return;
     if (!canMark(marks, group, uid)) {
       setToast(t("duplicates.lastCopy"));
       return;
@@ -278,7 +307,7 @@ export function Duplicates({
           ? t("trash.movedPartial", { ok: r.trashed.length, failed: r.failed })
           : r.skipped > 0 && r.trashed.length === 0
             ? t("duplicates.changed")
-            : t("trash.moved", { count: r.trashed.length }),
+            : tn("trash.moved", r.trashed.length),
       );
     } catch {
       // The calls before the one that failed did move their photos; the rest stay marked.
@@ -306,7 +335,8 @@ export function Duplicates({
   const markable = unmarkedBulkGroups(marks, list).length;
 
   return (
-    <div className="dp-page">
+    <div className="dp-page" ref={pageRef} {...(bandStart || !banding ? {} : sel.containerProps)}>
+      <Marquee rect={sel.marquee} />
       <div className="dp-head">
         <div className="dp-tabs" role="tablist">
           {(["identical", "similar", "ignored"] as Tab[]).map((key) => (
@@ -362,7 +392,7 @@ export function Duplicates({
             {t("duplicates.pickHint")}
             {markable > 1 && (
               <button className="g-chip dp-markall" disabled={working} onClick={markEveryInTab}>
-                {t("duplicates.markEvery", { count: markable.toLocaleString(locale) })}
+                {tn("duplicates.markEvery", markable, { count: markable.toLocaleString(locale) })}
               </button>
             )}
           </p>
@@ -417,7 +447,7 @@ export function Duplicates({
                     const going = !!marked?.has(uid);
                     const src = thumbs[uid];
                     return (
-                      <div key={uid} className={`dp-tile${going ? " going" : ""}`}>
+                      <div key={uid} className={`dp-tile${going ? " going" : ""}`} data-uid={uid}>
                         <button
                           className="dp-thumb"
                           onClick={() => onTile(group, uid)}
@@ -454,7 +484,7 @@ export function Duplicates({
           })}
           {list.length > shownCount && (
             <button className="g-chip dp-more" onClick={() => setShownCount((n) => n + PAGE)}>
-              {t("duplicates.showMore", { count: (list.length - shownCount).toLocaleString(locale) })}
+              {tn("duplicates.showMore", list.length - shownCount, { count: (list.length - shownCount).toLocaleString(locale) })}
             </button>
           )}
         </div>
@@ -478,8 +508,8 @@ export function Duplicates({
             confirm.whole
               ? t("duplicates.confirmWholeMessage")
               : sizesKnown
-                ? t("duplicates.confirmMessage", { count: markedCount, size: formatBytes(markedBytes) })
-                : t("duplicates.confirmMessageCount", {
+                ? tn("duplicates.confirmMessage", markedCount, { size: formatBytes(markedBytes) })
+                : tn("duplicates.confirmMessageCount", markedCount, {
                     count: markedCount.toLocaleString(locale),
                     groups: marks.size.toLocaleString(locale),
                   })

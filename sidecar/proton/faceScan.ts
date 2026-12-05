@@ -80,11 +80,13 @@ import {
   CLIP_SIDE,
 } from "./searchIndex.ts";
 import { EMBEDDING_DIM, SEARCH_MODEL_ID, type SearchCopy } from "./semantic.ts";
+import { ocrModelStatus, readFrameText } from "./ocr.ts";
+import { TextStore, photoText } from "./textIndex.ts";
 import { readBackupFlags, writeBackupFlags } from "./backupFlags.ts";
 import { installDeviceId } from "./deviceId.ts";
 import { diag } from "./diag.ts";
 import { isReady } from "./store.ts";
-import { ScanMissBook, missFor, type MissSummary, type ScanMiss } from "./scanMisses.ts";
+import { NO_PREVIEW_NO_TOOL, ScanMissBook, missFor, type MissEntry, type MissSummary, type ScanMiss } from "./scanMisses.ts";
 import {
   PowerWatch,
   SPEED_LEVELS,
@@ -153,6 +155,8 @@ export function deviceLabel(): string {
 const RECHECK_MS = 15 * 60_000;
 /** The soonest a finished scan looks again for a photo whose wait ends: the ladder's first step. */
 const RECHECK_MIN_MS = 5 * 60_000;
+/** How long the library stays unchanged before its new photos are read, as on the phone: a batch upload starts one run. */
+const NEW_PHOTOS_SETTLE_MS = 30_000;
 /** How often the skipped photos' files are compared with Drive, to read again those that changed. */
 const STAMP_CHECK_MS = 6 * 3_600_000;
 /** Where the scan reads the library from. */
@@ -164,9 +168,15 @@ export type ScanSource = {
    * phone reads it, else its large preview (a video, or a format this side cannot decode);
    * null for one that has neither. `miss` says why a photo gave nothing to read: one that may
    * read later waits and is asked for again. A photo missing from the answer is asked for again
-   * on the next pass. `ahead` is how many downloads may run at once.
+   * on the next pass. `ahead` is how many downloads may run at once; `signal` fires when the run stops.
    */
-  pictures(uids: string[], ahead?: number): AsyncIterable<{ uid: string; bytes: Buffer | null; miss?: ScanMiss }>;
+  pictures(
+    uids: string[],
+    ahead?: number,
+    signal?: AbortSignal,
+  ): AsyncIterable<{ uid: string; bytes: Buffer | null; miss?: ScanMiss }>;
+  /** Whether a frame can be drawn here for a photo with no preview; one skipped for want of that is read once it can. */
+  frameReady?(): Promise<boolean>;
   /** The photos in the Drive trash, by link id, which keep their faces; throws when they cannot be read. */
   listTrashed(): Promise<Set<string>>;
   /** What identifies each photo's file now, its revision, by uid; a photo not answered is left as it is. */
@@ -202,6 +212,8 @@ export type ScanStatus = {
   drive: { savedAt: number | null; failed: boolean };
   /** The search index made here: photos with a vector, those that could not be read, and the library. */
   search: { indexed: number; unreadable: number; total: number } | null;
+  /** The photos the scan could not read, among the library as last listed: waiting for another try, and skipped. */
+  misses: { waiting: number; skipped: number } | null;
   /**
    * Set when another device deleted the face data everywhere and this computer followed: when that
    * delete was made. Face recognition is off here since, and the window turns its switch off too.
@@ -215,6 +227,19 @@ export type ScanStatus = {
 };
 
 type Models = { detector: any; embedder: any; accel: Accel };
+
+/** Reads the words in a decoded photo for the search: whether its models are here, and the read. */
+export type TextReader = {
+  /** The models are on disk; the scan never downloads them. */
+  ready(): boolean;
+  /** The photo's text blocks; null when the models are not usable. */
+  read(img: Decoded): Promise<string[] | null>;
+};
+
+const photoTextReader: TextReader = {
+  ready: () => ocrModelStatus().state === "ready",
+  read: (img) => readFrameText({ data: img.rgb, width: img.width, height: img.height }),
+};
 
 /** How far "Find more photos" has got for one person. */
 export type SweepStatus = {
@@ -356,6 +381,8 @@ export class FaceScanner {
   peopleIndex = new PeopleIndex();
   /** The search by what a photo shows, indexed in the same pass over the library. */
   readonly search = new SearchStore();
+  /** The text in each photo, read in the same pass while the search index and Copy text are both on. */
+  readonly text = new TextStore();
   /** The photos the scan could not read: those waiting to be tried again and those skipped. */
   readonly misses = new ScanMissBook();
   /** When the skipped photos' files were last compared with Drive. */
@@ -368,6 +395,8 @@ export class FaceScanner {
   private workerLosses = new Map<string, number>();
   /** Index the photos for the search too; runs with face recognition off as well. */
   private indexing = false;
+  /** Copy text is on: the search index then also keeps the words in each photo. */
+  private readingText = false;
   private clip: { session: OrtSession; accel: Accel } | null = null;
   private searchCounts: { version: number; counts: { indexed: number; unreadable: number } } | null = null;
   /** Photos in the library as last listed. */
@@ -401,10 +430,15 @@ export class FaceScanner {
   private running: Promise<void> | null = null;
   /** A start asked for while a run was still ending, made once it has. */
   private startAfter = false;
+  /** Photos joined the library after the current run listed it, so one more run follows it. */
+  private newPhotos = false;
+  private newPhotosTimer: ReturnType<typeof setTimeout> | null = null;
   /** What the last run set out to do: a switch turned on after it started is left to the next run. */
-  private ran = { faces: false, index: false };
+  private ran = { faces: false, index: false, text: false };
   /** Bumped by every stop; a run that sees a newer one ends. */
   private generation = 0;
+  /** Fires at every stop, so a download or a frame under way for the run ends with it. */
+  private runStop = new AbortController();
   private status: ScanStatus = {
     state: "off",
     done: 0,
@@ -416,6 +450,7 @@ export class FaceScanner {
     version: 0,
     drive: { savedAt: null, failed: false },
     search: null,
+    misses: null,
     offByWipe: null,
     speed: { chosen: null, machine: "balanced", running: "balanced" },
   };
@@ -428,6 +463,7 @@ export class FaceScanner {
   /** The speed chosen in Settings; null for the one this machine starts at. */
   private speedChoice: ScanSpeed | null = null;
   private readonly power: PowerWatch;
+  private readonly textReader: TextReader;
   private source: ScanSource | null = null;
   private recheck: ReturnType<typeof setTimeout> | null = null;
   /** The phones' face copies as last read from Drive. */
@@ -439,8 +475,9 @@ export class FaceScanner {
   /** Bumped by every sweep started or stopped; a sweep that sees a newer one ends. */
   private sweepGeneration = 0;
 
-  constructor(power: PowerWatch = new PowerWatch()) {
+  constructor(power: PowerWatch = new PowerWatch(), textReader: TextReader = photoTextReader) {
     this.power = power;
+    this.textReader = textReader;
   }
 
   /** The speed chosen in Settings, or null for the one this machine starts at; a running scan follows it. */
@@ -480,13 +517,32 @@ export class FaceScanner {
     return this.enabled || this.indexing;
   }
 
+  /** Whether the words in each photo are to be read: only beside the search index, never on their own. */
+  private get textWanted(): boolean {
+    return this.indexing && this.readingText;
+  }
+
   getStatus(): ScanStatus {
     const download = this.downloadProgress();
     const search = this.searchStatus();
     const { chosen, machine, running } = this.speed(false);
     const speed = { chosen, machine, running };
-    if (!this.wanted) return { ...this.status, state: "off", download, search, speed };
-    return { ...this.status, state: this.paused ? "paused" : this.status.state, download, search, speed };
+    if (!this.wanted) return { ...this.status, state: "off", download, search, misses: null, speed };
+    const misses = this.missCounts();
+    return { ...this.status, state: this.paused ? "paused" : this.status.state, download, search, misses, speed };
+  }
+
+  private missCountsCache: { version: number; listed: Set<string> | undefined; counts: ScanStatus["misses"] } | null = null;
+
+  /** How many photos wait for another try and how many were skipped, counted again only once the book changed. */
+  private missCounts(): ScanStatus["misses"] {
+    if (!this.misses.isLoaded()) return null;
+    const cached = this.missCountsCache;
+    if (cached && cached.version === this.misses.version && cached.listed === this.listed) return cached.counts;
+    const { waiting, skipped } = this.misses.summary(this.listed);
+    const counts = { waiting, skipped };
+    this.missCountsCache = { version: this.misses.version, listed: this.listed, counts };
+    return counts;
   }
 
   private searchStatus(): ScanStatus["search"] {
@@ -524,8 +580,10 @@ export class FaceScanner {
     findingMore = this.findingMore,
     syncing = this.syncing,
     indexing = this.indexing,
+    text = this.readingText,
   ): ScanStatus {
     this.indexing = indexing;
+    this.readingText = text;
     // Turned off by a delete made elsewhere: stays off until the window has turned its switch off too,
     // so an "on" it sent before it heard of the delete does not undo it.
     if (this.status.offByWipe) on = false;
@@ -561,6 +619,17 @@ export class FaceScanner {
     return this.getStatus();
   }
 
+  /** New photos are in the library (an upload from here, a change Drive reported): read them once it settles. */
+  libraryChanged(settleMs = NEW_PHOTOS_SETTLE_MS): void {
+    if (this.newPhotosTimer) clearTimeout(this.newPhotosTimer);
+    this.newPhotosTimer = setTimeout(() => {
+      this.newPhotosTimer = null;
+      this.newPhotos = true;
+      this.kick();
+    }, settleMs);
+    this.newPhotosTimer.unref?.();
+  }
+
   /** Starts a run unless one is going or nothing can run. */
   private kick(): void {
     if (!this.wanted || this.paused || !this.source) return;
@@ -569,6 +638,7 @@ export class FaceScanner {
       return;
     }
     this.startAfter = false;
+    this.newPhotos = false;
     if (this.recheck) clearTimeout(this.recheck);
     this.recheck = null;
     const generation = this.generation;
@@ -586,8 +656,11 @@ export class FaceScanner {
         this.saveQuietly();
         if (this.searchDirty()) this.onDriveChange?.();
         // A source set again, or a switch turned on that this run did not do, starts the next one now.
-        const missed = (this.enabled && !this.ran.faces) || (this.indexing && !this.ran.index);
-        if (this.startAfter && (this.generation !== generation || missed)) this.kick();
+        const missed =
+          (this.enabled && !this.ran.faces) ||
+          (this.indexing && !this.ran.index) ||
+          (this.textWanted && !this.ran.text && this.textReader.ready());
+        if (this.startAfter && (this.generation !== generation || missed || this.newPhotos)) this.kick();
         else if (this.generation === generation && this.wanted && !this.paused && this.source) {
           this.startAfter = false;
           this.recheck = setTimeout(() => this.kick(), this.recheckDelay());
@@ -616,14 +689,26 @@ export class FaceScanner {
       this.stampsCheckedAt = now;
       stamps = await source.stamps(skipped).catch(() => new Map<string, string>());
     }
-    const released = this.misses.release(stamps, now);
+    // Skipped for want of a working ffmpeg: read once there is one.
+    const freed =
+      this.misses.skippedWith(NO_PREVIEW_NO_TOOL) && (await source.frameReady?.().catch(() => false))
+        ? new Set([NO_PREVIEW_NO_TOOL])
+        : undefined;
+    const released = this.misses.release(stamps, now, freed);
     if (released.length === 0) return;
-    // Both parts, also one switched off now, so neither keeps it marked as looked at; a part opened
-    // only for this is let go again, so nothing else starts using it while its switch is off.
-    for (const part of [this.store, this.search] as (FaceStore | SearchStore)[]) {
+    this.forgetUnread(released);
+  }
+
+  /**
+   * Drops what marks these skipped photos as looked at, so the next pass reads them. Every part, also
+   * one switched off now, so none keeps them marked; a part opened only for this is let go again, so
+   * nothing else starts using it while its switch is off. A photo with faces or a vector keeps them.
+   */
+  private forgetUnread(uids: string[]): void {
+    for (const part of [this.store, this.search, this.text] as (FaceStore | SearchStore | TextStore)[]) {
       const opened = !part.isLoaded();
       if (opened) part.load();
-      for (const uid of released) {
+      for (const uid of uids) {
         const unread = part instanceof FaceStore ? part.has(uid) && part.facesOf(uid).length === 0 : part.get(uid) === null;
         if (unread) part.forget(uid);
       }
@@ -652,6 +737,47 @@ export class FaceScanner {
     return this.missesReady() ? this.misses.summary(this.listed) : null;
   }
 
+  /** The photos the scan could not read, among the library as last listed; throws while the store is locked. */
+  missEntries(): MissEntry[] {
+    if (!this.missesReady()) throw new Error("Locked");
+    return this.misses.entries(this.listed);
+  }
+
+  /**
+   * Skips the waiting photos among `uids` for good, and marks them looked at in the parts this scan
+   * keeps, as a pass marks a photo it skips, so no pass fetches them again until their file changes.
+   */
+  skipMisses(uids: string[]): { count: number } {
+    if (!this.missesReady()) throw new Error("Locked");
+    const skipped = this.misses.skipWaiting(uids);
+    for (const uid of skipped) {
+      if (this.store.isLoaded() && !this.store.has(uid)) {
+        this.store.put(uid, []);
+        this.status.done++;
+      }
+      if (this.search.isLoaded() && !this.search.has(uid)) this.search.put(uid, null);
+      if (this.text.isLoaded() && !this.text.has(uid)) this.text.put(uid, null);
+    }
+    if (skipped.length) this.saveQuietly();
+    return { count: skipped.length };
+  }
+
+  /** Lets the photos among `uids` go, waiting or skipped, and starts a pass that reads them now. */
+  retryMisses(uids: string[]): { count: number } {
+    if (!this.missesReady()) throw new Error("Locked");
+    const before = this.misses.version;
+    const wasSkipped = this.misses.forget(uids);
+    if (wasSkipped.length) {
+      this.forgetUnread(wasSkipped);
+      if (this.store.isLoaded()) this.status.done = Math.max(0, this.status.done - wasSkipped.length);
+    }
+    if (this.misses.version === before) return { count: 0 };
+    this.saveQuietly();
+    this.newPhotos = true;
+    this.kick();
+    return { count: uids.length };
+  }
+
   /**
    * The photos this computer's face copy leaves out: the hidden ones, and, as on the phone, those it
    * skipped, so no other device takes them as looked at.
@@ -665,14 +791,19 @@ export class FaceScanner {
   /** Ends the current run. `forget` also drops what is held, for a sign-out or a lock. */
   stop(forget: boolean): void {
     this.generation++;
+    this.runStop.abort();
+    this.runStop = new AbortController();
     if (forget) this.lettingGo++;
     if (this.recheck) clearTimeout(this.recheck);
     this.recheck = null;
+    if (this.newPhotosTimer) clearTimeout(this.newPhotosTimer);
+    this.newPhotosTimer = null;
     if (forget) {
       // Now, while the store's key is still here: a run finishing later writes nothing.
       this.saveNow();
       this.store.unload();
       this.search.unload();
+      this.text.unload();
       this.misses.unload();
       this.peopleFeed = new PeopleFeed(randomUUID());
       this.peopleIndex = new PeopleIndex();
@@ -863,6 +994,8 @@ export class FaceScanner {
       try {
         if (!this.search.isLoaded()) this.search.load();
         this.search.clear();
+        if (!this.text.isLoaded()) this.text.load();
+        this.text.clear();
       } catch {
         /* locked: nothing held to clear */
       }
@@ -872,6 +1005,22 @@ export class FaceScanner {
     if (this.running) void this.running.finally(wipe);
     else wipe();
     return this.getStatus();
+  }
+
+  /**
+   * For each quoted phrase, the Drive link ids of the photos whose words hold it; none while the
+   * search index or Copy text is off.
+   */
+  textMatches(phrases: string[]): { phrase: string; keys: string[] }[] {
+    if (!this.textWanted) return phrases.map((phrase) => ({ phrase, keys: [] }));
+    if (!this.text.isLoaded() && isReady()) {
+      try {
+        this.text.load();
+      } catch {
+        /* locked meanwhile: nothing to match */
+      }
+    }
+    return this.text.matching(phrases);
   }
 
   /** The search index made here, for the search to rank beside the phone's; null when not indexing. */
@@ -1258,6 +1407,7 @@ export class FaceScanner {
         try {
           await this.store.flushSliced();
           this.search.flush();
+          this.text.flush();
           this.misses.flush();
         } catch (e) {
           process.stderr.write(`[faces] could not save: ${(e as NodeJS.ErrnoException).code ?? "unknown"}\n`);
@@ -1281,6 +1431,7 @@ export class FaceScanner {
     try {
       this.store.flush();
       this.search.flush();
+      this.text.flush();
       this.misses.flush();
     } catch (e) {
       process.stderr.write(`[faces] could not save: ${(e as NodeJS.ErrnoException).code ?? "unknown"}\n`);
@@ -1288,12 +1439,15 @@ export class FaceScanner {
   }
 
   private async run(generation: number): Promise<void> {
+    const stopped = this.runStop.signal;
     this.status.error = null;
     this.lastRunFailed = false;
     // What this run does is fixed at its start; a switch changed meanwhile starts the next one.
     const faces = this.enabled;
     const index = this.indexing;
-    this.ran = { faces, index };
+    // The text models are never downloaded by the scan: without them the words wait for Copy text.
+    const text = this.textWanted && this.textReader.ready();
+    this.ran = { faces, index, text };
     if (!(await diag.time("faces", "models", () => this.ensureModels(generation, faces, index)))) return;
     if (faces) {
       // A large library's faces take seconds to read: the window's calls are answered meanwhile.
@@ -1306,6 +1460,11 @@ export class FaceScanner {
       await diag.time("faces", "load_search", () => this.search.loadSliced());
       if (!this.active(generation)) return;
       this.search.load();
+    }
+    if (text) {
+      await diag.time("faces", "load_text", () => this.text.loadSliced());
+      if (!this.active(generation)) return;
+      this.text.load();
     }
     this.misses.load();
     const source = this.source!;
@@ -1327,6 +1486,7 @@ export class FaceScanner {
       recordStep("search_keep_only", () => this.search.keepOnly(present));
       recordStep("search_take_in", () => this.takeInSearch());
     }
+    if (text) recordStep("text_keep_only", () => this.text.keepOnly(present));
     // The photos another device already scanned count as done here, with its faces.
     if (faces && (await diag.time("faces", "adopt_phone_scans", () => this.inTurn(() => this.adoptPhoneScans()))) > 0) {
       await diag.time("faces", "place_adopted", () => placeNew(this.store));
@@ -1337,13 +1497,15 @@ export class FaceScanner {
     if (!this.active(generation)) return;
     const needsFaces = (uid: string) => faces && !this.store.has(uid) && !hidden(uid);
     const needsVector = (uid: string) => index && !this.search.has(uid);
+    // A photo skipped as unreadable is not fetched again for its words alone.
+    const needsText = (uid: string) => text && !this.text.has(uid) && this.misses.skippedFor(uid) === null;
     const listedAt = Date.now();
     // A photo whose read failed for now sits the passes out until its wait is over.
     const todo: string[] = [];
     const done: string[] = [];
     recordStep("todo", () => {
       for (const uid of library) {
-        if (!needsFaces(uid) && !needsVector(uid)) done.push(uid);
+        if (!needsFaces(uid) && !needsVector(uid) && !needsText(uid)) done.push(uid);
         else if (this.misses.isDue(uid, listedAt)) todo.push(uid);
       }
     });
@@ -1356,7 +1518,7 @@ export class FaceScanner {
     this.status.state = "scanning";
     const passStarted = Date.now();
     if (todo.length > 0) await this.power.refresh();
-    if (todo.length > 0) diag.log("faces", "pass_start", { library: library.length, todo: todo.length, faces, index });
+    if (todo.length > 0) diag.log("faces", "pass_start", { library: library.length, todo: todo.length, faces, index, text });
 
     let pending = 0;
     let lastFlush = Date.now();
@@ -1378,15 +1540,22 @@ export class FaceScanner {
     // When the last photo arrived: the wait from there to the next is its download.
     let lastArrival = Date.now();
     const stream = this.measuredWait(
-      batchStream(batches, (uids) => source.pictures(uids, this.speed().level.downloads), () => this.speed().level.prefetch),
+      batchStream(
+        batches,
+        (uids) => source.pictures(uids, this.speed().level.downloads, stopped),
+        () => this.speed().level.prefetch,
+      ),
       times,
     );
 
     type Found = {
       facesHere: boolean;
       vectorHere: boolean;
+      textHere: boolean;
       found: FaceRecord[];
       vector: Uint16Array | null;
+      text: string | null;
+      textState: TextState;
       read: boolean;
       miss: ScanMiss | null;
       ms: number;
@@ -1405,16 +1574,19 @@ export class FaceScanner {
         const started = Date.now();
         const facesHere = needsFaces(uid);
         const vectorHere = needsVector(uid);
+        const textHere = needsText(uid);
         const miss = item.picture.miss ?? null;
-        if (miss?.kind === "transient") return { facesHere, vectorHere, found: [], vector: null, read: false, miss, ms: 0 };
+        if (miss?.kind === "transient") {
+          return { facesHere, vectorHere, textHere, found: [], vector: null, text: null, textState: "unavailable", read: false, miss, ms: 0 };
+        }
         const had = !!item.picture.bytes;
-        const read = await this.readPhoto(item.picture, facesHere, vectorHere, times);
+        const read = await this.readPhoto(item.picture, facesHere, vectorHere, textHere, times);
         const unread = read.modelFailed
           ? missFor(read.modelFailed)
           : read.read
             ? null
             : (miss ?? missFor(had ? "undecodable" : "unavailable"));
-        return { facesHere, vectorHere, ...read, miss: unread, ms: Date.now() - started };
+        return { facesHere, vectorHere, textHere, ...read, miss: unread, ms: Date.now() - started };
       },
       async (item, out) => {
         if (item.kind === "end" || !out) {
@@ -1442,19 +1614,27 @@ export class FaceScanner {
         }
         const { uid } = item.picture;
         if (out.miss && this.misses.miss(uid, out.miss) === "wait") return;
-        if (out.miss) {
+        // The words alone failed: the faces and the vector are kept, and only the words wait.
+        const textMissed = !out.miss && out.textHere && out.textState === "failed";
+        const textWaits = textMissed && this.misses.miss(uid, missFor("model")) === "wait";
+        if (out.miss || (textMissed && !textWaits)) {
           skippedNow.push(uid);
           diag.log("faces", "photo_skipped", { cause: this.misses.skippedFor(uid) });
-        } else {
+        } else if (!textMissed) {
           this.misses.read(uid);
         }
         timedSync(times, "store", () => {
-          if (out.facesHere) {
+          // A copy taken in while the photo was read already holds its faces, with their names: they stay.
+          if (out.facesHere && !this.store.has(uid)) {
             this.store.put(uid, out.found);
             pending += out.found.length;
             this.status.faces += out.found.length;
           }
           if (out.vectorHere) this.search.put(uid, out.vector);
+          // Models gone mid-pass leave the words unread, for the next pass that has them.
+          if (out.textHere && !textWaits && (out.miss || out.textState !== "unavailable")) {
+            this.text.put(uid, out.textState === "read" && !out.miss ? out.text : null);
+          }
           if (out.facesHere) this.status.done++;
         });
         times.photos++;
@@ -1508,10 +1688,10 @@ export class FaceScanner {
       }
       if (this.autoMerging) await this.mergeLikely();
       this.status.total = library.length;
-      this.status.done = library.length;
+      this.status.done = library.filter((uid) => !needsFaces(uid)).length;
     }
     this.status.state = "done";
-    this.setPhoneCopies(this.phoneCopies);
+    this.setPhoneCopies(this.phoneCopies, this.readingBack);
     this.scheduleSave();
   }
 
@@ -1524,8 +1704,16 @@ export class FaceScanner {
     picture: { uid: string; bytes: Buffer | null },
     facesHere: boolean,
     vectorHere: boolean,
+    textHere: boolean,
     times: StageTimes,
-  ): Promise<{ found: FaceRecord[]; vector: Uint16Array | null; read: boolean; modelFailed: "model" | "memory" | null }> {
+  ): Promise<{
+    found: FaceRecord[];
+    vector: Uint16Array | null;
+    text: string | null;
+    textState: TextState;
+    read: boolean;
+    modelFailed: "model" | "memory" | null;
+  }> {
     const { uid } = picture;
     let bytes = picture.bytes;
     picture.bytes = null;
@@ -1548,7 +1736,7 @@ export class FaceScanner {
         found = await this.analyze(img, uid, false, times);
       } catch (e) {
         // A lost model thread is no answer about the picture: the pass stops with it unrecorded.
-        if (e instanceof ModelWorkerGone) this.workerLost(uid, facesHere, vectorHere);
+        if (e instanceof ModelWorkerGone) this.workerLost(uid, facesHere, vectorHere, textHere);
         if (e instanceof Stopped || e instanceof ModelWorkerGone) throw e;
         // Tried again later, as the phone does, and passed over once it keeps failing.
         found = [];
@@ -1561,7 +1749,7 @@ export class FaceScanner {
         vector = await this.embedForSearch(img, times);
       } catch (e) {
         if (e instanceof ModelWorkerGone) {
-          this.workerLost(uid, facesHere, vectorHere);
+          this.workerLost(uid, facesHere, vectorHere, textHere);
           throw e;
         }
         // Tried again later, as the phone does, and kept as unreadable once it keeps failing.
@@ -1569,8 +1757,27 @@ export class FaceScanner {
         modelFailed = "model";
       }
     }
-    if (img && !modelFailed) this.workerLosses.delete(uid);
-    return { found, vector, read: !!img, modelFailed };
+    let text: string | null = null;
+    let textState: TextState = "unavailable";
+    if (textHere && img && !modelFailed) {
+      const held = img;
+      try {
+        const blocks = await timed(times, "ocr", () => this.textReader.read(held));
+        if (blocks !== null) {
+          text = photoText(blocks);
+          textState = "read";
+        }
+      } catch (e) {
+        if (e instanceof ModelWorkerGone) {
+          this.workerLost(uid, facesHere, vectorHere, textHere);
+          throw e;
+        }
+        // Models removed mid-read say nothing about the photo.
+        textState = this.textReader.ready() ? "failed" : "unavailable";
+      }
+    }
+    if (img && !modelFailed && textState !== "failed") this.workerLosses.delete(uid);
+    return { found, vector, text, textState, read: !!img, modelFailed };
   }
 
   /**
@@ -1578,13 +1785,14 @@ export class FaceScanner {
    * reset); a photo read again at the next loss is counted as a model failure, so one that keeps
    * taking the thread down is given up on like any other instead of stopping every pass.
    */
-  private workerLost(uid: string, facesHere: boolean, vectorHere: boolean): void {
+  private workerLost(uid: string, facesHere: boolean, vectorHere: boolean, textHere = false): void {
     const losses = (this.workerLosses.get(uid) ?? 0) + 1;
     this.workerLosses.set(uid, losses);
     if (losses < 2 || this.misses.miss(uid, missFor("model")) === "wait") return;
     this.workerLosses.delete(uid);
     if (facesHere) this.store.put(uid, []);
     if (vectorHere) this.search.put(uid, null);
+    if (textHere) this.text.put(uid, null);
   }
 
   private async analyze(img: Decoded, uid: string, sensitive = false, times?: StageTimes): Promise<FaceRecord[]> {
@@ -1699,6 +1907,9 @@ export class FaceScanner {
     this.scheduleSave();
   }
 }
+
+/** How the words of one photo came out: read (maybe none), a failed read, or no models to read with. */
+type TextState = "read" | "failed" | "unavailable";
 
 /** An error from the runtime itself, as against a picture that will not decode. */
 function isRuntimeError(e: unknown): boolean {

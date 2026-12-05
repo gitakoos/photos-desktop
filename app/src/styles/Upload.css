@@ -251,6 +251,20 @@
   }
 }
 
+/* The My files folder the page uploads into when opened from there. */
+.up-into {
+  margin: 0 0 12px;
+  padding: 0 20px;
+  font-size: 13px;
+  color: var(--fg-dim);
+}
+/* Which queue the page shows: both, the photos' or My files'. */
+.up-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
 /* The counts, each a switch that shows only its own files. */
 .up-chips {
   display: flex;
@@ -393,7 +407,7 @@
 }
 .up-mark.failed {
   background: rgba(var(--error-rgb), 0.16);
-  color: var(--status-error);
+  color: var(--error);
 }
 .up-mark.waiting::before {
   content: "";
@@ -452,6 +466,19 @@
   font-size: 12.5px;
   color: var(--accent);
 }
+.up-place {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: start;
+  cursor: pointer;
+}
+.up-place:hover {
+  text-decoration: underline;
+}
 /* Why a file failed, in full and selectable, so it can be read and copied. */
 .up-reason {
   font-size: 12.5px;
@@ -472,7 +499,7 @@
   font-weight: 600;
 }
 .up-item.failed .up-state {
-  color: var(--status-error);
+  color: var(--error);
 }
 
 /* Narrow: the top bar's pickers wrap under the title rather than crowd it. */

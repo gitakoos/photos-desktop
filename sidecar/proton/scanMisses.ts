@@ -39,7 +39,17 @@ import { SCAN_MISSES_FILE, readSealedOrSetAside, storeDir, writeSealedAtomic } f
 export type ScanMiss = { kind: "transient" | "permanent"; cause: string };
 
 /** The causes that are evidence about the photo itself, skipped at once. */
-const PERMANENT_TAGS = new Set(["unavailable", "notFound", "undecodable", "empty", "unreadable", "hang", "gaveUp"]);
+const PERMANENT_TAGS = new Set(["unavailable", "notFound", "undecodable", "empty", "unreadable", "hang", "gaveUp", "noPreview"]);
+/**
+ * A photo with no preview on Drive, read from its original instead: too large to download for it,
+ * no frame the app's ffmpeg could draw, an original that would not decrypt, or no working ffmpeg here.
+ */
+export const NO_PREVIEW_TOO_LARGE = "noPreview:tooLarge";
+export const NO_PREVIEW_NO_FRAME = "noPreview:noFrame";
+export const NO_PREVIEW_UNDECODABLE = "noPreview:undecodable";
+export const NO_PREVIEW_NO_TOOL = "noPreview:noTool";
+/** The book's format: a book without it was written before a photo with no preview was read from its original. */
+const BOOK_VERSION = 2;
 /** The cause that says nothing about the photo: no connection at all. Never counted as a try. */
 const OFFLINE = "offline";
 
@@ -148,6 +158,9 @@ export type MissSummary = {
   skippedBy: Record<string, number>;
 };
 
+/** One photo the scan could not read, as the list of them shows it. */
+export type MissEntry = { uid: string; state: "waiting" | "skipped"; cause: string };
+
 /**
  * The book of the photos the scan could not read. A photo with no record is read as usual; one
  * waiting is left out of a pass until it is due; one skipped is settled and asked for again only once
@@ -161,11 +174,22 @@ export class ScanMissBook {
   private skipped = new Map<string, Skipped>();
   private loaded = false;
   private dirty = false;
+  private changes = 0;
 
   constructor(private readonly path: () => string = () => join(storeDir(), SCAN_MISSES_FILE)) {}
 
   isLoaded(): boolean {
     return this.loaded;
+  }
+
+  /** Goes up with every change, so a count made from the book can be kept until it changes. */
+  get version(): number {
+    return this.changes;
+  }
+
+  private touch(): void {
+    this.dirty = true;
+    this.changes++;
   }
 
   /** Reads the book from disk once; one that cannot be read starts empty. Throws while the store is locked. */
@@ -185,12 +209,18 @@ export class ScanMissBook {
     this.loaded = true;
   }
 
-  private take(saved: { waiting?: unknown[]; skipped?: unknown[] }, now: number): void {
+  private take(saved: { v?: unknown; waiting?: unknown[]; skipped?: unknown[] }, now: number): void {
     const longest = RETRY_BACKOFF_MS[RETRY_BACKOFF_MS.length - 1];
+    // A photo filed as having no preview before its original was read instead is read again at once.
+    const older = saved.v !== BOOK_VERSION;
     for (const row of (saved.waiting ?? []).slice(0, MAX_WAITING)) {
       if (!Array.isArray(row)) continue;
       const [uid, attempts, due, cause] = row;
       if (typeof uid !== "string" || typeof cause !== "string") continue;
+      if (older && tagOf(cause) === "metadata") {
+        this.waiting.set(uid, { attempts: 0, due: now, cause });
+        continue;
+      }
       const left = Math.min(Math.max(Number(due) - now, 0), longest) || 0;
       const count = Math.min(Math.max(Math.floor(Number(attempts)) || 0, 0), FAILURE_ATTEMPTS);
       this.waiting.set(uid, { attempts: count, due: now + left, cause });
@@ -199,8 +229,11 @@ export class ScanMissBook {
       if (!Array.isArray(row)) continue;
       const [uid, cause, stamp, at] = row;
       if (typeof uid !== "string" || typeof cause !== "string") continue;
-      this.skipped.set(uid, { cause, stamp: typeof stamp === "string" ? stamp : "", at: Number(at) || now });
+      // Given up on long ago, so the next pass lets it go and reads it.
+      const givenUp = older && cause.startsWith("gaveUp:metadata") ? now - GAVE_UP_RECHECK_MS : Number(at) || now;
+      this.skipped.set(uid, { cause, stamp: typeof stamp === "string" ? stamp : "", at: givenUp });
     }
+    if (older) this.touch();
   }
 
   /** Writes the book when it changed. Throws what the write threw; it stays marked to write again. */
@@ -208,7 +241,7 @@ export class ScanMissBook {
     if (!this.loaded || !this.dirty) return;
     const waiting = [...this.waiting].slice(0, MAX_WAITING).map(([uid, w]) => [uid, w.attempts, w.due, w.cause]);
     const skipped = [...this.skipped].slice(-MAX_SKIPPED).map(([uid, s]) => [uid, s.cause, s.stamp, s.at]);
-    writeSealedAtomic(this.path(), Buffer.from(JSON.stringify({ waiting, skipped })));
+    writeSealedAtomic(this.path(), Buffer.from(JSON.stringify({ v: BOOK_VERSION, waiting, skipped })));
     this.dirty = false;
   }
 
@@ -225,7 +258,7 @@ export class ScanMissBook {
     if (this.waiting.size === 0 && this.skipped.size === 0) return;
     this.waiting.clear();
     this.skipped.clear();
-    this.dirty = true;
+    this.touch();
   }
 
   /** Whether the photo may be asked for in a pass now: it has no wait, or its wait is over. */
@@ -251,7 +284,7 @@ export class ScanMissBook {
    * is to be settled now, else "wait".
    */
   miss(uid: string, miss: ScanMiss, now = Date.now()): "skip" | "wait" {
-    this.dirty = true;
+    this.touch();
     if (miss.kind === "permanent") return this.skip(uid, miss.cause, now);
     const prior = this.waiting.get(uid)?.attempts ?? 0;
     if (miss.cause === OFFLINE) {
@@ -275,7 +308,7 @@ export class ScanMissBook {
 
   /** The photo was read: whatever stood against it goes. */
   read(uid: string): void {
-    if (this.waiting.delete(uid) || this.skipped.delete(uid)) this.dirty = true;
+    if (this.waiting.delete(uid) || this.skipped.delete(uid)) this.touch();
   }
 
   /** Follows a photo to the uid of the copy that replaced it. */
@@ -287,12 +320,12 @@ export class ScanMissBook {
     this.skipped.delete(oldUid);
     if (w) this.waiting.set(newUid, w);
     if (s) this.skipped.set(newUid, { ...s, stamp: "" });
-    this.dirty = true;
+    this.touch();
   }
 
   /** Drops the waits of photos that need no read any more (scanned elsewhere, or read meanwhile). */
   settled(uids: Iterable<string>): void {
-    for (const uid of uids) if (this.waiting.delete(uid)) this.dirty = true;
+    for (const uid of uids) if (this.waiting.delete(uid)) this.touch();
   }
 
   /** The skipped photos among `uids`. */
@@ -308,27 +341,67 @@ export class ScanMissBook {
       const s = this.skipped.get(uid);
       if (!s || s.stamp !== "" || !stamp) continue;
       s.stamp = stamp;
-      this.dirty = true;
+      this.touch();
     }
   }
 
   /**
    * Takes out and answers the skipped photos due another try at `now`: their file's stamp now
    * (`stamps`, the photo's revision) differs from the one they were skipped with, or they were given
-   * up on at least `GAVE_UP_RECHECK_MS` ago. A skipped photo with no stamp yet takes the one given.
+   * up on at least `GAVE_UP_RECHECK_MS` ago, or skipped for a cause in `freed`, one that no longer
+   * holds. A skipped photo with no stamp yet takes the one given.
    */
-  release(stamps: Map<string, string>, now = Date.now()): string[] {
+  release(stamps: Map<string, string>, now = Date.now(), freed: ReadonlySet<string> = new Set()): string[] {
     const released: string[] = [];
     for (const [uid, s] of this.skipped) {
       const stamp = stamps.get(uid) ?? "";
       const changed = s.stamp !== "" && stamp !== "" && stamp !== s.stamp;
       const recheck = tagOf(s.cause) === "gaveUp" && now - s.at >= GAVE_UP_RECHECK_MS;
-      if (changed || recheck) released.push(uid);
+      if (changed || recheck || freed.has(s.cause)) released.push(uid);
     }
     for (const uid of released) this.skipped.delete(uid);
-    if (released.length) this.dirty = true;
+    if (released.length) this.touch();
     this.stamp(stamps);
     return released;
+  }
+
+  /** Whether any photo is skipped for exactly this cause. */
+  skippedWith(cause: string): boolean {
+    for (const s of this.skipped.values()) if (s.cause === cause) return true;
+    return false;
+  }
+
+  /** The waiting photos and then the skipped ones, each as filed; among `listed` when given. */
+  entries(listed?: Set<string>): MissEntry[] {
+    const out: MissEntry[] = [];
+    for (const [uid, w] of this.waiting) if (!listed || listed.has(uid)) out.push({ uid, state: "waiting", cause: w.cause });
+    for (const [uid, s] of this.skipped) if (!listed || listed.has(uid)) out.push({ uid, state: "skipped", cause: s.cause });
+    return out;
+  }
+
+  /** Skips the waiting photos among `uids` for good, each under the cause it waited for; answers those skipped. */
+  skipWaiting(uids: Iterable<string>, now = Date.now()): string[] {
+    const out: string[] = [];
+    for (const uid of uids) {
+      const w = this.waiting.get(uid);
+      if (!w) continue;
+      this.skip(uid, w.cause, now);
+      out.push(uid);
+    }
+    if (out.length) this.touch();
+    return out;
+  }
+
+  /** Drops the records of `uids`, so the next pass reads them; answers those that had been skipped. */
+  forget(uids: Iterable<string>): string[] {
+    const wasSkipped: string[] = [];
+    for (const uid of uids) {
+      const waited = this.waiting.delete(uid);
+      const skipped = this.skipped.delete(uid);
+      if (skipped) wasSkipped.push(uid);
+      if (waited || skipped) this.touch();
+    }
+    return wasSkipped;
   }
 
   /** When the earliest wait still running at `now` ends, or null when none does. */

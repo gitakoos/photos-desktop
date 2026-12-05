@@ -33,7 +33,9 @@ import { mkdir, open, readFile, readdir, rm, stat, statfs, utimes, type FileHand
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { crc32, createInflateRaw } from "node:zlib";
 import yauzl from "yauzl";
 
 import { MAX_SIDECAR_BYTES, SidecarIndex, albumFolderOf, parseSidecar, type SidecarMeta } from "./takeout.ts";
@@ -92,6 +94,8 @@ export type ExportItem = {
   file: string;
   /** The album it was in, or null for the timeline. */
   album: string | null;
+  /** Set when the album was picked itself: it is never looked up by its name. */
+  albumUid?: string;
   sidecar?: SidecarMeta;
   /** A Live Photo's video: uploaded with the photo as one item rather than on its own. */
   liveVideo?: string;
@@ -309,16 +313,25 @@ export async function openFresh(path: string): Promise<{ handle: FileHandle; pat
 }
 
 /**
+ * An unpacked zip: the folder it went into, how many of its entries could not be read, and whether the
+ * file itself ends early (a download cut short), so the photos that followed are not in it at all.
+ */
+export type UnpackedZip = { root: string; unreadable: number; cutShort: boolean };
+
+/**
  * Unpacks the media and sidecars of one zip into a fresh folder under the staging
- * folder, and returns that folder. Refuses before writing anything when the disk cannot
- * hold them with room to spare. On any failure the half-written folder is removed.
+ * folder. Refuses before writing anything when the disk cannot hold them with room to
+ * spare. An entry whose own bytes cannot be read (an unsupported compression method,
+ * encryption, a damaged stream or checksum) is left out and counted, and the rest is
+ * unpacked; any other failure removes the half-written folder. A zip whose central
+ * directory cannot be found or read (a download cut short) is read front to back instead.
  */
 export async function unpackZip(
   zipPath: string,
   isMedia: (name: string) => boolean,
   onProgress: UnpackProgress = () => {},
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<UnpackedZip> {
   const keep = (name: string | null, size: number): name is string =>
     name !== null &&
     !name.endsWith("/") &&
@@ -326,42 +339,44 @@ export async function unpackZip(
 
   // First the central directory alone, to know what unpacking will cost.
   let total = 0;
-  await eachEntry(zipPath, async (entry) => {
-    if (keep(entryPath(entry), entry.uncompressedSize)) total += entry.uncompressedSize;
-  });
+  try {
+    await eachEntry(zipPath, async (entry) => {
+      if (keep(entryPath(entry), entry.uncompressedSize)) total += entry.uncompressedSize;
+    });
+  } catch (e) {
+    if (isDiskFault(e)) throw e;
+    return unpackByLocalHeaders(zipPath, keep, isMedia, onProgress, signal, e as Error);
+  }
   await ensureFreeSpace(total, "to unpack this export");
 
   const root = join(importStagingDir(), randomBytes(8).toString("hex"));
   await mkdir(root, { recursive: true });
   let done = 0;
+  let unreadable = 0;
   onProgress(0, total);
   try {
     await eachEntry(zipPath, async (entry, zip) => {
       if (signal?.aborted) throw new Error("cancelled");
       const name = entryPath(entry);
       if (!keep(name, entry.uncompressedSize)) return;
-      const dest = resolve(root, ...name.split("/"));
-      if (!dest.startsWith(root + sep)) return;
-      await mkdir(dirname(dest), { recursive: true });
-      const { handle, path: file } = await openFresh(dest);
-      const stream = await zip.openReadStreamPromise(entry).catch(async (e) => {
-        await handle.close();
-        throw e;
-      });
-      // Counted as it is written, so one large video does not hold the bar still until it ends.
+      const dest = destinationIn(root, name);
+      if (!dest) return;
       const before = done;
-      let written = 0;
-      let reported = 0;
-      stream.on("data", (chunk: Buffer) => {
-        written += chunk.length;
-        if (written - reported >= UNPACK_PROGRESS_STEP) {
-          reported = written;
-          onProgress(before + Math.min(written, entry.uncompressedSize), total);
-        }
+      const ok = await writeEntry(dest, entry, signal, async (out) => {
+        const stream = await zip.openReadStreamPromise(entry);
+        // Counted as it is written, so one large video does not hold the bar still until it ends.
+        let written = 0;
+        let reported = 0;
+        stream.on("data", (chunk: Buffer) => {
+          written += chunk.length;
+          if (written - reported >= UNPACK_PROGRESS_STEP) {
+            reported = written;
+            onProgress(before + Math.min(written, entry.uncompressedSize), total);
+          }
+        });
+        await pipeline(stream, checkedAgainst(entry.crc32), out);
       });
-      await pipeline(stream, handle.createWriteStream());
-      const modified = entryModified(entry);
-      if (modified) await utimes(file, modified, modified).catch(() => {});
+      if (!ok && isMedia(name)) unreadable++;
       done = before + entry.uncompressedSize;
       onProgress(done, total);
     });
@@ -369,24 +384,414 @@ export async function unpackZip(
     await discardStagedImport(root);
     throw e;
   }
-  return root;
+  return { root, unreadable, cutShort: false };
+}
+
+/** Where an entry named `name` unpacks to under `root`, or null when that would land outside it. */
+function destinationIn(root: string, name: string): string | null {
+  const dest = resolve(root, ...name.split("/"));
+  return dest.startsWith(root + sep) ? dest : null;
+}
+
+/** Writes one entry through `copy` and dates it; false, with nothing left, when its own bytes are unreadable. */
+async function writeEntry(
+  dest: string,
+  entry: yauzl.Entry,
+  signal: AbortSignal | undefined,
+  copy: (out: Writable) => Promise<void>,
+): Promise<boolean> {
+  await mkdir(dirname(dest), { recursive: true });
+  const { handle, path: file } = await openFresh(dest);
+  const out = handle.createWriteStream();
+  try {
+    await copy(out);
+    const modified = entryModified(entry);
+    if (modified) await utimes(file, modified, modified).catch(() => {});
+    return true;
+  } catch (e) {
+    if (!out.closed) await new Promise((closed) => out.once("close", closed).destroy());
+    await rm(file, { force: true }).catch(() => {});
+    if (signal?.aborted || isDiskFault(e)) throw e;
+    process.stderr.write(`[import] left out an unreadable zip entry: ${(e as Error).message}\n`);
+    return false;
+  }
+}
+
+const LOCAL_HEADER = 0x04034b50;
+const DATA_DESCRIPTOR = 0x08074b50;
+const END_RECORD = 0x06054b50;
+const END_RECORD_SIZE = 22;
+/** What follows the last entry of a whole zip: its central directory, or one of its end records. */
+const DIRECTORY_SIGNATURES = new Set([0x02014b50, 0x06064b50, 0x07064b50, 0x06054b50]);
+/** How much of the zip one read takes while walking it front to back. */
+const WALK_CHUNK = 256 * 1024;
+
+/** A local file header, read into a zip reader entry so the name and time rules apply to it unchanged. */
+type LocalHeader = {
+  entry: yauzl.Entry;
+  dataStart: number;
+  /** The sizes and the CRC come after the data, in a data descriptor. */
+  trailing: boolean;
+};
+
+/**
+ * Where the next header starts (null: the walk cannot get past this entry), whether the entry's bytes checked
+ * out, and, when the walk cannot get past it, whether that is because the file ends inside it.
+ */
+type EntryRead = { next: number | null; ok: boolean; fileEnds?: boolean };
+
+/**
+ * Walks the local headers front to back; stopping anywhere short of the directory counts as one entry left out.
+ * The zip is cut short when the walk runs into the end of the file, inside an entry or where the next header
+ * should start, and the file does not close with the end record of a central directory; any other stop is
+ * damage further in.
+ */
+async function unpackByLocalHeaders(
+  zipPath: string,
+  keep: (name: string | null, size: number) => name is string,
+  isMedia: (name: string) => boolean,
+  onProgress: UnpackProgress,
+  signal: AbortSignal | undefined,
+  directoryError: Error,
+): Promise<UnpackedZip> {
+  const zip = await open(zipPath, "r");
+  try {
+    const size = (await zip.stat()).size;
+    if (!startsWith(await readAt(zip, 0, 4), LOCAL_HEADER)) throw directoryError;
+    process.stderr.write(`[import] reading a zip front to back: ${directoryError.message}\n`);
+    const room = await ensureFreeSpace(size, "to unpack this export");
+
+    const root = join(importStagingDir(), randomBytes(8).toString("hex"));
+    await mkdir(root, { recursive: true });
+    let unreadable = 0;
+    let endsInEntries = false;
+    let written = 0;
+    let reached = 0;
+    let reported = 0;
+    const advance = (pos: number) => {
+      reached = Math.max(reached, Math.min(pos, size));
+      if (reached - reported >= UNPACK_PROGRESS_STEP) {
+        reported = reached;
+        onProgress(reached, size);
+      }
+    };
+    onProgress(0, size);
+    try {
+      for (let pos = 0; ; ) {
+        if (signal?.aborted) throw new Error("cancelled");
+        const header = await readLocalHeader(zip, pos);
+        if (!header || header === "file ends") {
+          const next = await readAt(zip, pos, 4);
+          if (next.length < 4 || !DIRECTORY_SIGNATURES.has(next.readUInt32LE(0))) unreadable++;
+          endsInEntries = header === "file ends";
+          break;
+        }
+        const name = entryPath(header.entry);
+        const dest = keep(name, header.trailing ? 0 : header.entry.uncompressedSize) ? destinationIn(root, name) : null;
+        let read: EntryRead = { next: null, ok: false };
+        let counted = false;
+        if (name !== null && dest) {
+          const media = isMedia(name);
+          let needed = 0;
+          const ok = await writeEntry(dest, header.entry, signal, async (out) => {
+            const sink = tally(media ? room - written : MAX_SIDECAR_BYTES);
+            read = await readLocalEntry(zip, size, header, sink, out, advance);
+            if (sink.over && media) needed = written + sink.bytes;
+            written += Math.min(sink.bytes, sink.limit);
+            if (!read.ok || sink.over) throw new Error("damaged, cut off or oversized zip entry");
+          });
+          if (needed > 0) throw notEnoughSpace("to unpack this export", needed + FREE_SPACE_MARGIN, room + FREE_SPACE_MARGIN);
+          if (!ok && media) {
+            unreadable++;
+            counted = true;
+          }
+        } else {
+          read = await readLocalEntry(zip, size, header, tally(0), null, advance);
+        }
+        if (read.next === null) {
+          if (!counted) unreadable++;
+          endsInEntries = read.fileEnds === true;
+          break;
+        }
+        pos = read.next;
+        advance(pos);
+      }
+    } catch (e) {
+      await discardStagedImport(root);
+      throw e;
+    }
+    onProgress(size, size);
+    return { root, unreadable, cutShort: endsInEntries && !(await endsWithEndRecord(zip, size)) };
+  } finally {
+    await zip.close();
+  }
+}
+
+/** True when the zip's last bytes are the end record of a central directory and its comment. */
+async function endsWithEndRecord(zip: FileHandle, size: number): Promise<boolean> {
+  const from = Math.max(0, size - END_RECORD_SIZE - 0xffff);
+  const tail = await readAt(zip, from, size - from);
+  for (let at = tail.length - END_RECORD_SIZE; at >= 0; at--) {
+    if (tail.readUInt32LE(at) === END_RECORD && tail.readUInt16LE(at + 20) === tail.length - at - END_RECORD_SIZE) return true;
+  }
+  return false;
+}
+
+/**
+ * The local file header at `pos`; null when none starts there, "file ends" when the file ends before one
+ * that has started (or where one should start) is complete.
+ */
+async function readLocalHeader(zip: FileHandle, pos: number): Promise<LocalHeader | "file ends" | null> {
+  const fixed = await readAt(zip, pos, 30);
+  if (fixed.length < 30 && (fixed.length < 4 || startsWith(fixed, LOCAL_HEADER))) return "file ends";
+  if (fixed.length < 30 || !startsWith(fixed, LOCAL_HEADER)) return null;
+  const nameLength = fixed.readUInt16LE(26);
+  const extraLength = fixed.readUInt16LE(28);
+  const rest = await readAt(zip, pos + 30, nameLength + extraLength);
+  if (rest.length < nameLength) return "file ends";
+  let extraFields: yauzl.ExtraField[] = [];
+  try {
+    extraFields = yauzl.parseExtraFields(rest.subarray(nameLength));
+  } catch {
+    /* a malformed extra field: the name and the header's own sizes still stand */
+  }
+  const flags = fixed.readUInt16LE(6);
+  let compressedSize = fixed.readUInt32LE(18);
+  let uncompressedSize = fixed.readUInt32LE(22);
+  const zip64 = extraFields.find((field) => field.id === 0x0001)?.data;
+  if (zip64) {
+    let at = 0;
+    if (uncompressedSize === 0xffffffff && zip64.length >= at + 8) {
+      uncompressedSize = Number(zip64.readBigUInt64LE(at));
+      at += 8;
+    }
+    if (compressedSize === 0xffffffff && zip64.length >= at + 8) compressedSize = Number(zip64.readBigUInt64LE(at));
+  }
+  const entry = Object.assign(new yauzl.Entry(), {
+    generalPurposeBitFlag: flags,
+    compressionMethod: fixed.readUInt16LE(8),
+    lastModFileTime: fixed.readUInt16LE(10),
+    lastModFileDate: fixed.readUInt16LE(12),
+    crc32: fixed.readUInt32LE(14),
+    compressedSize,
+    uncompressedSize,
+    fileNameRaw: rest.subarray(0, nameLength),
+    extraFields,
+  });
+  return { entry, dataStart: pos + 30 + nameLength + extraLength, trailing: (flags & 0x08) !== 0 };
+}
+
+/** Reads one entry through `sink` into `out`, or only finds its end when `out` is null. */
+async function readLocalEntry(
+  zip: FileHandle,
+  size: number,
+  header: LocalHeader,
+  sink: Tally,
+  out: Writable | null,
+  advance: (pos: number) => void,
+): Promise<EntryRead> {
+  const { entry, dataStart } = header;
+  const deflated = entry.compressionMethod === 8;
+  const decodable = !entry.isEncrypted() && (deflated || entry.compressionMethod === 0);
+  if (header.trailing && decodable && deflated) {
+    const inflate = createInflateRaw();
+    try {
+      await pipeline(chunksOf(zip, dataStart, size, advance, () => inflate.readableEnded), inflate, sink, out ?? discard());
+    } catch (e) {
+      if (isDiskFault(e)) throw e;
+      // The data runs to the file's end, so input that stops before the deflate stream does is a cut, not bad data.
+      return { next: null, ok: false, fileEnds: (e as NodeJS.ErrnoException).code === "Z_BUF_ERROR" };
+    }
+    const descriptor = await descriptorAt(zip, dataStart + inflate.bytesWritten, inflate.bytesWritten, sink.bytes);
+    if (descriptor === "file ends") return { next: null, ok: false, fileEnds: true };
+    return descriptor ? { next: descriptor.next, ok: descriptor.crc === sink.crc } : { next: null, ok: false };
+  }
+
+  let end = dataStart + entry.compressedSize;
+  let next = end;
+  let crc = entry.crc32;
+  if (header.trailing) {
+    const found = await findDescriptor(zip, dataStart, size);
+    if (!found) return { next: null, ok: false, fileEnds: true };
+    ({ end, next, crc } = found);
+  } else if (end > size) {
+    return { next: null, ok: false, fileEnds: true };
+  }
+  if (!decodable) return { next, ok: false };
+  if (!out) return { next, ok: true };
+  const inflate = deflated ? createInflateRaw() : null;
+  const source = chunksOf(zip, dataStart, end, advance, () => inflate?.readableEnded ?? false);
+  try {
+    await pipeline(inflate ? [source, inflate, sink, out] : [source, sink, out]);
+  } catch (e) {
+    if (isDiskFault(e)) throw e;
+    return { next, ok: false };
+  }
+  return { next, ok: sink.crc === crc };
+}
+
+/** The zip's bytes from `start` to `end`, a chunk at a time, until `stop()`. */
+function chunksOf(zip: FileHandle, start: number, end: number, advance: (pos: number) => void, stop: () => boolean): Readable {
+  return Readable.from(
+    (async function* () {
+      for (let pos = start; pos < end && !stop(); ) {
+        const chunk = await readAt(zip, pos, Math.min(WALK_CHUNK, end - pos));
+        if (chunk.length === 0) return;
+        pos += chunk.length;
+        advance(pos);
+        yield chunk;
+      }
+    })(),
+    { highWaterMark: 1 },
+  );
+}
+
+/**
+ * The descriptor at `pos` whose sizes match the data's, in any of its four layouts; one followed by a header
+ * wins a tie. "file ends" when none matches and the file ends before a whole descriptor of every layout.
+ */
+async function descriptorAt(
+  zip: FileHandle,
+  pos: number,
+  compressed: number,
+  uncompressed: number,
+): Promise<{ crc: number; next: number } | "file ends" | null> {
+  const bytes = await readAt(zip, pos, 28);
+  const at = startsWith(bytes, DATA_DESCRIPTOR) ? 4 : 0;
+  let match: { crc: number; next: number } | null = null;
+  for (const wide of [false, true]) {
+    const length = at + (wide ? 20 : 12);
+    if (bytes.length < length) continue;
+    const c = wide ? Number(bytes.readBigUInt64LE(at + 4)) : bytes.readUInt32LE(at + 4);
+    const u = wide ? Number(bytes.readBigUInt64LE(at + 12)) : bytes.readUInt32LE(at + 8);
+    if (c !== (wide ? compressed : compressed % 2 ** 32) || u !== (wide ? uncompressed : uncompressed % 2 ** 32)) continue;
+    const found = { crc: bytes.readUInt32LE(at), next: pos + length };
+    if (bytes.length === length || isHeaderAt(bytes, length)) return found;
+    match ??= found;
+  }
+  return match ?? (bytes.length < at + 20 ? "file ends" : null);
+}
+
+/** Finds a descriptor by the header after it: the one just before records its own distance from the data. */
+async function findDescriptor(
+  zip: FileHandle,
+  dataStart: number,
+  size: number,
+): Promise<{ end: number; next: number; crc: number } | null> {
+  let carry = Buffer.alloc(0);
+  for (let pos = dataStart; pos < size; ) {
+    const chunk = await readAt(zip, pos, WALK_CHUNK);
+    if (chunk.length === 0) break;
+    const window = Buffer.concat([carry, chunk]);
+    const base = pos - carry.length;
+    for (let i = window.indexOf("PK"); i >= 0; i = window.indexOf("PK", i + 1)) {
+      const found = isHeaderAt(window, i) ? descriptorBefore(window, base, i, dataStart) : null;
+      if (found) return found;
+    }
+    pos += chunk.length;
+    carry = window.subarray(Math.max(0, window.length - 27));
+  }
+  const tailStart = Math.max(dataStart, size - 24);
+  const tail = await readAt(zip, tailStart, size - tailStart);
+  return descriptorBefore(tail, tailStart, tail.length, dataStart);
+}
+
+/** The descriptor ending at `ends` in `window` (at `base` in the zip), if it records its distance from `dataStart`. */
+function descriptorBefore(
+  window: Buffer,
+  base: number,
+  ends: number,
+  dataStart: number,
+): { end: number; next: number; crc: number } | null {
+  for (const [signed, wide] of [[true, false], [false, false], [true, true], [false, true]]) {
+    const p = ends - (signed ? 4 : 0) - (wide ? 20 : 12);
+    if (p < 0 || base + p < dataStart) continue;
+    if (signed && window.readUInt32LE(p) !== DATA_DESCRIPTOR) continue;
+    const at = p + (signed ? 4 : 0);
+    const distance = base + p - dataStart;
+    const c = wide ? Number(window.readBigUInt64LE(at + 4)) : window.readUInt32LE(at + 4);
+    if (c === (wide ? distance : distance % 2 ** 32)) return { end: base + p, next: base + ends, crc: window.readUInt32LE(at) };
+  }
+  return null;
+}
+
+function isHeaderAt(bytes: Buffer, at: number): boolean {
+  if (at + 4 > bytes.length) return false;
+  const signature = bytes.readUInt32LE(at);
+  return signature === LOCAL_HEADER || DIRECTORY_SIGNATURES.has(signature);
+}
+
+function startsWith(bytes: Buffer, signature: number): boolean {
+  return bytes.length >= 4 && bytes.readUInt32LE(0) === signature;
+}
+
+/** Up to `length` bytes of the zip from `position`: fewer where the file ends. */
+async function readAt(zip: FileHandle, position: number, length: number): Promise<Buffer> {
+  if (length <= 0) return Buffer.alloc(0);
+  const buffer = Buffer.alloc(length);
+  const { bytesRead } = await zip.read(buffer, 0, length, position);
+  return buffer.subarray(0, bytesRead);
+}
+
+/** Counts and checksums every byte that passes, and passes on only the first `limit`. */
+type Tally = Transform & { readonly limit: number; crc: number; bytes: number; over: boolean };
+
+function tally(limit: number): Tally {
+  const counter = Object.assign(
+    new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        counter.crc = crc32(chunk, counter.crc);
+        const room = limit - counter.bytes;
+        counter.bytes += chunk.length;
+        if (room >= chunk.length) return callback(null, chunk);
+        counter.over = true;
+        callback(null, room > 0 ? chunk.subarray(0, room) : undefined);
+      },
+    }),
+    { limit, crc: 0, bytes: 0, over: false },
+  );
+  return counter;
+}
+
+function discard(): Writable {
+  return new Writable({ write: (_chunk, _encoding, callback) => callback() });
+}
+
+/** Passes an entry's bytes through and fails at the end when they do not match the CRC the zip records. */
+function checkedAgainst(expected: number): Transform {
+  let crc = 0;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      crc = crc32(chunk, crc);
+      callback(null, chunk);
+    },
+    flush(callback) {
+      callback(crc === expected ? null : new Error("invalid entry CRC"));
+    },
+  });
+}
+
+/** A failure of the disk or the file itself (it carries the system call that failed), not of one entry's bytes. */
+function isDiskFault(e: unknown): boolean {
+  return typeof (e as NodeJS.ErrnoException | null)?.syscall === "string";
 }
 
 /**
  * Refuses before anything is written when the staging folder's disk cannot hold `bytes` with
- * room to spare. `what` says what the room was for.
+ * room to spare, and otherwise gives the room left short of that margin. `what` says what the room was for.
  */
-export async function ensureFreeSpace(bytes: number, what = "to bring these files in"): Promise<void> {
+export async function ensureFreeSpace(bytes: number, what = "to bring these files in"): Promise<number> {
   await mkdir(importStagingDir(), { recursive: true });
   const free = await statfs(importStagingDir()).then(
     (s) => s.bavail * s.bsize,
     () => Number.POSITIVE_INFINITY,
   );
-  if (free < bytes + FREE_SPACE_MARGIN) {
-    throw new Error(
-      `Not enough free disk space ${what}: it needs ${gigabytes(bytes + FREE_SPACE_MARGIN)}, ${gigabytes(free)} is free.`,
-    );
-  }
+  if (free < bytes + FREE_SPACE_MARGIN) throw notEnoughSpace(what, bytes + FREE_SPACE_MARGIN, free);
+  return free - FREE_SPACE_MARGIN;
+}
+
+function notEnoughSpace(what: string, needed: number, free: number): Error {
+  return new Error(`Not enough free disk space ${what}: it needs ${gigabytes(needed)}, ${gigabytes(free)} is free.`);
 }
 
 /** Whether a picked path is a zip, by its name. */

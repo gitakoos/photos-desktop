@@ -29,6 +29,7 @@ import {
   attractToNamedClustersAsync,
   clusterFaces,
   dot,
+  keepNamedOwners,
   meanDirection,
   resolveClusterNames,
   splitOutUnclaimedNames,
@@ -140,6 +141,64 @@ describe("names across a regroup", () => {
       [undefined, undefined, new Set(["Anna"])],
     );
     expect(Array.from(out)).toEqual([0, 0, 2]);
+  });
+
+  it("keeps a face with its named person through a regroup that puts it in an unnamed group", () => {
+    const { assignment, names } = keepNamedOwners(
+      ["Anna", "Anna", "Anna", null],
+      Int32Array.from([0, 0, 1, 1]),
+      new Map([[0, "Anna"]]),
+    );
+    expect(Array.from(assignment)).toEqual([0, 0, 0, 1]);
+    expect([...names]).toEqual([[0, "Anna"]]);
+  });
+
+  it("keeps a face with its named person through a regroup that leaves it out of every group", () => {
+    const { assignment, names } = keepNamedOwners(
+      ["Bela", null, "Anna", "Bela", "Anna"],
+      Int32Array.from([-1, 0, -1, 1, 1]),
+      new Map(),
+    );
+    expect(Array.from(assignment)).toEqual([2, 0, 3, 2, 3]);
+    expect([...names]).toEqual([
+      [2, "Bela"],
+      [3, "Anna"],
+    ]);
+  });
+
+  it("lets a face marked not-this-person leave its person through a regroup", () => {
+    const { assignment, names } = keepNamedOwners(
+      ["Anna", "Anna", "Anna"],
+      Int32Array.from([0, 1, -1]),
+      new Map([[0, "Anna"]]),
+      [undefined, new Set(["Anna"]), new Set(["Anna"])],
+    );
+    expect(Array.from(assignment)).toEqual([0, 1, -1]);
+    expect([...names]).toEqual([[0, "Anna"]]);
+  });
+
+  it("puts a face back into the lowest-numbered group of its person when two carry the name", () => {
+    const { assignment } = keepNamedOwners(
+      ["Anna"],
+      Int32Array.from([-1]),
+      new Map([
+        [3, "Anna"],
+        [1, "Anna"],
+      ]),
+    );
+    expect(Array.from(assignment)).toEqual([1]);
+  });
+
+  it("leaves a face the regroup moved to another named person there", () => {
+    const { assignment } = keepNamedOwners(
+      ["Anna", "Anna"],
+      Int32Array.from([0, 1]),
+      new Map([
+        [0, "Anna"],
+        [1, "Bela"],
+      ]),
+    );
+    expect(Array.from(assignment)).toEqual([0, 1]);
   });
 });
 

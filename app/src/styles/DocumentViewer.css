@@ -1,0 +1,698 @@
+/*
+ * Photos for Proton
+ * Copyright (C) 2026 Akoos <https://akoos.eu>
+ *
+ * Source:  https://github.com/gitakoos/photos-desktop
+ * Website: https://www.photosforproton.eu
+ *
+ * This file is part of Photos for Proton.
+ *
+ * Photos for Proton is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* A document in the viewer: it fills the stage and scrolls there. */
+.lbx-doc {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dv-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 24px 56px 40px;
+}
+.dv-loading {
+  margin: auto;
+  color: var(--fg-mute);
+  font-size: 13px;
+}
+
+/* PDF pages, one under the other, drawn as they come into view. */
+.dv-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: safe center;
+  width: max-content;
+  min-width: 100%;
+  gap: 16px;
+}
+.dv-page {
+  position: relative;
+  flex: none;
+  background: #fff;
+  border-radius: 4px;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
+}
+.dv-page canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 4px;
+}
+
+/* A Word file, in its own frame that runs nothing, scaled from its corner to zoom. */
+.dv-framebox {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.dv-frame {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border: 0;
+  background: var(--viewer-ground);
+  transform-origin: 0 0;
+}
+
+/* A text, read or edited. */
+.dv-sheet {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 28px 36px;
+  border: 0.5px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--fg-primary);
+  user-select: text;
+}
+.dv-text {
+  margin: 0;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+.dv-edit {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  flex: 1;
+  min-height: 0;
+  padding: 20px 32px 24px;
+}
+.dv-edit > * {
+  min-height: 0;
+}
+.dv-editor {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  resize: none;
+  padding: 18px 20px;
+  border: 0.5px solid var(--border);
+  border-radius: 12px;
+  outline: none;
+  background: var(--surface);
+  color: var(--fg-primary);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-size: 13px;
+  line-height: 1.55;
+  tab-size: 4;
+}
+.dv-editor:focus {
+  border-color: var(--accent);
+}
+/* Markdown edited in place: the block clicked into shows its source, the rest stays drawn. */
+.dv-mdblock {
+  margin: 0 -8px;
+  padding: 0 8px;
+  border-radius: 6px;
+  cursor: text;
+}
+.dv-mdblock:hover {
+  background: var(--line-06);
+}
+.dv-mdblock > :first-child {
+  margin-top: 0.4em;
+}
+.dv-mddef {
+  color: var(--fg-mute);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-size: 0.85em;
+  white-space: pre-wrap;
+}
+.dv-blockedit {
+  display: block;
+  width: 100%;
+  margin: 0.4em 0 1em;
+  padding: 0;
+  overflow: hidden;
+  resize: none;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  caret-color: var(--fg-primary);
+  tab-size: 4;
+}
+.dv-blockedit.is-h1,
+.dv-blockedit.is-h2 {
+  padding-bottom: calc(6px + 0.5px);
+  font-weight: bold;
+}
+.dv-blockedit.is-h1 {
+  margin-bottom: 0.67em;
+  font-size: 1.7em;
+}
+.dv-blockedit.is-h2 {
+  margin-bottom: 0.83em;
+  font-size: 1.35em;
+}
+.dv-blockedit.is-h3 {
+  margin-bottom: 1em;
+  font-size: 1.17em;
+  font-weight: bold;
+}
+.dv-blockedit.is-h4,
+.dv-blockedit.is-h5,
+.dv-blockedit.is-h6 {
+  margin-bottom: 1.33em;
+  font-weight: bold;
+}
+.dv-blockedit.is-code {
+  padding: 12px 14px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-size: 0.9em;
+}
+.dv-blockedit.is-blockquote {
+  padding: 0 14px;
+  color: var(--fg-dim);
+}
+.dv-blockedit.is-def {
+  color: var(--fg-mute);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-size: 0.85em;
+}
+.dv-mdtail {
+  min-height: 96px;
+  cursor: text;
+}
+
+/* Markdown, drawn. */
+.dv-md {
+  font-size: 14.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.dv-md > :first-child {
+  margin-top: 0;
+}
+.dv-md h1,
+.dv-md h2 {
+  padding-bottom: 6px;
+  border-bottom: 0.5px solid var(--border);
+}
+.dv-md h1 {
+  font-size: 1.7em;
+}
+.dv-md h2 {
+  font-size: 1.35em;
+}
+.dv-md a {
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.dv-md code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-size: 0.9em;
+}
+.dv-md pre {
+  overflow-x: auto;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+.dv-md pre code {
+  padding: 0;
+  background: none;
+}
+.dv-md blockquote {
+  margin: 0 0 1em;
+  padding: 0 14px;
+  border-left: 3px solid var(--border);
+  color: var(--fg-dim);
+}
+.dv-md table {
+  border-collapse: collapse;
+}
+.dv-md th,
+.dv-md td {
+  padding: 5px 10px;
+  border: 0.5px solid var(--border);
+}
+.dv-md .md-img {
+  color: var(--fg-mute);
+  font-style: italic;
+}
+.dv-md hr {
+  border: 0;
+  border-top: 0.5px solid var(--border);
+}
+
+.dv-saving {
+  color: var(--fg-mute);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+/* A spreadsheet: column letters and row numbers stay put while the cells scroll under them. */
+/* Only the used range, centred on the viewer's ground; past the view it scrolls inside its own frame. */
+.dv-sheetview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  padding: 16px 24px;
+  gap: 8px;
+}
+.dv-grid-scroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-width: 100%;
+  overflow: auto;
+  border: 0.5px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.dv-grid {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+  color: var(--fg-primary);
+  user-select: text;
+}
+.dv-grid th,
+.dv-grid td {
+  padding: 4px 10px;
+  border-right: 0.5px solid var(--border);
+  border-bottom: 0.5px solid var(--border);
+  white-space: pre;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+  vertical-align: top;
+}
+.dv-grid thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface-2);
+  color: var(--fg-mute);
+  font-weight: 500;
+  text-align: center;
+}
+.dv-grid tbody th {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 44px;
+  background: var(--surface-2);
+  color: var(--fg-mute);
+  font-weight: 500;
+  text-align: right;
+}
+.dv-grid thead th.dv-corner {
+  left: 0;
+  z-index: 3;
+}
+.dv-grid-note {
+  padding: 10px 14px;
+  color: var(--fg-mute);
+  font-size: 12.5px;
+}
+.dv-tabs {
+  flex: none;
+  display: flex;
+  justify-content: safe center;
+  gap: 4px;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.dv-tab {
+  padding: 6px 12px;
+  border: 0.5px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dv-tab.on {
+  background: var(--surface-2);
+  color: var(--fg-primary);
+}
+
+/* An OpenDocument text. */
+.dv-odt-img {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+}
+
+/* A file on its way in: its icon and name over the step, with the transfer bar. */
+.dv-opening {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: min(420px, 100% - 48px);
+  color: var(--fg-dim);
+  font-size: 13px;
+  text-align: center;
+}
+.dv-opening-icon {
+  margin-bottom: 4px;
+}
+.dv-opening-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 500;
+}
+.dv-opening-step {
+  display: flex;
+  gap: 8px;
+}
+.dv-opening-bytes {
+  color: var(--fg-mute);
+  font-variant-numeric: tabular-nums;
+}
+.mfv-transferbar.dv-opening-bar {
+  flex: none;
+  width: 220px;
+}
+.mfv-transferbar.dv-opening-bar.busy > span {
+  width: 35%;
+  transition: none;
+  animation: dv-opening-move 1.4s ease-in-out infinite;
+}
+@keyframes dv-opening-move {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(290%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mfv-transferbar.dv-opening-bar.busy > span {
+    animation: none;
+    width: 100%;
+    opacity: 0.4;
+  }
+}
+.dv-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+}
+
+/* A presentation: its slides down the page at the width the viewer gives them, and the slideshow over everything. */
+.sv-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.sv-scroll {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-bottom: 72px;
+}
+.sv-play {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 18px 0 14px;
+  border: 0.5px solid var(--border);
+  border-radius: 999px;
+  background: var(--pill-bg-opaque);
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--dialog-shadow);
+  transform: translateX(-50%);
+  cursor: pointer;
+}
+.sv-play:hover {
+  background: var(--pill-bg-strong);
+}
+.sv-deck {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+}
+.sv-item {
+  position: relative;
+}
+.sv-num {
+  position: absolute;
+  bottom: 6px;
+  left: -28px;
+  color: var(--fg-mute);
+  font-size: 12px;
+}
+.sv-frame {
+  position: relative;
+  overflow: hidden;
+  border-radius: 4px;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 25%);
+}
+.sv-slide {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  transform-origin: 0 0;
+  font-family: Calibri, Carlito, "Segoe UI", Arial, sans-serif;
+  line-height: 1.2;
+  user-select: text;
+}
+.sv-text {
+  position: absolute;
+  overflow: visible;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.sv-p {
+  margin: 0;
+}
+.sv-bullet {
+  display: inline-block;
+  width: 1em;
+}
+.sv-img {
+  position: absolute;
+  object-fit: fill;
+}
+.sv-show {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  background: #000;
+  outline: none;
+  cursor: pointer;
+}
+.sv-show .sv-frame {
+  border-radius: 0;
+  box-shadow: none;
+}
+.sv-count {
+  position: absolute;
+  right: 18px;
+  bottom: 14px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 55%);
+  color: #fff;
+  font-size: 13px;
+}
+.sv-exit {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: none;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 55%);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0.6;
+}
+.sv-exit:hover {
+  opacity: 1;
+}
+
+/* An SVG drawn as a picture, on white as a page is. */
+.dv-svg {
+  display: flex;
+  justify-content: safe center;
+  min-width: 100%;
+  width: max-content;
+}
+.dv-svg img {
+  display: block;
+  height: auto;
+  background: #fff;
+  border-radius: 4px;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
+}
+
+/* A sound: its icon and name over the same control bar the videos have. */
+.dv-audio {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  color: var(--fg-primary);
+}
+.dv-audio-ico {
+  display: grid;
+  place-items: center;
+  width: 96px;
+  height: 96px;
+  border: 0.5px solid var(--border);
+  border-radius: 22px;
+  background: var(--surface);
+}
+.dv-audio-ico svg {
+  width: 44px;
+  height: 44px;
+}
+.dv-audio-name {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dv-audio .lbx-vbar.docked {
+  margin-top: 6px;
+}
+.dv-audio-error {
+  color: var(--fg-mute);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* A zip's entries, read only. */
+.dv-zip {
+  max-width: 980px;
+  margin: 0 auto;
+  border: 0.5px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--fg-primary);
+  overflow: clip;
+}
+.dv-zip-note {
+  padding: 10px 16px;
+  border-bottom: 0.5px solid var(--border);
+  color: var(--fg-mute);
+  font-size: 12px;
+}
+.dv-zip-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  user-select: text;
+}
+.dv-zip-table th {
+  position: sticky;
+  top: 0;
+  padding: 8px 16px;
+  border-bottom: 0.5px solid var(--border);
+  background: var(--surface);
+  color: var(--fg-dim);
+  font-weight: 600;
+  text-align: left;
+}
+.dv-zip-table td {
+  padding: 5px 16px;
+  border-bottom: 0.5px solid var(--border);
+  white-space: nowrap;
+}
+.dv-zip-table tr:last-child td {
+  border-bottom: none;
+}
+.dv-zip-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.dv-zip-table .path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 600px;
+  white-space: normal;
+  word-break: break-all;
+}
+.dv-zip-table .path .mfv-ico {
+  flex: none;
+}
+
+/* ---- Rich Text, read only: its runs carry their own line breaks and tabs ---- */
+.dv-rtf p {
+  white-space: pre-wrap;
+  tab-size: 4;
+}
+
+/* ---- Pages, Numbers and Keynote, by the picture they keep ---- */
+.dv-iwork img {
+  display: block;
+  max-width: 100%;
+  margin: 0 auto;
+  border-radius: 6px;
+}

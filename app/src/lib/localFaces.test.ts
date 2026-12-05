@@ -25,6 +25,7 @@ import {
   facesStatus,
   inTimelineOrder,
   isScanSpeed,
+  missReason,
   scanBusy,
   searchIndexing,
   shownSpeed,
@@ -53,6 +54,25 @@ describe("face recognition status", () => {
     expect(statusLine(status({}))).toEqual({ key: "faces.state.scanning", values: { done: 10, total: 100, faces: 7 } });
     expect(statusLine(status({ state: "off" }))).toBeNull();
     expect(statusLine(null)).toBeNull();
+  });
+
+  it("says all photos were looked at when none waits for another try", () => {
+    const done = status({ state: "done", done: 95, total: 100, misses: { waiting: 0, skipped: 5 } });
+    expect(statusLine(done)).toEqual({ key: "faces.state.done", values: { total: 100, faces: 7 } });
+  });
+
+  it("says how many photos were looked at and how many wait when some wait for another try", () => {
+    const done = status({ state: "done", done: 97, total: 100, misses: { waiting: 3, skipped: 1 } });
+    expect(statusLine(done)).toEqual({
+      key: "faces.state.doneWaiting",
+      count: 3,
+      values: { done: 97, total: 100, waiting: 3 },
+      more: { key: "faces.state.facesFound", values: { faces: 7 } },
+    });
+  });
+
+  it("says all photos were looked at when the scan reports no record of the misses", () => {
+    expect(statusLine(status({ state: "done", done: 100, total: 100 }))?.key).toBe("faces.state.done");
   });
 
   it("gives the download in megabytes", () => {
@@ -137,5 +157,52 @@ describe("reading the people as changes", () => {
     const next = applyPeopleAnswer(held, answer)!;
     expect(next.list.unnamed).toEqual([person("b", ["3", "4", "5"])]);
     expect(applyPeopleAnswer({ ...held, epoch: "other" }, answer)).toBeNull();
+  });
+});
+
+describe("the reason a file could not be read", () => {
+  it("is the connection for a waiting file that failed on the way to it", () => {
+    for (const cause of ["network", "server", "timeout", "offline", "auth", "gaveUp:timeout"]) {
+      expect(missReason(cause, false, "waiting")).toBe("scanMisses.reason.connection");
+    }
+  });
+
+  it("is a plain failed read for a skipped file that failed on the way to it", () => {
+    for (const cause of ["network", "server", "timeout", "offline", "auth", "gaveUp:network"]) {
+      expect(missReason(cause, false, "skipped")).toBe("scanMisses.reason.unreadable");
+    }
+  });
+
+  it("is the same for a skipped file as for a waiting one when the cause is in the file", () => {
+    expect(missReason("noPreview:tooLarge", true, "skipped")).toBe("scanMisses.reason.tooLarge");
+    expect(missReason("gaveUp:crypto", false, "skipped")).toBe("scanMisses.reason.undecodable");
+    expect(missReason("noPreview:noFrame", true, "skipped")).toBe("scanMisses.reason.noPicture");
+  });
+
+  it("is the size for a file too large to read here", () => {
+    expect(missReason("noPreview:tooLarge", true, "waiting")).toBe("scanMisses.reason.tooLarge");
+    expect(missReason("unreadable:tooLarge", false, "waiting")).toBe("scanMisses.reason.tooLarge");
+  });
+
+  it("is a failed decode for a file the decoder or the decrypt could not read", () => {
+    for (const cause of ["undecodable", "crypto", "noPreview:undecodable", "gaveUp:crypto"]) {
+      expect(missReason(cause, false, "waiting")).toBe("scanMisses.reason.undecodable");
+    }
+  });
+
+  it("is no picture for a video with nothing to draw from", () => {
+    for (const cause of ["noPreview:noFrame", "noPreview:noTool", "metadata", "gaveUp:metadata", "unavailable", "empty"]) {
+      expect(missReason(cause, true, "waiting")).toBe("scanMisses.reason.noPicture");
+    }
+  });
+
+  it("is a failed decode for a still ffmpeg could not draw either", () => {
+    expect(missReason("noPreview:noFrame", false, "waiting")).toBe("scanMisses.reason.undecodable");
+  });
+
+  it("is a plain failed read for anything else", () => {
+    for (const cause of ["notFound", "other:sdk", "model", "metadata", "noPreview:noTool"]) {
+      expect(missReason(cause, false, "waiting")).toBe("scanMisses.reason.unreadable");
+    }
   });
 });

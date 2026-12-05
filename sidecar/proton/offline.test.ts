@@ -174,6 +174,7 @@ describe("pin for offline", () => {
     expect(after).toEqual({
       pinned: [],
       ready: 0,
+      files: 0,
       bytes: 0,
       running: false,
       done: 0,

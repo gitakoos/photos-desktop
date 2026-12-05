@@ -1,0 +1,704 @@
+/*
+ * Photos for Proton
+ * Copyright (C) 2026 Akoos <https://akoos.eu>
+ *
+ * Source:  https://github.com/gitakoos/photos-desktop
+ * Website: https://www.photosforproton.eu
+ *
+ * This file is part of Photos for Proton.
+ *
+ * Photos for Proton is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* ---- The list with a preview beside it ---- */
+.mfp-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.mfp-split.dragging {
+  cursor: ew-resize;
+  user-select: none;
+}
+.mfp-list {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.mfp-edge {
+  flex: none;
+  position: relative;
+  width: 8px;
+  margin: 0 0 12px;
+  cursor: ew-resize;
+  touch-action: none;
+  outline: none;
+}
+.mfp-edge::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 40px;
+  border-radius: 999px;
+  background: var(--border);
+  transform: translate(-50%, -50%);
+  transition: background 0.12s ease, height 0.12s ease;
+}
+.mfp-edge:hover::after,
+.mfp-split.dragging .mfp-edge::after {
+  height: 64px;
+  background: var(--accent);
+}
+.mfp-edge:focus-visible::after {
+  height: 64px;
+  background: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* The pane: the details' card, as the viewer's side panel draws it. */
+.mfp-pane {
+  flex: none;
+  box-sizing: border-box;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  margin: 0 16px 12px 4px;
+  border: 0.5px solid var(--border);
+  border-radius: 20px;
+  background: var(--surface);
+  animation: mfp-pane-in 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+}
+@keyframes mfp-pane-in {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+}
+.mfp-panehead {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 52px;
+  padding: 8px 12px 8px 16px;
+  border-bottom: 0.5px solid var(--line);
+}
+.mfp-paneicon {
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+.mfp-panetitle {
+  flex: 1 1 auto;
+  min-width: min(96px, 40%);
+  overflow: hidden;
+  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mfp-panehead .ad-close {
+  margin: 0;
+}
+.mfp-panebody {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+
+/* ---- The details of the one item selected ---- */
+.mfp-details {
+  box-sizing: border-box;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px;
+  border: 0.5px solid var(--border);
+  border-radius: 20px;
+  background: var(--surface);
+  user-select: text;
+  scrollbar-width: thin;
+}
+.mfp-panebody > .mfp-details {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+.mfp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.mfp-head .ad-close {
+  margin: -4px -6px -4px 0;
+}
+.mfp-title {
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: 15px;
+  font-weight: 600;
+}
+.mfp-preview {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--bg2);
+}
+.mfp-preview.pic {
+  background: var(--frame-bg);
+}
+.mfp-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.mfp-skelpic {
+  position: absolute;
+  inset: 0;
+  border-radius: 12px;
+}
+.mf-video.mfp-play {
+  width: 30px;
+  height: 30px;
+  right: 10px;
+  bottom: 10px;
+}
+.mfp-name {
+  margin: 12px 0 12px;
+  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.mfp-skelline {
+  display: inline-block;
+  width: 70%;
+  height: 1.15em;
+  vertical-align: middle;
+}
+.mfp-skelline.short {
+  width: 40%;
+}
+.cf-btn.mfp-open {
+  width: 100%;
+}
+.mfp-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 0;
+}
+.mfp-act {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0.5px solid var(--border);
+  border-radius: 999px;
+  background: var(--line-soft);
+  color: var(--fg-dim);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.mfp-act:hover:not(:disabled) {
+  background: var(--line-hover);
+  color: var(--fg-primary);
+}
+.mfp-act.danger:hover:not(:disabled) {
+  color: var(--error);
+}
+.mfp-act:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.mfp-act:focus-visible,
+.mfp-details .ad-close:focus-visible,
+.mfp-panehead .ad-close:focus-visible,
+.cf-btn.mfp-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mfp-sec {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.mfp-sech {
+  margin: 0 0 10px;
+  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+.mfp-facts {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 9px 14px;
+  margin: 0;
+}
+.mfp-facts dt {
+  color: var(--fg-mute);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.mfp-facts dd {
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.mfp-sec .vh-list {
+  max-height: none;
+}
+
+/* ---- The move and copy picker: the folders as a tree, the place picked under it ---- */
+.cf-panel.ad-picker.mfp-mv {
+  width: min(540px, 92vw);
+  height: min(76vh, 680px);
+}
+.mfp-mv-what {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mfp-mv-tree {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0 -4px;
+  padding: 2px 4px;
+  scrollbar-width: thin;
+}
+.mfp-mv-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 40px;
+  padding-right: 6px;
+  border-radius: 8px;
+  color: var(--fg-soft);
+}
+.mfp-mv-row:not(.skel):not(.failed):not(.empty):hover {
+  background: var(--line-soft);
+}
+.mfp-mv-row.on {
+  background: var(--accent-wash);
+  color: var(--fg-primary);
+}
+.mfp-mv-row.on:hover {
+  background: var(--accent-wash-strong);
+}
+.mfp-mv-row.off {
+  color: var(--fg-mute);
+}
+.mfp-mv-twist {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+button.mfp-mv-twist:hover {
+  background: var(--line-hover);
+  color: var(--fg-primary);
+}
+.mfp-mv-twist svg {
+  transition: transform 0.15s ease;
+}
+.mfp-mv-twist.open svg {
+  transform: rotate(90deg);
+}
+.mfp-mv-pick {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.mfp-mv-pick > svg {
+  flex: none;
+  color: var(--accent);
+}
+.mfp-mv-row.off .mfp-mv-pick {
+  cursor: default;
+}
+.mfp-mv-row.off .mfp-mv-pick > svg {
+  color: var(--fg-mute);
+}
+.mfp-mv-pick:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.mfp-mv-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mfp-mv-skelicon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0 10px 0 8px;
+  border-radius: 5px;
+}
+.mfp-mv-row.skel .mfp-skelline {
+  width: 45%;
+}
+.mfp-mv-error {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 8px;
+  color: var(--error);
+  font-size: 12.5px;
+}
+.mfp-mv-note {
+  padding: 0 8px;
+  color: var(--fg-mute);
+  font-size: 12.5px;
+}
+.mf-path.mfp-mv-path {
+  margin: 12px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+.mfp-mv-path .mfp-mv-note {
+  padding: 4px 0;
+}
+.mfp-mv-pathlabel {
+  margin-right: 4px;
+  color: var(--fg-mute);
+  font-size: 12.5px;
+}
+.ad-error.mfp-mv-fail {
+  margin: 8px 0 0;
+}
+.mfp-mv-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+}
+.cf-btn.mfp-mv-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.cf-btn.mfp-mv-new:disabled,
+.mfp-mv-foot .cf-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ---- Versions folded under their heading ---- */
+.mfp-expand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 4px 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+}
+.mfp-expand svg {
+  transition: transform 0.2s ease;
+}
+.mfp-expand.open svg {
+  transform: rotate(180deg);
+}
+.mfp-expand:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* ---- A file shown whole beside the list ---- */
+.mfp-list > .g-scroll {
+  min-height: 0;
+}
+.mfp-media {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 100%;
+  min-height: 0;
+  padding: 12px;
+  box-sizing: border-box;
+}
+.mfp-media img,
+.mfp-media video {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 12px;
+}
+/* The video fills the pane at its own shape, with its control bar under it. */
+.mfp-media:has(.mfp-vstage) {
+  container-type: size;
+}
+.mfp-vstage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: min(100cqw, (100cqh - 58px) * var(--ar));
+}
+.mfp-vstage:focus {
+  outline: none;
+}
+.mfp-media .mfp-vstage video {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: var(--ar);
+  max-width: none;
+  max-height: none;
+}
+.mfp-vstage .lbx-vbar.docked {
+  width: 100%;
+}
+.mfp-media .mfp-skelpic {
+  width: 100%;
+  height: 60%;
+}
+.mfp-medianote,
+.mfp-message p {
+  margin: 8px 0 0;
+  color: var(--fg-mute);
+  font-size: 13px;
+  text-align: center;
+}
+.mfp-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 100%;
+  padding: 24px;
+  box-sizing: border-box;
+}
+.mfp-doc {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.mfp-doc > * {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.mfp-preview.text {
+  display: block;
+  overflow: hidden;
+}
+.mfp-snippet {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 100%;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: left;
+  white-space: pre;
+}
+
+/* ---- The split view switch: the icon turns it on and off, the arrow opens its settings ---- */
+.mfv-splitbtn {
+  display: inline-flex;
+  align-items: center;
+  height: 36px;
+  border-radius: 9px;
+  color: var(--fg-primary);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.mfv-splitbtn button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.mfv-splitmain {
+  padding: 0 4px 0 10px;
+  border-radius: 9px 0 0 9px;
+}
+.mfv-splitmore {
+  padding: 0 7px 0 2px;
+  border-radius: 0 9px 9px 0;
+}
+.mfv-splitbtn button:hover {
+  background: var(--line-hover);
+}
+.mfv-splitbtn.on {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+.mfv-splitbtn button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* ---- The pane's head: its actions as small icon buttons ---- */
+.mfp-hacts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.mfp-hact.danger:hover:not(:disabled) {
+  color: var(--error);
+}
+.mfp-hact:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.mfp-hact:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---- The details: the item's preview on top, its facts under it filling the rest, one scroll for both ---- */
+.mfp-split-body {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.mfp-stage {
+  flex: 0 0 60%;
+  min-height: 160px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-bottom: 0.5px solid var(--line);
+}
+.mfp-stage.icon,
+.mfp-stage:has(.dv-audio) {
+  flex: 0 0 auto;
+  min-height: 140px;
+  align-items: center;
+  justify-content: center;
+}
+.mfp-split-body > .mfp-details {
+  flex: 1 0 auto;
+  height: auto;
+  overflow: visible;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+.mfp-panebody:has(> .mfp-split-body) {
+  overflow: hidden;
+}
+.mfp-stage > *,
+.mfp-panebody > .mfp-doc,
+.mfp-panebody > .mfp-media {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.mfp-stage > .dv-opening,
+.mfp-panebody > .dv-opening {
+  flex: 0 0 auto;
+  margin: auto;
+}
+.mfp-stage .dv-scroll,
+.mfp-panebody .dv-scroll {
+  padding: 12px;
+}
+.mfp-stage .dv-sheet,
+.mfp-panebody .dv-sheet {
+  max-width: none;
+  margin: 0;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+}
+.mfp-stage .dv-text,
+.mfp-panebody .dv-text {
+  font-size: 12px;
+}
+.mfp-split-body > .mfp-details > section.mfp-sec:first-of-type {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+.mfp-hacts > .mfp-hact,
+.mfp-panehead > .ad-close {
+  flex: none;
+}
+.mfp-pending {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 18px;
+  border-bottom: 0.5px solid var(--line);
+  color: var(--fg-dim);
+  font-size: 13px;
+}
+.mfp-pending.failed {
+  color: var(--error);
+}
+.mfp-pending-text {
+  flex: 1 1 120px;
+  min-width: 0;
+}

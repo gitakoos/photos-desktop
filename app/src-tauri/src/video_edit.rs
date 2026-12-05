@@ -1057,6 +1057,7 @@ fn write_copy(from: &Path, mut file: std::fs::File, dest: &Path, capture_ms: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_path::TestPath;
 
     fn src() -> Src {
         Src {
@@ -1441,7 +1442,7 @@ mod tests {
 
     #[test]
     fn a_failed_copy_leaves_no_partial_file_and_a_good_one_keeps_the_capture_time() {
-        let dir = std::env::temp_dir().join(format!("pfp-vedit-copy-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-vedit-copy-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("clip_edit.mp4");
@@ -1456,12 +1457,11 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"video");
         let modified = std::fs::metadata(&dest).unwrap().modified().unwrap();
         assert_eq!(modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_600_000_000);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn discarding_takes_only_a_job_folder_inside_the_staging_folder() {
-        let base = std::env::temp_dir().join(format!("pfp-vedit-discard-{}", std::process::id()));
+        let base = TestPath::new(std::env::temp_dir().join(format!("pfp-vedit-discard-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join(STAGING);
         let job = root.join("job-1");
@@ -1480,7 +1480,6 @@ mod tests {
             private_dir(&job).unwrap();
             assert_eq!(std::fs::metadata(&job).unwrap().permissions().mode() & 0o777, 0o700);
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1501,7 +1500,7 @@ mod tests {
         let Ok(path) = std::env::var("PFP_TEST_VIDEO") else { return };
         let probe = crate::video_compress::probe(&path).expect("probe");
         let src = Src::from_probe(&probe);
-        let dir = std::env::temp_dir().join("pfp-vedit-test");
+        let dir = TestPath::new(std::env::temp_dir().join("pfp-vedit-test"));
         let _ = std::fs::create_dir_all(&dir);
         let out = |name: &str| dir.join(name).to_string_lossy().into_owned();
         let found = ff::encoders();

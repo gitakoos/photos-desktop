@@ -108,7 +108,7 @@ jobs:
       - name: Build ffmpeg and ffprobe
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          brew install bash nasm pkgconf autoconf automake libtool
+          brew install bash nasm pkgconf autoconf automake libtool cmake
           "$(brew --prefix)/bin/bash" ffmpeg/build.sh macos "$PWD/ffmpeg-macos"
 
       - name: Check them
@@ -286,21 +286,21 @@ jobs:
           bundle=app/src-tauri/target/universal-apple-darwin/release/bundle
           out="$RUNNER_TEMP/out"
           mkdir -p "$out"
-          cp "$bundle"/dmg/*.dmg "$out/Photos-for-Proton-macOS-alpha.dmg"
-          ditto -c -k --sequesterRsrc --keepParent "$bundle/macos/Photos for Proton.app" "$out/Photos-for-Proton-macOS-alpha.app.zip"
+          cp "$bundle"/dmg/*.dmg "$out/Photos-for-Proton-macOS.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$bundle/macos/Photos for Proton.app" "$out/Photos-for-Proton-macOS.app.zip"
           cd "$out"
-          shasum -a 256 Photos-for-Proton-macOS-alpha.dmg Photos-for-Proton-macOS-alpha.app.zip | tee SHA256SUMS.txt
+          shasum -a 256 Photos-for-Proton-macOS.dmg Photos-for-Proton-macOS.app.zip | tee SHA256SUMS.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: photos-for-proton-macos-dmg
           path: |
-            ${{ runner.temp }}/out/Photos-for-Proton-macOS-alpha.dmg
+            ${{ runner.temp }}/out/Photos-for-Proton-macOS.dmg
             ${{ runner.temp }}/out/SHA256SUMS.txt
           if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: photos-for-proton-macos-app
-          path: ${{ runner.temp }}/out/Photos-for-Proton-macOS-alpha.app.zip
+          path: ${{ runner.temp }}/out/Photos-for-Proton-macOS.app.zip
           if-no-files-found: error

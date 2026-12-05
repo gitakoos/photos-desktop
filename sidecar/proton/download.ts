@@ -41,7 +41,12 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { readFile as readFileAsync } from "node:fs/promises";
+import {
+  open as openAsync,
+  readFile as readFileAsync,
+  rename as renameAsync,
+  writeFile as writeFileAsync,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { WritableStream } from "node:stream/web";
@@ -54,6 +59,10 @@ import { SDK_STALL_MS, withStallGuard } from "./stallGuard.ts";
 import { decryptOriginalTo, metaGet, metaPut, originalGet, originalSize } from "./store.ts";
 import { guarded, writeChunk } from "./fileWrites.ts";
 import { openDownloader, type OpenedDownloader } from "./downloadSlots.ts";
+import { uprightJpeg } from "./uprightJpeg.ts";
+import { heifJpeg } from "./heif.ts";
+import { FILE_TYPES, RAW_EXTENSIONS } from "./fileTypes.ts";
+import type { VideoSource } from "./videoStream.ts";
 
 // Cap for in-memory video playback. A larger file would strain the sidecar heap
 // and the JSON-RPC channel, so past it the app offers a download instead.
@@ -87,17 +96,19 @@ export type HydratedFile = { path: string; size: number };
 
 /**
  * Where the viewer's full-resolution upgrade reports itself. `unsupported` is a
- * settled answer, not a failure: the webview cannot draw that format, so the photo
- * keeps its preview and nothing is downloaded.
+ * settled answer, not a failure: nothing on this machine can draw that format, so the
+ * photo keeps its preview and nothing is downloaded.
  *
  * A ready original arrives by one of two routes (see `MAX_INMEMORY_ORIGINAL`):
  * `memory` hands back a token the host redeems for the bytes, and nothing decrypted
- * touches the disk; `file` names a staged file for the asset protocol to read.
+ * touches the disk; `file` names a staged file for the asset protocol to read. A file
+ * carrying `decode` is one the webview cannot draw: the host decodes it first, and
+ * `decode` names the codec family it needs, so a machine without that codec can stop asking.
  */
 export type OriginalStatus =
   | { state: "loading" }
   | { state: "ready"; via: "memory"; token: string; size: number; mime: string }
-  | { state: "ready"; via: "file"; path: string; size: number }
+  | { state: "ready"; via: "file"; path: string; size: number; decode?: string }
   | { state: "unsupported" }
   | { state: "error" };
 
@@ -121,6 +132,7 @@ export function getSaveStatus(): SaveStatus {
  */
 export function resetDownloadState(): void {
   mountUids = null;
+  dngBehindTiff.clear();
   saveState.running = false;
   saveState.total = 0;
   saveState.done = 0;
@@ -152,32 +164,11 @@ export function safeFileName(name: string): string {
 }
 
 /** Every extension a photo or video is known by, lowercased with its dot. */
-const MEDIA_EXTENSIONS = new Set(
-  (
-    ".jpg .jpeg .jpe .png .webp .gif .avif .bmp .tif .tiff .heic .heif .jxl .dng .cr2 .cr3 .nef " +
-    ".arw .raf .orf .rw2 .pef .srw .raw .mp4 .mov .m4v .webm .mkv .3gp .3g2 .avi .wmv .mpg .mpeg " +
-    ".ts .mts .m2ts"
-  ).split(" "),
-);
+const MEDIA_EXTENSIONS = new Set(FILE_TYPES.map(([ext]) => `.${ext}`));
 
-/** The extension a file of this media type is saved with when its name carries none. */
-const EXTENSION_FOR_TYPE: Record<string, string> = {
-  "image/jpeg": ".jpg",
-  "image/png": ".png",
-  "image/webp": ".webp",
-  "image/gif": ".gif",
-  "image/avif": ".avif",
-  "image/tiff": ".tif",
-  "image/heic": ".heic",
-  "image/heif": ".heif",
-  "image/x-adobe-dng": ".dng",
-  "video/mp4": ".mp4",
-  "video/quicktime": ".mov",
-  "video/x-m4v": ".m4v",
-  "video/webm": ".webm",
-  "video/x-matroska": ".mkv",
-  "video/3gpp": ".3gp",
-};
+/** The extension a file of this media type is saved with when its name carries none: its first in the table. */
+const EXTENSION_FOR_TYPE: Record<string, string> = {};
+for (const [ext, mime] of FILE_TYPES) EXTENSION_FOR_TYPE[mime] ??= `.${ext}`;
 
 /**
  * A photo's name that opens as a photo, whatever it was called in the cloud.
@@ -201,7 +192,7 @@ export function withMediaExtension(name: string, mediaType?: string | null): str
  * Windows' own checks (SmartScreen, Office's Protected View) treat it that way. Silent on
  * a disk with no alternate streams (FAT32, exFAT) and everywhere but Windows.
  */
-function markFromInternet(path: string): void {
+export function markFromInternet(path: string): void {
   if (process.platform !== "win32") return;
   try {
     writeFileSync(`${path}:Zone.Identifier`, "[ZoneTransfer]\r\nZoneId=3\r\n");
@@ -817,11 +808,10 @@ export async function hydrateFile(photos: any, uid: string, dir?: string): Promi
 export const VIEW_DIR = process.env.PFP_VIEW_DIR || join(tmpdir(), "pfp-view");
 
 /**
- * What the webview can actually draw. HEIC, RAW and most TIFF are absent on purpose:
- * the browser engine cannot decode them, so fetching the original would spend the
- * bandwidth and still leave a broken image — those photos keep their preview. SVG is
- * left off as well; a photo library has no use for it and it is the one image type
- * that carries markup.
+ * What the webview can actually draw. HEIC, RAW and TIFF are absent: the browser engine
+ * cannot decode them, so they take `originalRoute`'s other routes or keep their preview.
+ * SVG is left off as well; a photo library has no use for it and it is the one image
+ * type that carries markup.
  */
 const VIEWABLE_MEDIA = new Set([
   "image/jpeg",
@@ -858,12 +848,164 @@ export function isViewableOriginal(mediaType: string | null | undefined, name: s
   return VIEWABLE_MEDIA.has(mt) || VIEWABLE_EXT.has(extensionOf(name));
 }
 
-/** A real extension for the staged file, so its type is right even without magic bytes. */
-function stagedExtension(mediaType: string | null | undefined, name: string): string {
+const TIFF_MEDIA = new Set(["image/tiff", "image/tif", "image/x-tiff"]);
+const TIFF_EXT = new Set(["tif", "tiff"]);
+
+/** Media type to staged extension for the HEIF family and DNG. */
+const DECODE_MEDIA: Record<string, string> = {
+  "image/heic": "heic",
+  "image/heic-sequence": "heic",
+  "image/heif": "heif",
+  "image/heif-sequence": "heif",
+  "image/x-adobe-dng": "dng",
+  "image/dng": "dng",
+};
+const DECODE_EXT = new Set(["heic", "heif", "hif", "dng"]);
+
+/** Stills only the app's ffmpeg draws here, by media type and by extension, staged under the extension. */
+const FFMPEG_MEDIA: Record<string, string> = { "image/jxl": "jxl" };
+const FFMPEG_EXT = new Set(["jxl"]);
+
+/** A camera RAW's media type to the extension it is staged under, the first the upload's table names for it. */
+const RAW_MEDIA: Record<string, string> = Object.fromEntries(
+  FILE_TYPES.filter(([ext]) => RAW_EXTENSIONS.has(ext))
+    .map(([ext, mime]) => [mime, ext])
+    .reverse(),
+);
+
+/**
+ * What the host needs for a staged extension: a codec for the HEIF family or for DNG, and
+ * nothing for any other camera RAW, which it draws from the preview the file embeds.
+ */
+export type CodecFamily = "heif" | "dng" | "raw";
+
+function codecFamily(stagedExt: string): CodecFamily {
+  if (stagedExt === "dng") return "dng";
+  return RAW_EXTENSIONS.has(stagedExt) ? "raw" : "heif";
+}
+
+function mediaTypeOnly(mediaType: string | null | undefined): string {
+  return (mediaType ?? "").toLowerCase().split(";")[0].trim();
+}
+
+/** `heif` is a HEIC or HEIF still the sidecar turns into a JPEG with the app's ffmpeg. */
+export type OriginalRoute = "view" | "transcode" | "decode" | "heif";
+
+/**
+ * `decode` is the host: a camera RAW on every platform (a DNG through WIC on Windows first, any
+ * other RAW by its largest embedded preview), and a HEIC only on Windows, through WIC. Null keeps
+ * the preview.
+ */
+export function originalRoute(
+  mediaType: string | null | undefined,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): OriginalRoute | null {
+  if (isViewableOriginal(mediaType, name)) return "view";
+  const mt = mediaTypeOnly(mediaType);
   const ext = extensionOf(name);
+  // A RAW is mostly a TIFF whose first image is only a thumbnail, so its name, or a DNG's type, outranks a TIFF label.
+  if (RAW_EXTENSIONS.has(ext) || DECODE_MEDIA[mt] === "dng") return "decode";
+  if (TIFF_EXT.has(ext) || TIFF_MEDIA.has(mt)) return "transcode";
+  if (mt in RAW_MEDIA) return "decode";
+  if (mt in DECODE_MEDIA || DECODE_EXT.has(ext)) return platform === "win32" ? "decode" : "heif";
+  if (mt in FFMPEG_MEDIA || FFMPEG_EXT.has(ext)) return "heif";
+  return null;
+}
+
+// Photos whose TIFF label turned out to hide a DNG, so a later open routes them as one without downloading first.
+const dngBehindTiff = new Set<string>();
+
+/** The name a photo is routed by: a DNG found behind a TIFF label is taken by its DNG extension. */
+function routingName(uid: string, name: string): string {
+  return dngBehindTiff.has(uid) ? `${name}.dng` : name;
+}
+
+function routeFor(
+  mediaType: string | null | undefined,
+  name: string,
+  noCodec: readonly string[],
+): OriginalRoute | null {
+  const route = originalRoute(mediaType, name);
+  if (route !== "decode") return route;
+  const family = codecFamily(stagedExtension(mediaType, name, route));
+  if (!noCodec.includes(family)) return route;
+  // Windows without the HEIF or HEVC extension: the app's own ffmpeg draws a HEIC instead.
+  return family === "heif" ? "heif" : null;
+}
+
+/** A real extension for the staged file, so its type is right even without magic bytes. */
+function stagedExtension(mediaType: string | null | undefined, name: string, route: OriginalRoute): string {
+  const ext = extensionOf(name);
+  const mt = mediaTypeOnly(mediaType);
+  if (route === "heif" && (FFMPEG_EXT.has(ext) || mt in FFMPEG_MEDIA)) return FFMPEG_EXT.has(ext) ? ext : FFMPEG_MEDIA[mt];
+  if (route === "decode" && RAW_EXTENSIONS.has(ext)) return ext;
+  if (route === "decode" && mt in RAW_MEDIA) return RAW_MEDIA[mt];
+  if (route === "decode" || route === "heif") return DECODE_EXT.has(ext) ? ext : (DECODE_MEDIA[mt] ?? "heic");
+  if (route === "transcode") return TIFF_EXT.has(ext) ? ext : "tif";
   if (VIEWABLE_EXT.has(ext)) return ext;
-  const mt = (mediaType ?? "").toLowerCase().split(";")[0].trim();
   return mt.startsWith("image/") ? mt.slice("image/".length).replace(/[^a-z0-9]/g, "") || "img" : "img";
+}
+
+/** JPEG quality of a transcoded original: high enough that a full-size view keeps its detail. */
+export const TRANSCODED_QUALITY = 92;
+
+/** Turn an original the webview cannot draw into an upright JPEG it can, at its own size. */
+async function transcodeForView(source: Buffer | string): Promise<Buffer> {
+  return (await uprightJpeg(source, TRANSCODED_QUALITY)).data;
+}
+
+/** The TIFF tag only a DNG carries in its first directory. */
+const DNG_VERSION_TAG = 0xc612;
+
+/** Whether a TIFF's first directory names it a DNG; `read` returns what exists of `length` bytes at `offset`. */
+export async function hasDngSignature(read: (offset: number, length: number) => Promise<Buffer>): Promise<boolean> {
+  const header = await read(0, 8);
+  if (header.length < 8) return false;
+  const order = header.toString("latin1", 0, 2);
+  if (order !== "II" && order !== "MM") return false;
+  const le = order === "II";
+  const u16 = (b: Buffer, at: number) => (le ? b.readUInt16LE(at) : b.readUInt16BE(at));
+  if (u16(header, 2) !== 42) return false;
+  const ifd = le ? header.readUInt32LE(4) : header.readUInt32BE(4);
+  const countBytes = await read(ifd, 2);
+  if (countBytes.length < 2) return false;
+  const count = Math.min(u16(countBytes, 0), 1024);
+  const entries = await read(ifd + 2, count * 12);
+  for (let at = 0; at + 12 <= entries.length; at += 12) {
+    if (u16(entries, at) === DNG_VERSION_TAG) return true;
+  }
+  return false;
+}
+
+async function isDngEntry(entry: ViewEntry): Promise<boolean> {
+  const bytes = entry.bytes;
+  if (bytes) return hasDngSignature(async (offset, length) => bytes.subarray(offset, offset + length));
+  if (!entry.path) return false;
+  const handle = await openAsync(entry.path, "r");
+  try {
+    return await hasDngSignature(async (offset, length) => {
+      const out = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(out, 0, length, offset);
+      return out.subarray(0, bytesRead);
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Hand a DNG that arrived on the TIFF route to the host, staged under the extension it decodes. */
+async function rerouteToHost(entry: ViewEntry): Promise<void> {
+  const dest = join(VIEW_DIR, `${randomUUID()}.dng`);
+  mkdirSync(VIEW_DIR, { recursive: true });
+  const bytes = entry.bytes;
+  const staged = entry.path;
+  entry.route = "decode";
+  entry.path = dest;
+  entry.bytes = null;
+  if (bytes) await writeFileAsync(dest, bytes);
+  else if (staged) await renameAsync(staged, dest);
+  else throw new Error("NO_SOURCE");
 }
 
 /** Extension to media type, for a photo stored without one the webview can use. */
@@ -885,7 +1027,7 @@ const EXT_MEDIA: Record<string, string> = {
  * route is only ever taken for a format `isViewableOriginal` already vouched for.
  */
 function mediaTypeFor(mediaType: string | null | undefined, name: string): string {
-  const mt = (mediaType ?? "").toLowerCase().split(";")[0].trim();
+  const mt = mediaTypeOnly(mediaType);
   if (VIEWABLE_MEDIA.has(mt)) return mt;
   return EXT_MEDIA[extensionOf(name)] ?? "image/jpeg";
 }
@@ -893,17 +1035,99 @@ function mediaTypeFor(mediaType: string | null | undefined, name: string): strin
 type ViewEntry = {
   uid: string;
   status: OriginalStatus;
+  route: OriginalRoute;
+  /** The codec families the host has no decoder for, as the viewer reported them. */
+  noCodec: readonly string[];
   /** The staged plaintext file, when this one took the file route. */
   path: string | null;
   /** The decrypted bytes, when this one took the in-memory route. */
   bytes: Buffer | null;
+  /** A transcoded original's JPEG: what the token serves, while `bytes` stays the original for readers. */
+  shown: Buffer | null;
+  /** A transcoded JPEG too large for the channel, staged beside the original for the asset protocol. */
+  shownPath: string | null;
   /**
    * What the host redeems for those bytes. Unguessable and single-photo, so a URL
    * the webview kept from an earlier photo resolves to nothing rather than to
    * whatever is staged now.
    */
   token: string | null;
+  /** The host's upright JPEG of a `decode` original once the viewer reports it; `path` null when the host could not make one. */
+  hostJpeg: { path: string | null } | null;
+  /** The extension its original is staged under, which tells the app's ffmpeg what a `heif` still is. */
+  stagedExt: string;
 };
+
+function viewEntry(
+  uid: string,
+  status: OriginalStatus,
+  route: OriginalRoute = "view",
+  noCodec: readonly string[] = [],
+): ViewEntry {
+  return { uid, status, route, noCodec, path: null, bytes: null, shown: null, shownPath: null, token: null, hostJpeg: null, stagedExt: "" };
+}
+
+/** Delete whatever this entry staged on disk. */
+function dropStaged(entry: ViewEntry): void {
+  if (entry.path) removeStaged(entry.path);
+  if (entry.shownPath) removeStaged(entry.shownPath);
+}
+
+/** Delete a failed entry's files, and mark it failed if the viewer is still on it. */
+function failEntry(entry: ViewEntry): void {
+  dropStaged(entry);
+  if (viewing !== entry) return;
+  entry.path = null;
+  entry.bytes = null;
+  entry.shown = null;
+  entry.shownPath = null;
+  entry.token = null;
+  entry.status = { state: "error" };
+}
+
+/** Keep the preview for good: nothing here can draw this photo, so its downloaded bytes go. */
+function settleUnsupported(entry: ViewEntry): void {
+  dropStaged(entry);
+  entry.path = null;
+  entry.bytes = null;
+  entry.status = { state: "unsupported" };
+}
+
+async function settleReady(entry: ViewEntry, size: number, mime: string): Promise<void> {
+  if (entry.route === "transcode" && (await isDngEntry(entry))) {
+    dngBehindTiff.add(entry.uid);
+    if (entry.noCodec.includes("dng")) return settleUnsupported(entry);
+    await rerouteToHost(entry);
+  }
+  if (entry.route === "transcode" || entry.route === "heif") {
+    const source = entry.bytes ?? entry.path;
+    if (!source) throw new Error("NO_SOURCE");
+    const shown =
+      entry.route === "heif" ? await heifJpeg(source, undefined, undefined, entry.stagedExt || "heic") : await transcodeForView(source);
+    if (viewing !== entry) return;
+    if (shown.length <= MAX_INMEMORY_ORIGINAL) {
+      entry.shown = shown;
+      entry.token = randomUUID();
+      entry.status = { state: "ready", via: "memory", token: entry.token, size: shown.length, mime: "image/jpeg" };
+      return;
+    }
+    // Past the channel's budget the JPEG takes the staged-file route, as an original of that size does.
+    const dest = join(VIEW_DIR, `${randomUUID()}.jpg`);
+    mkdirSync(VIEW_DIR, { recursive: true });
+    entry.shownPath = dest; // recorded before the first byte, so a release can clean up
+    await writeFileAsync(dest, shown);
+    if (viewing !== entry) return;
+    entry.status = { state: "ready", via: "file", path: dest, size: shown.length };
+  } else if (entry.bytes) {
+    entry.token = randomUUID();
+    entry.status = { state: "ready", via: "memory", token: entry.token, size, mime };
+  } else if (entry.path) {
+    entry.status = { state: "ready", via: "file", path: entry.path, size };
+    if (entry.route === "decode") entry.status.decode = codecFamily(extensionOf(entry.path));
+  } else {
+    throw new Error("NO_SOURCE");
+  }
+}
 
 // The one original that exists at a time. Replacing it is what cancels the previous
 // transfer: every step of a transfer checks that it is still the current entry.
@@ -915,16 +1139,53 @@ let viewing: ViewEntry | null = null;
  * caller fetches its own.
  */
 export async function viewedOriginal(uid: string, waitMs = VIEWED_WAIT_MS): Promise<Buffer | null> {
+  return readViewed(uid, waitMs, false);
+}
+
+/**
+ * As `viewedOriginal`, but in a form sharp decodes: for a photo only the host can decode, the
+ * upright JPEG it made at full size, waited for until the viewer reports it; null when it has none.
+ */
+export async function viewedDecodableOriginal(uid: string, waitMs = VIEWED_WAIT_MS): Promise<Buffer | null> {
+  return readViewed(uid, waitMs, true);
+}
+
+/** The name the host gives the JPEG it decodes a staged original to; must match `staged_name` in the host. */
+const HOST_JPEG_NAME = /^local-[0-9a-f]{32}\.jpg$/;
+
+/**
+ * The viewer's report of the host's decode of `uid`'s staged original: the JPEG's file name in
+ * the staging folder, or null when the host could not decode it. Only a name, so nothing outside
+ * the folder is ever read; the host keeps and deletes the file itself.
+ */
+export function noteHostDecoded(uid: string, name: string | null): void {
+  const entry = viewing;
+  if (!entry || entry.uid !== uid || entry.route !== "decode" || entry.status.state !== "ready") return;
+  entry.hostJpeg = { path: name && HOST_JPEG_NAME.test(name) ? join(VIEW_DIR, name) : null };
+}
+
+async function readViewed(uid: string, waitMs: number, decodableOnly: boolean): Promise<Buffer | null> {
+  const awaitingHost = (e: ViewEntry) => decodableOnly && e.route === "decode" && !e.hostJpeg;
+  let seen = false;
+  const pending = (): boolean => {
+    const e = viewing;
+    if (e?.uid === uid) seen = true;
+    // A pixel reader can start before the viewer asks for the original; one let go of ends the wait.
+    if (!e) return decodableOnly && !seen;
+    return e.uid === uid && (e.status.state === "loading" || (e.status.state === "ready" && awaitingHost(e)));
+  };
   const until = Date.now() + waitMs;
-  while (viewing?.uid === uid && viewing.status.state === "loading" && Date.now() < until) {
+  while (pending() && Date.now() < until) {
     await new Promise((r) => setTimeout(r, 100));
   }
   const entry = viewing;
   if (!entry || entry.uid !== uid || entry.status.state !== "ready") return null;
-  if (entry.bytes) return entry.bytes;
-  if (!entry.path) return null;
+  const hostDecodes = decodableOnly && entry.route === "decode";
+  if (!hostDecodes && entry.bytes) return entry.bytes;
+  const path = hostDecodes ? (entry.hostJpeg?.path ?? null) : entry.path;
+  if (!path) return null;
   try {
-    return await readFileAsync(entry.path);
+    return await readFileAsync(path);
   } catch {
     return null;
   }
@@ -934,19 +1195,56 @@ export async function viewedOriginal(uid: string, waitMs = VIEWED_WAIT_MS): Prom
 const VIEWED_WAIT_MS = 20_000;
 
 /**
- * Delete a staged original, retrying briefly. On Windows a file cannot be deleted while
- * it is open, and the webview may still be reading the one it was just handed, so a
- * first attempt can legitimately fail. After the retries the startup sweep is the
- * backstop — a decrypted photo is never left on disk on purpose.
+ * Delete a staged original, retrying for about a minute. On Windows a file cannot be deleted
+ * while it is open, and the webview may still be reading the one it was just handed, or the
+ * host still decoding it, so a first attempt can legitimately fail. After the retries the
+ * startup sweep is the backstop: a decrypted photo is never left on disk on purpose.
  */
 function removeStaged(path: string, attempt = 0): void {
   try {
     rmSync(path, { force: true });
   } catch {
-    if (attempt < 5) {
-      setTimeout(() => removeStaged(path, attempt + 1), 200).unref();
+    if (attempt < 15) {
+      setTimeout(() => removeStaged(path, attempt + 1), Math.min(200 * 2 ** attempt, 5000)).unref();
     }
   }
+}
+
+const SEALED_PIECE = 1024 * 1024;
+
+/**
+ * A video kept offline past the in-memory cap, played a range at a time: the sealed copy is
+ * decrypted and checked whole into the staging folder first, then read from there until closed.
+ */
+export async function sealedVideo(uid: string, mime: string): Promise<VideoSource> {
+  mkdirSync(VIEW_DIR, { recursive: true });
+  const path = join(VIEW_DIR, `${randomUUID()}.video`);
+  let size: number;
+  try {
+    size = await decryptOriginalTo(uid, path);
+  } catch (e) {
+    removeStaged(path);
+    throw e;
+  }
+  const file = await openAsync(path, "r");
+  let closed = false;
+  return {
+    size,
+    mime,
+    async *read(start, end, gone) {
+      for (let at = start; at <= end && !gone.aborted && !closed; at += SEALED_PIECE) {
+        const piece = Buffer.alloc(Math.min(SEALED_PIECE, end + 1 - at));
+        const { bytesRead } = await file.read(piece, 0, piece.length, at);
+        if (bytesRead < piece.length) throw new Error("video shorter than stored");
+        yield piece;
+      }
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      void file.close().finally(() => removeStaged(path));
+    },
+  };
 }
 
 /** Empty the staging directory. Used when an account locks, and on a fresh start. */
@@ -988,8 +1286,9 @@ async function streamOriginal(
 
     const claimed = Number(downloader.getClaimedSizeInBytes?.() ?? 0);
     // Unknown size takes the file route: it is the one that cannot be caught out by
-    // a photo that turns out to be far larger than it claimed.
-    if (claimed > 0 && claimed <= MAX_INMEMORY_ORIGINAL) buffered = [];
+    // a photo that turns out to be far larger than it claimed. The host decodes only
+    // from a file, so a photo it decodes always takes that route.
+    if (claimed > 0 && claimed <= MAX_INMEMORY_ORIGINAL && entry.route !== "decode") buffered = [];
 
     /**
      * Move to the staged file, carrying over whatever is already buffered. The
@@ -1042,17 +1341,16 @@ async function streamOriginal(
       if (file) removeStaged(dest);
       return;
     }
-    if (buffered) {
-      entry.bytes = Buffer.concat(buffered);
-      entry.token = randomUUID();
-      entry.status = { state: "ready", via: "memory", token: entry.token, size: total, mime };
-    } else {
-      entry.status = { state: "ready", via: "file", path: dest, size: total };
+    if (buffered) entry.bytes = Buffer.concat(buffered);
+    await settleReady(entry, total, mime);
+    if (viewing !== entry) {
+      dropStaged(entry);
+      return;
     }
     // The byte count and the route are enough to follow an upgrade in the log; never
     // the photo itself.
     process.stderr.write(
-      `[view] original ready: ${total} bytes via ${buffered ? "memory" : "file"}\n`,
+      `[view] original ready: ${total} bytes via ${entry.status.state === "ready" ? entry.status.via : "none"}, ${entry.route}\n`,
     );
   } catch {
     opened?.unused();
@@ -1068,46 +1366,51 @@ async function streamOriginal(
       }
       removeStaged(dest);
     }
-    if (viewing === entry) {
-      entry.path = null;
-      entry.bytes = null;
-      entry.token = null;
-      entry.status = { state: "error" };
-    }
+    failEntry(entry);
   }
 }
 
 /**
- * Write a pinned original to the staging folder, decrypting it as it goes.
+ * Bring a pinned original out of the sealed store for the viewer, off the channel.
  *
  * The other half of `openOffline`. Past the in-memory cap the bytes cannot go over the
  * channel, but the photo still has to open with no network, which is the whole reason
  * it was pinned. So it takes the same staged-file route the network path takes at this
  * size: the same folder, the same naming, and the same cleanup, which is what lets a
  * release, a lock and the host's startup sweep take it without knowing where it came
- * from. Detached like that path too, so a large decrypt never holds the channel.
+ * from. A photo the host decodes is staged the same way at any size, and a TIFF under
+ * the cap is transcoded from memory. Detached like the network path too, so a large
+ * decrypt never holds the channel.
  */
 async function stageOffline(entry: ViewEntry): Promise<void> {
   const meta = metaGet(entry.uid);
-  const ext = stagedExtension(meta?.mediaType, meta?.name ?? "");
+  const name = routingName(entry.uid, meta?.name ?? "");
+  const ext = stagedExtension(meta?.mediaType, name, entry.route);
+  entry.stagedExt = ext;
   const dest = join(VIEW_DIR, `${randomUUID()}.${ext}`);
   try {
-    mkdirSync(VIEW_DIR, { recursive: true });
-    entry.path = dest; // recorded before the first byte, so a release can clean up
-    const size = await decryptOriginalTo(entry.uid, dest, () => viewing !== entry);
+    const stored = originalSize(entry.uid);
+    let size: number;
+    if ((entry.route === "transcode" || entry.route === "heif") && stored !== null && stored <= MAX_INMEMORY_ORIGINAL) {
+      entry.bytes = originalGet(entry.uid);
+      if (!entry.bytes) throw new Error("NOT_STORED");
+      size = entry.bytes.length;
+    } else {
+      mkdirSync(VIEW_DIR, { recursive: true });
+      entry.path = dest; // recorded before the first byte, so a release can clean up
+      size = await decryptOriginalTo(entry.uid, dest, () => viewing !== entry);
+    }
+    if (viewing === entry) await settleReady(entry, size, mediaTypeFor(meta?.mediaType, name));
     if (viewing !== entry) {
-      removeStaged(dest);
+      dropStaged(entry);
       return;
     }
-    entry.status = { state: "ready", via: "file", path: dest, size };
-    process.stderr.write(`[view] offline original ready: ${size} bytes via file\n`);
+    process.stderr.write(
+      `[view] offline original ready: ${size} bytes via ${entry.status.state === "ready" ? entry.status.via : "none"}, ${entry.route}\n`,
+    );
   } catch {
     removeStaged(dest);
-    if (viewing === entry) {
-      entry.path = null;
-      entry.bytes = null;
-      entry.status = { state: "error" };
-    }
+    failEntry(entry);
   }
 }
 
@@ -1121,39 +1424,38 @@ async function stageOffline(entry: ViewEntry): Promise<void> {
  * hand-over. Both invariants then hold at once: the channel stays inside its budget and
  * a pinned photo still opens with nothing but the disk.
  *
+ * A photo the webview cannot draw answers `loading` at any size, since its transcode or
+ * its staged file for the host is work of the same kind.
+ *
  * Returns null only when nothing usable is stored, which does mean "fall through to the
  * network" and is the honest answer to that.
  */
-function openOffline(uid: string): ViewEntry | null {
+function openOffline(uid: string, noCodec: readonly string[]): ViewEntry | null {
   if (!isOfflineReady(uid)) return null;
   const meta = metaGet(uid);
   const name = meta?.name ?? "";
-  if (!isViewableOriginal(meta?.mediaType, name)) {
-    return { uid, status: { state: "unsupported" }, path: null, bytes: null, token: null };
-  }
+  const route = routeFor(meta?.mediaType, routingName(uid, name), noCodec);
+  if (!route) return viewEntry(uid, { state: "unsupported" });
   // Read from the blob's length rather than its contents, so the route is chosen before
   // anything is decrypted; the staged path then never holds the whole photo at all.
   const storedSize = originalSize(uid);
   if (storedSize === null) return null;
-  if (storedSize > MAX_INMEMORY_ORIGINAL) {
-    return { uid, status: { state: "loading" }, path: null, bytes: null, token: null };
+  if (route !== "view" || storedSize > MAX_INMEMORY_ORIGINAL) {
+    return viewEntry(uid, { state: "loading" }, route, noCodec);
   }
   const bytes = originalGet(uid);
   if (!bytes) return null;
-  const token = randomUUID();
-  return {
-    uid,
-    status: {
-      state: "ready",
-      via: "memory",
-      token,
-      size: bytes.length,
-      mime: mediaTypeFor(meta?.mediaType, name),
-    },
-    path: null,
-    bytes,
-    token,
+  const entry = viewEntry(uid, { state: "loading" });
+  entry.bytes = bytes;
+  entry.token = randomUUID();
+  entry.status = {
+    state: "ready",
+    via: "memory",
+    token: entry.token,
+    size: bytes.length,
+    mime: mediaTypeFor(meta?.mediaType, name),
   };
+  return entry;
 }
 
 /**
@@ -1164,10 +1466,12 @@ function openOffline(uid: string): ViewEntry | null {
  * A token that is not the current one answers null rather than anything else's bytes.
  */
 export function readOriginalBytes(token: string): { base64: string; mime: string } | null {
-  if (!viewing || !viewing.token || viewing.token !== token || !viewing.bytes) return null;
+  if (!viewing || !viewing.token || viewing.token !== token) return null;
+  const served = viewing.shown ?? viewing.bytes;
+  if (!served) return null;
   const status = viewing.status;
   return {
-    base64: viewing.bytes.toString("base64"),
+    base64: served.toString("base64"),
     mime: status.state === "ready" && status.via === "memory" ? status.mime : "image/jpeg",
   };
 }
@@ -1179,17 +1483,25 @@ export function readOriginalBytes(token: string): { base64: string; mime: string
  * and every later call for the same photo reads the outcome back, so the viewer can
  * poll this one method. Asking for a different photo releases the previous one first.
  *
- * Returns without downloading anything when the format is one the webview cannot draw,
- * so a library of HEIC or RAW files costs nothing beyond the node lookup.
+ * Returns without downloading anything when nothing on this machine can draw the format,
+ * so a library of RAW files, or of HEIC files off Windows, costs nothing beyond the node
+ * lookup. `noCodec` names the codec families the host has already failed to find a decoder for.
+ * `knownType` stands in for the node's own media type where the caller knows it better.
  */
-export async function getOriginal(photos: any, uid: string): Promise<OriginalStatus> {
+export async function getOriginal(
+  photos: any,
+  uid: string,
+  noCodec: readonly string[] = [],
+  knownType?: string,
+  skipKept = false,
+): Promise<OriginalStatus> {
   if (viewing?.uid === uid) return viewing.status;
   releaseOriginal();
 
   // A photo kept offline is already here. Answering before the node lookup is what
   // lets it open with no network, and what makes it skip straight to full quality
   // instead of climbing the preview step first.
-  const offline = openOffline(uid);
+  const offline = skipKept ? null : openOffline(uid, noCodec);
   if (offline) {
     viewing = offline;
     // Started only once `viewing` holds this entry, so the write's own cancel check
@@ -1202,30 +1514,22 @@ export async function getOriginal(photos: any, uid: string): Promise<OriginalSta
   try {
     node = await photos.getNode(uid);
   } catch {
-    viewing = { uid, status: { state: "error" }, path: null, bytes: null, token: null };
+    viewing = viewEntry(uid, { state: "error" });
     return viewing.status;
   }
 
-  const name = nodeName(node) || "";
-  if (!isViewableOriginal(node?.mediaType, name)) {
-    viewing = { uid, status: { state: "unsupported" }, path: null, bytes: null, token: null };
+  const name = routingName(uid, nodeName(node) || "");
+  const mediaType = knownType ?? node?.mediaType;
+  const route = routeFor(mediaType, name, noCodec);
+  if (!route) {
+    viewing = viewEntry(uid, { state: "unsupported" });
     return viewing.status;
   }
 
-  const entry: ViewEntry = {
-    uid,
-    status: { state: "loading" },
-    path: null,
-    bytes: null,
-    token: null,
-  };
+  const entry = viewEntry(uid, { state: "loading" }, route, noCodec);
+  entry.stagedExt = stagedExtension(mediaType, name, route);
   viewing = entry;
-  void streamOriginal(
-    photos,
-    entry,
-    stagedExtension(node?.mediaType, name),
-    mediaTypeFor(node?.mediaType, name),
-  );
+  void streamOriginal(photos, entry, entry.stagedExt, mediaTypeFor(mediaType, name));
   return entry.status;
 }
 
@@ -1239,8 +1543,8 @@ export async function getOriginal(photos: any, uid: string): Promise<OriginalSta
 export function releaseOriginal(uid?: string): void {
   if (!viewing) return;
   if (uid !== undefined && viewing.uid !== uid) return;
-  const path = viewing.path;
+  const entry = viewing;
   viewing = null; // this is what the in-flight transfer sees as its cancel
-  if (path) removeStaged(path);
+  dropStaged(entry);
 }
 

@@ -22,7 +22,7 @@
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { CheckIcon, ChevronLeftIcon, CloseIcon, LabelIcon, SearchIcon } from "./icons";
-import { useLang, useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { CATEGORIES } from "../lib/tags";
 import { matchingLabels } from "../lib/labels";
 import type { LabelUsage } from "../lib/labelQuery";
@@ -84,13 +84,8 @@ export function LabelChip({
 
 /** "Show 3 labels", in the plural form the language takes. */
 function useShowLabels(): (count: number) => string {
-  const t = useT();
-  const { lang } = useLang();
-  return (count) => {
-    const key = `filter.labelsShow.${new Intl.PluralRules(lang).select(count)}`;
-    const text = t(key, { count });
-    return text === key ? t("filter.labelsShow.other", { count }) : text;
-  };
+  const tn = useTn();
+  return (count) => tn("filter.labelsShow", count);
 }
 
 /**
@@ -183,7 +178,7 @@ export function FilterPanel({
       }
     : undefined;
   const frame = {
-    className: `fp${closing ? " closing" : ""}`,
+    className: `cm fp${closing ? " closing" : ""}`,
     ref,
     style,
     role: "dialog",

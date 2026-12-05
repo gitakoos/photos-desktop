@@ -216,6 +216,12 @@ function newTiff(place: GpsPlace | null): Buffer {
   return Buffer.concat([head, gpsDirectory(place, head.length, false)]);
 }
 
+/** An EXIF block with `place` as its GPS directory: `held` with it added, or a new block when there is none. */
+export function gpsTiff(held: Buffer | null, place: GpsPlace): Buffer | null {
+  if (!validPlace(place)) return null;
+  return held ? withGps(held, place) : newTiff(place);
+}
+
 function app1(tiff: Buffer): Buffer | null {
   const length = 2 + 6 + tiff.length;
   if (length > MAX_SEGMENT) return null;

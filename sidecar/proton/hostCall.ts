@@ -34,9 +34,9 @@ let write: HostWriter | null = null;
 let next = 1;
 const pending = new Map<number, Pending>();
 
-/** Tells the host something that needs no answer, such as the session having ended. */
-export function hostNotice(name: string): void {
-  write?.(`${JSON.stringify({ notice: name })}\n`);
+/** Tells the host something that needs no answer, such as the session having ended, with what it is about. */
+export function hostNotice(name: string, about: Record<string, unknown> = {}): void {
+  write?.(`${JSON.stringify({ ...about, notice: name })}\n`);
 }
 
 /** Where calls go: the request loop's stdout, set once it runs. */

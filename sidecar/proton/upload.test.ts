@@ -43,6 +43,7 @@ import {
   isStagedFrame,
   mediaAttributes,
   photoTagsFor,
+  planGroups,
   startDropUpload,
   startUpload,
   takeDropReplaced,
@@ -221,6 +222,67 @@ describe("a drop with nothing to upload", () => {
     }
 
     expect(getUploadStatus().emptyDrops).toBe(before + 1);
+  });
+
+  it("leaves out TypeScript sources and takes a transport stream of the same extension", async () => {
+    const tree = join(work, "ts-mixed");
+    mkdirSync(tree, { recursive: true });
+    writeFileSync(join(tree, "index.ts"), "export const a = 1;\n".repeat(40));
+    writeFileSync(join(tree, "types.mts"), "export type A = string;\n".repeat(40));
+    const stream = Buffer.alloc(188 * 3);
+    for (const at of [0, 188, 376]) stream[at] = 0x47;
+    writeFileSync(join(tree, "clip.ts"), stream);
+    const { photos } = recordingPhotos();
+    const total = getUploadStatus().total;
+
+    startUpload(photos, [tree]);
+    const status = await settle();
+
+    expect(status.total - total).toBe(1);
+    expect(status.items.map((i) => i.name)).toContain("clip.ts");
+    expect(status.items.map((i) => i.name)).not.toContain("index.ts");
+    expect(status.items.map((i) => i.name)).not.toContain("types.mts");
+  });
+});
+
+describe("files dropped that are not a photo or video", () => {
+  const dir = join(work, "not-media");
+  mkdirSync(join(dir, "Trip"), { recursive: true });
+  writeFileSync(join(dir, "invoice.pdf"), "%PDF-1.7");
+  writeFileSync(join(dir, "app.ts"), "export const a = 1;\n".repeat(40));
+  writeFileSync(join(dir, "IMG_1.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+  writeFileSync(join(dir, "Trip", "a.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+  writeFileSync(join(dir, "Trip", "a.json"), "{}");
+  writeFileSync(join(dir, "Trip", "Thumbs.db"), "x");
+
+  it("counts each one dropped by name", async () => {
+    const { notMedia } = await planGroups([join(dir, "invoice.pdf"), join(dir, "app.ts"), join(dir, "IMG_1.jpg")]);
+
+    expect(notMedia).toBe(2);
+  });
+
+  it("leaves what a dropped folder holds besides its photos uncounted", async () => {
+    const { groups, notMedia } = await planGroups([join(dir, "Trip")]);
+
+    expect(notMedia).toBe(0);
+    expect(groups.flatMap((g) => g.files)).toEqual([join(dir, "Trip", "a.jpg")]);
+  });
+
+  it("counts nothing for a path that is gone", async () => {
+    expect((await planGroups([join(dir, "gone.pdf")])).notMedia).toBe(0);
+  });
+
+  it("adds a drop of none but such files to the record of left-out files", async () => {
+    const { photos } = recordingPhotos();
+    const before = getUploadStatus().notMedia ?? 0;
+    const empty = getUploadStatus().emptyDrops ?? 0;
+
+    startUpload(photos, [join(dir, "invoice.pdf")]);
+    for (let i = 0; i < 50 && (getUploadStatus().emptyDrops ?? 0) === empty; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    expect(getUploadStatus().notMedia).toBe(before + 1);
   });
 });
 
@@ -699,6 +761,9 @@ describe("the tags a file is uploaded with", () => {
   it("marks a raw still by its container", () => {
     expect(photoTagsFor("image/x-adobe-dng", "DSC_0001.dng")).toContain(9);
     expect(photoTagsFor("image/jpeg", "DSC_0001.jpg")).not.toContain(9);
+    expect(photoTagsFor("image/x-canon-cr3", "IMG_0001.CR3")).toContain(9);
+    expect(photoTagsFor("image/x-samsung-srw", "SAM_0001.srw")).toContain(9);
+    expect(photoTagsFor("image/x-hasselblad-3fr", "B0000001.3fr")).toContain(9);
   });
 
   it("marks a screenshot by the name convention the Android client uses", () => {

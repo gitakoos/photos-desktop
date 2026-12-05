@@ -22,12 +22,12 @@
 
 import { memo, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { isVideo as classifyVideo, TAG } from "../lib/tags";
-import { cachedThumbnail, requestThumbnail, useThumbServerBase } from "../lib/thumbStore";
+import { cachedThumbnail, requestThumbnail, thumbKnownMissing, thumbMissed, thumbUrlAt, usePreviewVersion, useThumbServerBase } from "../lib/thumbStore";
 import { cachedDuration, formatVideoTime, requestDuration } from "../lib/durations";
 import { cachedMediaType, requestMediaType } from "../lib/mediaTypes";
 import { useT } from "../lib/i18n";
+import { SelectDot } from "./SelectDot";
 import {
-  CheckIcon,
   CloudIcon,
   HeartIcon,
   MotionPhotoIcon,
@@ -187,10 +187,9 @@ export const PhotoCell = memo(function PhotoCell({
   // empty for the rest of its life. The server reads only the path, so the query is
   // only there to make the webview load it again.
   const [attempt, setAttempt] = useState(0);
-  const served =
-    lazy && serverBase
-      ? serverBase + encodeURIComponent(item.uid) + (attempt ? `?a=${attempt}` : "")
-      : null;
+  // Bumped when the sidecar makes a picture of a photo Drive keeps none of, so an empty tile asks again.
+  const version = usePreviewVersion(item.uid);
+  const served = lazy && serverBase ? thumbUrlAt(serverBase, item.uid, attempt, version) : null;
   const fetchesOwn = lazy && !served;
   const imgRef = useRef<HTMLImageElement | null>(null);
   const retryTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -338,7 +337,7 @@ export const PhotoCell = memo(function PhotoCell({
         })
       }
     >
-      {src && broken !== src ? (
+      {src && broken !== src && !thumbKnownMissing(src) ? (
         // Eager: the list only builds the rows near the screen, so the browser's own lazy
         // loading only added a wait. A picture already decoded shows at once; one still
         // arriving fades in rather than popping over the empty tile.
@@ -357,7 +356,7 @@ export const PhotoCell = memo(function PhotoCell({
           onError={() => {
             if (src === served && attempt < 3) {
               retryTimer.current = setTimeout(() => setAttempt(attempt + 1), 1500 * (attempt + 1));
-            }
+            } else if (src.startsWith("http")) thumbMissed(src);
             setBroken(src);
           }}
         />
@@ -366,16 +365,14 @@ export const PhotoCell = memo(function PhotoCell({
       )}
 
       {onToggle && (
-        <span
-          className="g-seldot"
+        <SelectDot
+          checked={selected}
           title={selected ? t("grid.deselect") : t("grid.select")}
           onClick={(e) => {
             e.stopPropagation();
             onToggle(item.uid, e);
           }}
-        >
-          {selected ? <CheckIcon size={11} /> : null}
-        </span>
+        />
       )}
 
       {showBadges && isVideo && !selectionMode && (
@@ -433,6 +430,8 @@ type GridProps = Omit<CellProps, "item" | "thumb" | "selected" | "tier" | "selec
   thumbs?: Record<string, string | null>;
   cellSize: number;
   selected?: Set<string>;
+  /** The photo a menu is open on outside the selection, outlined while it is. */
+  outlined?: string | null;
   /** Photos the app keeps its own encrypted copy of. */
   offlineUids?: Set<string>;
   /** Photos downloaded into the Proton Photos folder. */
@@ -445,6 +444,7 @@ export function PhotoGrid({
   thumbs,
   cellSize,
   selected,
+  outlined,
   offlineUids,
   localUids,
   cellClass,
@@ -487,7 +487,7 @@ export function PhotoGrid({
           offline={!!offlineUids?.has(item.uid)}
           local={!!localUids?.has(item.uid)}
           tier={tier}
-          extraClass={cellClass?.(item.uid) || undefined}
+          extraClass={[cellClass?.(item.uid), outlined === item.uid && "ctx"].filter(Boolean).join(" ") || undefined}
           hint={cellTitle}
           {...cell}
         />

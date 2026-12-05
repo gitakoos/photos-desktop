@@ -20,8 +20,8 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Sharing: who else can reach a photo or an album, and the one string in this
-// app that must never be written down.
+// Sharing: who else can reach a photo, an album, or a file or folder of My files, and
+// the one string in this app that must never be written down.
 //
 // A public link's URL ends in `#<secret>`, and that fragment is the decryption
 // key itself: it never travels to the server, and the link is worthless without
@@ -33,28 +33,33 @@
 // nothing else, so the log stays sendable; `noteFailure` sets out exactly what
 // that means.
 //
-// Drive offers two shapes of sharing and does not offer both everywhere. A photo
-// takes a public link (anyone holding the URL) and named invitations; an album
-// takes invitations only, because the server refuses a public URL on an album
-// share. `supportsPublicLink` carries that split up to the view, so it never
-// offers a button the server would answer with an error.
+// Every function takes the SDK client the node belongs to: the photos client for
+// photos and albums, the Drive client for My files (`pickShareClient`). Each client
+// owns one volume, and Drive grants links and invitations only on a node of the
+// volume its own root sits on, so `canShare` is settled against that root.
 //
-// Public links are encrypted to the owner's own address key, so Proton grants
-// them only on a volume the user owns. `canShare` settles that here rather than
-// letting the SDK throw at someone who merely opened a photo shared with them.
+// An album takes invitations only, because the server refuses a public URL on an
+// album share; a photo's or a file's link is a viewer link, and only a folder's may
+// also let people edit. `supportsPublicLink` and `linkRoles` carry that up to the
+// view, so it never offers a button the server would answer with an error.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { toMillis } from "./nodes.ts";
+import { NETWORK_CODES } from "./transient.ts";
 
 /**
- * The SDK's `NodeType.Album` and `MemberRole` values. They are inlined because
- * they are the server's wire format and fixed by it, and because reaching for
- * them through the SDK's entry point would pull the whole client into a module
- * that otherwise needs nothing beyond the client object it is handed.
+ * The SDK's `NodeType` and `MemberRole` values. They are inlined because they are
+ * the server's wire format and fixed by it, and because reaching for them through
+ * the SDK's entry point would pull the whole client into a module that otherwise
+ * needs nothing beyond the client object it is handed.
  */
 const ALBUM = "album";
+const PHOTO = "photo";
+const FOLDER = "folder";
 const VIEWER = "viewer";
 const EDITOR = "editor";
+/** `NonProtonInvitationState.UserRegistered`: the invited address has a Proton account now. */
+const USER_REGISTERED = "userRegistered";
 
 /**
  * The length of the secret the SDK generates for a new link (its own
@@ -63,19 +68,51 @@ const EDITOR = "editor";
  */
 const GENERATED_SECRET_LENGTH = 12;
 
+/** Proton Drive's own limits on a link's custom password and on how far ahead it may expire. */
+export const MAX_LINK_PASSWORD_LENGTH = 50;
+export const MAX_LINK_EXPIRY_DAYS = 90;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** How many addresses one invitation round takes, and how long its message may be. */
+export const MAX_INVITEES = 20;
+export const MAX_INVITE_MESSAGE_LENGTH = 500;
+/** Enough to turn away a typo before it reaches the SDK; the server is the real judge. */
+const EMAIL_SHAPE = /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/;
+const MAX_EMAIL_LENGTH = 254;
+
 /** Refusals the view turns into its own wording; they name nothing about the node. */
 export const SHARE_NOT_OWNED = "SHARE_NOT_OWNED";
 export const SHARE_NO_ALBUM_LINK = "SHARE_NO_ALBUM_LINK";
+export const SHARE_ROOT = "SHARE_ROOT";
+export const SHARE_BAD_EMAIL = "SHARE_BAD_EMAIL";
+export const SHARE_BAD_ROLE = "SHARE_BAD_ROLE";
+export const SHARE_BAD_PASSWORD = "SHARE_BAD_PASSWORD";
+export const SHARE_BAD_EXPIRY = "SHARE_BAD_EXPIRY";
+export const SHARE_BAD_MESSAGE = "SHARE_BAD_MESSAGE";
+export const SHARE_NO_PERSON = "SHARE_NO_PERSON";
+export const SHARE_NOT_SHARED = "SHARE_NOT_SHARED";
+export const SHARE_OFFLINE = "SHARE_OFFLINE";
 
 /** The refusals above, which are fixed strings and so are safe to write down. */
-const OWN_REFUSALS: readonly string[] = [SHARE_NOT_OWNED, SHARE_NO_ALBUM_LINK];
+const OWN_REFUSALS: readonly string[] = [
+  SHARE_NOT_OWNED,
+  SHARE_NO_ALBUM_LINK,
+  SHARE_ROOT,
+  SHARE_BAD_EMAIL,
+  SHARE_BAD_ROLE,
+  SHARE_BAD_PASSWORD,
+  SHARE_BAD_EXPIRY,
+  SHARE_BAD_MESSAGE,
+  SHARE_NO_PERSON,
+  SHARE_NOT_SHARED,
+];
 
 /**
  * Names a failed call by what was attempted and by the kind of error only.
  *
  * The message is never written: the SDK quotes uids, addresses and node names in
  * its own, and this log is what a user would be asked to send. What is left is
- * the operation, the error's class, and whatever numeric code came with it —
+ * the operation, the error's class, and whatever numeric code came with it:
  * enough to tell a refused share from an expired token from a network drop, and
  * not enough to say whose photo it was. A refusal of our own is matched against
  * the fixed list above rather than read off the error.
@@ -89,23 +126,39 @@ function noteFailure(operation: string, e: unknown): void {
   process.stderr.write(`[share] failed ${parts.join(" ")}\n`);
 }
 
-/** Runs one sharing call, leaving a trace of it behind if it fails. */
+/** A request that never reached the server, as opposed to one the server answered badly. */
+function isConnectionDrop(e: unknown): boolean {
+  const err = e as { name?: unknown; code?: unknown; cause?: { code?: unknown }; message?: unknown } | null;
+  if (!err || typeof err !== "object") return false;
+  if (err.name === "ConnectionError") return true;
+  if (NETWORK_CODES.has(String(err.code ?? err.cause?.code ?? ""))) return true;
+  return typeof err.message === "string" && /fetch failed|socket hang up|network error/i.test(err.message);
+}
+
+/**
+ * Runs one sharing call, leaving a trace of it behind if it fails. A dropped
+ * connection comes back as `SHARE_OFFLINE`, so the view can say so and wait.
+ */
 async function watch<T>(operation: string, work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } catch (e) {
     noteFailure(operation, e);
+    if (isConnectionDrop(e)) throw new Error(SHARE_OFFLINE);
     throw e;
   }
 }
 
 /** Someone who can reach the node: a member who accepted, or an invitation still out. */
 export type SharePerson = {
+  /** The member's or the invitation's uid; an invitation's is what a resend names. */
   uid: string;
   email: string;
   role: string;
   /** `invited` is an invitation to a Proton account, `external` to an address without one. */
   state: "member" | "invited" | "external";
+  /** Viewer or editor, which the owner may switch between; an admin's role is not the owner's to change here. */
+  canChangeRole: boolean;
 };
 
 export type PublicLinkInfo = {
@@ -135,14 +188,21 @@ export type PublicLinkOptions = {
   customPassword?: string | null;
   /** Epoch millis. Drive refuses a date already past. */
   expiration?: number | null;
+  /** One of the node's `linkRoles`; absent keeps the link's own. */
+  role?: string;
 };
 
 export type SharingInfo = {
   uid: string;
-  /** A node on someone else's volume: Proton allows neither a link nor an invitation from here. */
+  /** `album`, `photo`, `file` or `folder`. */
+  nodeType: string;
+  /** A node on someone else's volume, or the root itself: Proton allows neither a link nor an invitation from here. */
   canShare: boolean;
+  isRoot: boolean;
   /** False for albums, which Drive shares by invitation only. */
   supportsPublicLink: boolean;
+  /** The roles a public link on this node may carry. */
+  linkRoles: string[];
   publicLink: PublicLinkInfo | null;
   people: SharePerson[];
   /**
@@ -151,28 +211,65 @@ export type SharingInfo = {
    * without this the view would see an unshared node and offer no way to clear it.
    */
   isShared: boolean;
+  /** Whether editors may share it on; offered for My files once a share exists, as Drive does. */
+  canSetEditorsCanShare: boolean;
+  editorsCanShare: boolean;
 };
 
 /** What the node is and whether it is ours, which together decide what may be offered. */
-type ShareContext = { owns: boolean; isAlbum: boolean };
+type ShareContext = { owns: boolean; isRoot: boolean; type: string };
 
 /** A node uid is `volumeId~nodeId` (the SDK composes it that way in `generateNodeUid`). */
 const volumeOf = (uid: string): string => uid.split("~")[0] ?? "";
 
 const roleOf = (role: unknown): string => String(role ?? VIEWER);
 
+/** The client's own root: the photos root for the photos client, My files for the Drive client. */
+async function ownRootUid(client: any): Promise<string> {
+  const root =
+    typeof client.getMyPhotosRootFolder === "function"
+      ? await client.getMyPhotosRootFolder()
+      : await client.getMyFilesRootFolder();
+  return String((root as any)?.uid ?? "");
+}
+
 /**
- * The node's volume against the one this account's photos live on. Public links
- * are encrypted to the owner's address key, and that same volume test is the
- * SDK's own gate on sharing, so it is the one used here.
+ * The client a node is shared through: the one whose own volume the node is on. A
+ * node on neither (shared with the user) goes to the photos client, which reports
+ * it as not the user's to share. `files` is called only when the photos volume does
+ * not match, so the Drive client is made only for a node of My files.
  */
-async function readContext(photos: any, uid: string): Promise<ShareContext> {
-  const [node, root] = await Promise.all([photos.getNode(uid), photos.getMyPhotosRootFolder()]);
-  const own = volumeOf(String((root as any)?.uid ?? ""));
+export async function pickShareClient(photos: any, files: () => any, uid: string): Promise<any> {
+  const volume = volumeOf(uid);
+  if (photos && volumeOf(await ownRootUid(photos)) === volume) return photos;
+  const drive = files();
+  if (drive && volumeOf(await ownRootUid(drive)) === volume) return drive;
+  return photos ?? drive;
+}
+
+/**
+ * The node's volume against the client's own one. Public links are encrypted to
+ * the owner's address key, and that same volume test is the SDK's own gate on
+ * sharing, so it is the one used here.
+ */
+async function readContext(client: any, uid: string): Promise<ShareContext> {
+  const [node, root] = await Promise.all([client.getNode(uid), ownRootUid(client)]);
+  const own = volumeOf(root);
   return {
     owns: own.length > 0 && own === volumeOf(uid),
-    isAlbum: (node as any)?.type === ALBUM,
+    isRoot: root === uid,
+    type: String((node as any)?.type ?? ""),
   };
+}
+
+const isPhotosKind = (ctx: ShareContext): boolean => ctx.type === ALBUM || ctx.type === PHOTO;
+const linkRolesOf = (ctx: ShareContext): string[] =>
+  !ctx.owns || ctx.isRoot || ctx.type === ALBUM ? [] : ctx.type === FOLDER ? [VIEWER, EDITOR] : [VIEWER];
+
+/** Refuses a change on a node that is not the user's to share. */
+function mustShare(ctx: ShareContext): void {
+  if (!ctx.owns) throw new Error(SHARE_NOT_OWNED);
+  if (ctx.isRoot) throw new Error(SHARE_ROOT);
 }
 
 function toPublicLink(link: any): PublicLinkInfo | null {
@@ -189,16 +286,27 @@ function toPublicLink(link: any): PublicLinkInfo | null {
   };
 }
 
+/**
+ * Whether the owner may switch someone between viewer and editor. Not an admin's
+ * role, and not an outside invitation whose address has since got a Proton
+ * account: the SDK looks such an address up among Proton users only, misses the
+ * invitation, and would send a second one instead of changing the first.
+ */
+const canChangeRoleOf = (entry: any): boolean =>
+  (entry?.role === VIEWER || entry?.role === EDITOR) && entry?.state !== USER_REGISTERED;
+
 /** Members and both kinds of pending invitation, flattened into one list to render. */
 function toPeople(result: any): SharePerson[] {
   if (!result) return [];
   const people: SharePerson[] = [];
   const add = (entry: any, state: SharePerson["state"]) => {
+    const role = roleOf(entry.role);
     people.push({
       uid: String(entry.uid),
       email: String(entry.inviteeEmail ?? ""),
-      role: roleOf(entry.role),
+      role,
       state,
+      canChangeRole: canChangeRoleOf(entry),
     });
   };
   for (const member of result.members ?? []) add(member, "member");
@@ -213,13 +321,19 @@ function toPeople(result: any): SharePerson[] {
  * mean the same thing here: nothing is shared.
  */
 function describe(uid: string, ctx: ShareContext, result: any): SharingInfo {
+  const shareable = ctx.owns && !ctx.isRoot;
   return {
     uid,
-    canShare: ctx.owns,
-    supportsPublicLink: ctx.owns && !ctx.isAlbum,
+    nodeType: ctx.type,
+    canShare: shareable,
+    isRoot: ctx.isRoot,
+    supportsPublicLink: shareable && ctx.type !== ALBUM,
+    linkRoles: linkRolesOf(ctx),
     publicLink: toPublicLink(result?.urlAccess ?? result?.publicLink),
     people: toPeople(result),
     isShared: !!result,
+    canSetEditorsCanShare: shareable && !isPhotosKind(ctx) && !!result,
+    editorsCanShare: !!result?.editorsCanShare,
   };
 }
 
@@ -228,10 +342,10 @@ function describe(uid: string, ctx: ShareContext, result: any): SharingInfo {
  * unshareable rather than queried: every share call would throw on it, and the
  * view only needs to know not to offer them.
  */
-export async function getSharingInfo(photos: any, uid: string): Promise<SharingInfo> {
+export async function getSharingInfo(client: any, uid: string): Promise<SharingInfo> {
   return watch("getSharingInfo", async () => {
-    const ctx = await readContext(photos, uid);
-    const result = ctx.owns ? await photos.getSharingInfo(uid) : undefined;
+    const ctx = await readContext(client, uid);
+    const result = ctx.owns && !ctx.isRoot ? await client.getSharingInfo(uid) : undefined;
     return describe(uid, ctx, result);
   });
 }
@@ -241,29 +355,49 @@ function settle<T>(wanted: T | null | undefined, current: T | undefined): T | un
   return wanted === undefined ? current : (wanted ?? undefined);
 }
 
+/** A link's new password, or a refusal before anything is sent. */
+function checkPassword(password: unknown): void {
+  if (password === undefined || password === null) return;
+  if (typeof password !== "string" || password.length > MAX_LINK_PASSWORD_LENGTH) {
+    throw new Error(SHARE_BAD_PASSWORD);
+  }
+}
+
+/** A link's new expiry: later than now and no further ahead than Drive allows (to the end of that day). */
+function checkExpiry(expiration: unknown, now: number): void {
+  if (expiration === undefined || expiration === null || expiration === 0) return;
+  if (typeof expiration !== "number" || !Number.isFinite(expiration)) throw new Error(SHARE_BAD_EXPIRY);
+  if (expiration <= now || expiration > now + (MAX_LINK_EXPIRY_DAYS + 1) * DAY_MS) {
+    throw new Error(SHARE_BAD_EXPIRY);
+  }
+}
+
 /**
  * Creates the node's public link, refreshes the one it already has, or changes
- * its password or expiry: the SDK's `shareNode` is the same call for all of them.
- * The returned link is the one to show, because it is the only place the secret
- * exists in usable form.
+ * its role, password or expiry: the SDK's `shareNode` is the same call for all of
+ * them. The returned link is the one to show, because it is the only place the
+ * secret exists in usable form.
  *
  * Because that one call rewrites every setting at once, a request that names
- * only the password has to send the current expiry back with it, and the other
- * way round. The link is read first for exactly that, and its password is read
- * back the same way the SDK reads it: off the link itself, not from anything
- * this app kept.
+ * only the password has to send the current expiry and role back with it, and so
+ * on. The link is read first for exactly that, and its password is read back the
+ * same way the SDK reads it: off the link itself, not from anything this app kept.
  */
 export async function setPublicLink(
-  photos: any,
+  client: any,
   uid: string,
   options: PublicLinkOptions = {},
 ): Promise<SharingInfo> {
   return watch("setPublicLink", async () => {
-    const ctx = await readContext(photos, uid);
-    if (!ctx.owns) throw new Error(SHARE_NOT_OWNED);
-    if (ctx.isAlbum) throw new Error(SHARE_NO_ALBUM_LINK);
+    const ctx = await readContext(client, uid);
+    mustShare(ctx);
+    if (ctx.type === ALBUM) throw new Error(SHARE_NO_ALBUM_LINK);
+    const roles = linkRolesOf(ctx);
+    if (options.role !== undefined && !roles.includes(options.role)) throw new Error(SHARE_BAD_ROLE);
+    checkPassword(options.customPassword);
+    checkExpiry(options.expiration, Date.now());
 
-    const current = await photos.getSharingInfo(uid);
+    const current = await client.getSharingInfo(uid);
     const link = current?.urlAccess ?? current?.publicLink;
     const existing = toPublicLink(link);
 
@@ -271,7 +405,7 @@ export async function setPublicLink(
     // the request becomes the creation it has to be. What it carried goes with
     // it: there is no link left to keep a setting from.
     const replacing = !!existing && !existing.canUpdate;
-    if (replacing) await photos.unshareNode(uid, { urlAccess: "remove" });
+    if (replacing) await client.unshareNode(uid, { urlAccess: "remove" });
     const kept = replacing ? undefined : link;
 
     // An emptied field arrives as an empty string or a zero, which is the same
@@ -285,13 +419,13 @@ export async function setPublicLink(
         : options.expiration
           ? new Date(options.expiration)
           : null;
+    // A viewer link unless an editor one is asked for, or already is one on a node
+    // that may carry it: the role is never widened by a change to something else.
+    const keptRole = kept?.role === EDITOR && roles.includes(EDITOR) ? EDITOR : VIEWER;
 
-    const result = await photos.shareNode(uid, {
+    const result = await client.shareNode(uid, {
       urlAccess: {
-        // A photo's link is a viewer link, which is what the boolean form of
-        // these settings meant and what the object form has to say outright.
-        // Reading the link's own role back would widen it instead of keeping it.
-        role: VIEWER,
+        role: options.role ?? keptRole,
         customPassword: settle(wantsPassword, kept?.customPassword),
         expiration: settle(wantsExpiry, kept?.expirationTime ? new Date(kept.expirationTime) : undefined),
       },
@@ -301,51 +435,138 @@ export async function setPublicLink(
 }
 
 /** Revokes the public link. Anyone still holding the URL loses the node with it. */
-export async function removePublicLink(photos: any, uid: string): Promise<SharingInfo> {
+export async function removePublicLink(client: any, uid: string): Promise<SharingInfo> {
   return watch("removePublicLink", async () => {
-    const ctx = await readContext(photos, uid);
-    if (!ctx.owns) throw new Error(SHARE_NOT_OWNED);
-    const result = await photos.unshareNode(uid, { urlAccess: "remove" });
+    const ctx = await readContext(client, uid);
+    mustShare(ctx);
+    const result = await client.unshareNode(uid, { urlAccess: "remove" });
     return describe(uid, ctx, result);
   });
 }
 
+/** The addresses as the SDK should get them: trimmed, each once, each shaped like an address. */
+export function cleanEmails(emails: unknown): string[] {
+  if (!Array.isArray(emails)) throw new Error(SHARE_BAD_EMAIL);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of emails) {
+    if (typeof raw !== "string") throw new Error(SHARE_BAD_EMAIL);
+    const email = raw.trim();
+    if (email.length > MAX_EMAIL_LENGTH || !EMAIL_SHAPE.test(email)) throw new Error(SHARE_BAD_EMAIL);
+    const key = email.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(email);
+  }
+  if (out.length === 0 || out.length > MAX_INVITEES) throw new Error(SHARE_BAD_EMAIL);
+  return out;
+}
+
+function checkRole(role: unknown): string {
+  if (role !== VIEWER && role !== EDITOR) throw new Error(SHARE_BAD_ROLE);
+  return role;
+}
+
 /**
- * Invites people by address. The SDK sorts Proton addresses from the rest and
- * sends each the invitation it can read, so both are passed in together.
+ * Invites people by address, with an optional note for the invitation email. The
+ * SDK sorts Proton addresses from the rest and sends each the invitation it can
+ * read, so both are passed in together.
  */
 export async function invitePeople(
-  photos: any,
+  client: any,
   uid: string,
-  emails: string[],
-  role: string,
+  emails: unknown,
+  role: unknown,
+  message?: unknown,
 ): Promise<SharingInfo> {
   return watch("invitePeople", async () => {
-    const ctx = await readContext(photos, uid);
-    if (!ctx.owns) throw new Error(SHARE_NOT_OWNED);
-    const wanted = role === EDITOR ? EDITOR : VIEWER;
-    const users = emails.map((email) => ({ email, role: wanted }));
-    const result = await photos.shareNode(uid, { users });
+    const ctx = await readContext(client, uid);
+    mustShare(ctx);
+    const wanted = checkRole(role);
+    const addresses = cleanEmails(emails);
+    if (message !== undefined && message !== null && typeof message !== "string") throw new Error(SHARE_BAD_MESSAGE);
+    const note = typeof message === "string" ? message.trim() : "";
+    if (note.length > MAX_INVITE_MESSAGE_LENGTH) throw new Error(SHARE_BAD_MESSAGE);
+    const users = addresses.map((email) => ({ email, role: wanted }));
+    const result = await client.shareNode(uid, note ? { users, emailOptions: { clearTextMessage: note } } : { users });
+    return describe(uid, ctx, result);
+  });
+}
+
+/** The member or invitation on the share with this address, as the SDK lists it. */
+function findPerson(result: any, email: string): any {
+  const wanted = email.trim().toLowerCase();
+  const all = [...(result?.members ?? []), ...(result?.protonInvitations ?? []), ...(result?.nonProtonInvitations ?? [])];
+  return all.find((entry: any) => String(entry?.inviteeEmail ?? "").toLowerCase() === wanted);
+}
+
+/**
+ * Makes someone already on the share a viewer or an editor. The SDK's `shareNode`
+ * changes the role of an address it already lists, but invites one it does not,
+ * so the address is looked up first and a stranger is refused rather than invited.
+ */
+export async function setPersonRole(client: any, uid: string, email: unknown, role: unknown): Promise<SharingInfo> {
+  return watch("setPersonRole", async () => {
+    const ctx = await readContext(client, uid);
+    mustShare(ctx);
+    const wanted = checkRole(role);
+    if (typeof email !== "string") throw new Error(SHARE_NO_PERSON);
+    const current = await client.getSharingInfo(uid);
+    const person = findPerson(current, email);
+    if (!person || !canChangeRoleOf(person)) throw new Error(SHARE_NO_PERSON);
+    const result = await client.shareNode(uid, { users: [{ email: String(person.inviteeEmail), role: wanted }] });
+    return describe(uid, ctx, result);
+  });
+}
+
+/** Sends a pending invitation's email again. Only an invitation still out can be resent. */
+export async function resendInvitation(client: any, uid: string, invitationUid: unknown): Promise<SharingInfo> {
+  return watch("resendInvitation", async () => {
+    const ctx = await readContext(client, uid);
+    mustShare(ctx);
+    const current = await client.getSharingInfo(uid);
+    const pending = [...(current?.protonInvitations ?? []), ...(current?.nonProtonInvitations ?? [])];
+    if (typeof invitationUid !== "string" || !pending.some((inv: any) => String(inv?.uid) === invitationUid)) {
+      throw new Error(SHARE_NO_PERSON);
+    }
+    await client.resendInvitation(uid, invitationUid);
+    return describe(uid, ctx, current);
+  });
+}
+
+/**
+ * Lets editors share the node on, or stops them. Only a share that already exists
+ * is changed: on an unshared node the SDK would make an empty share to hold it.
+ */
+export async function setEditorsCanShare(client: any, uid: string, on: unknown): Promise<SharingInfo> {
+  return watch("setEditorsCanShare", async () => {
+    const ctx = await readContext(client, uid);
+    mustShare(ctx);
+    if (isPhotosKind(ctx)) throw new Error(SHARE_NOT_SHARED);
+    const current = await client.getSharingInfo(uid);
+    if (!current) throw new Error(SHARE_NOT_SHARED);
+    const result = await client.shareNode(uid, { editorsCanShare: on === true });
     return describe(uid, ctx, result);
   });
 }
 
 /** Takes one person off the node, whether they had accepted or were still invited. */
-export async function removePerson(photos: any, uid: string, email: string): Promise<SharingInfo> {
+export async function removePerson(client: any, uid: string, email: unknown): Promise<SharingInfo> {
   return watch("removePerson", async () => {
-    const ctx = await readContext(photos, uid);
-    if (!ctx.owns) throw new Error(SHARE_NOT_OWNED);
-    const result = await photos.unshareNode(uid, { users: [email] });
+    const ctx = await readContext(client, uid);
+    mustShare(ctx);
+    if (typeof email !== "string" || !email.trim()) throw new Error(SHARE_NO_PERSON);
+    const result = await client.unshareNode(uid, { users: [email.trim()] });
     return describe(uid, ctx, result);
   });
 }
 
 /** Ends all of it at once: every member, every invitation, and the link. */
-export async function stopSharing(photos: any, uid: string): Promise<SharingInfo> {
+export async function stopSharing(client: any, uid: string): Promise<SharingInfo> {
   return watch("stopSharing", async () => {
-    const ctx = await readContext(photos, uid);
-    if (!ctx.owns) throw new Error(SHARE_NOT_OWNED);
-    const result = await photos.unshareNode(uid);
+    const ctx = await readContext(client, uid);
+    mustShare(ctx);
+    const result = await client.unshareNode(uid);
     return describe(uid, ctx, result);
   });
 }

@@ -26,9 +26,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { ScanMissBook, failureOf, missFor } from "./scanMisses.ts";
+import {
+  NO_PREVIEW_NO_FRAME,
+  NO_PREVIEW_NO_TOOL,
+  NO_PREVIEW_TOO_LARGE,
+  NO_PREVIEW_UNDECODABLE,
+  ScanMissBook,
+  failureOf,
+  missFor,
+} from "./scanMisses.ts";
 import { StallError } from "./stallGuard.ts";
-import { initStore, setDataKey } from "./store.ts";
+import { SCAN_MISSES_FILE, initStore, setDataKey, storeDir, writeSealedAtomic } from "./store.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -201,6 +209,121 @@ describe("the record of photos the scan could not read", () => {
     expect(book.summary(new Set(["vol~a"]))).toEqual({ waiting: 1, skipped: 0, waitingBy: { timeout: 1 }, skippedBy: {} });
     expect(book.attempts("vol~b")).toBe(1);
     expect(book.skippedFor("vol~c")).toBe("undecodable");
+  });
+
+  it("skips a photo with no preview for good when its original cannot give a picture either", () => {
+    const book = loaded();
+    for (const [uid, cause] of [
+      ["vol~a", NO_PREVIEW_TOO_LARGE],
+      ["vol~b", NO_PREVIEW_NO_FRAME],
+      ["vol~c", NO_PREVIEW_UNDECODABLE],
+      ["vol~d", NO_PREVIEW_NO_TOOL],
+    ]) {
+      expect(book.miss(uid, missFor(cause), 0)).toBe("skip");
+    }
+    expect(book.summary().skipped).toBe(4);
+  });
+
+  it("reads again at once a photo a book from before the update left waiting for a missing preview", () => {
+    const far = 3 * HOUR;
+    writeSealedAtomic(
+      join(storeDir(), SCAN_MISSES_FILE),
+      Buffer.from(
+        JSON.stringify({
+          waiting: [
+            ["vol~a", 5, far, "metadata"],
+            ["vol~b", 2, far, "metadata:unanswered"],
+            ["vol~c", 2, far, "timeout"],
+          ],
+          skipped: [],
+        }),
+      ),
+    );
+    const book = new ScanMissBook();
+    book.load(0);
+    expect(book.isDue("vol~a", 0)).toBe(true);
+    expect(book.attempts("vol~a")).toBe(0);
+    expect(book.isDue("vol~b", 0)).toBe(true);
+    expect(book.isDue("vol~c", 0)).toBe(false);
+    expect(book.attempts("vol~c")).toBe(2);
+  });
+
+  it("lets go at once a photo a book from before the update gave up on for a missing preview", () => {
+    writeSealedAtomic(
+      join(storeDir(), SCAN_MISSES_FILE),
+      Buffer.from(
+        JSON.stringify({
+          waiting: [],
+          skipped: [
+            ["vol~a", "gaveUp:metadata", "rev1", 5 * DAY],
+            ["vol~b", "gaveUp:timeout", "rev1", 5 * DAY],
+          ],
+        }),
+      ),
+    );
+    const book = new ScanMissBook();
+    book.load(6 * DAY);
+    expect(book.release(new Map(), 6 * DAY)).toEqual(["vol~a"]);
+  });
+
+  it("keeps a wait for a missing preview filed after the update across a restart", () => {
+    const book = loaded();
+    book.miss("vol~a", missFor("metadata:unanswered"), 0);
+    book.flush();
+    const again = new ScanMissBook();
+    again.load(MIN);
+    expect(again.isDue("vol~a", MIN)).toBe(false);
+    expect(again.attempts("vol~a")).toBe(1);
+  });
+
+  it("lets go a photo skipped for a cause that no longer holds", () => {
+    const book = loaded();
+    book.miss("vol~a", missFor(NO_PREVIEW_NO_TOOL), 0);
+    book.miss("vol~b", missFor(NO_PREVIEW_NO_FRAME), 0);
+    expect(book.skippedWith(NO_PREVIEW_NO_TOOL)).toBe(true);
+    expect(book.release(new Map(), HOUR, new Set([NO_PREVIEW_NO_TOOL]))).toEqual(["vol~a"]);
+    expect(book.skippedWith(NO_PREVIEW_NO_TOOL)).toBe(false);
+  });
+
+  it("lists the waiting photos and then the skipped ones, only those in the library as listed", () => {
+    const book = loaded();
+    book.miss("vol~skip", missFor("undecodable"), 0);
+    book.miss("vol~wait", timeout, 0);
+    book.miss("vol~gone", timeout, 0);
+    expect(book.entries(new Set(["vol~skip", "vol~wait"]))).toEqual([
+      { uid: "vol~wait", state: "waiting", cause: "timeout" },
+      { uid: "vol~skip", state: "skipped", cause: "undecodable" },
+    ]);
+  });
+
+  it("skips a waiting photo for good under the cause it waited for, and leaves a skipped one as it is", () => {
+    const book = loaded();
+    book.miss("vol~a", timeout, 0);
+    book.miss("vol~b", missFor("undecodable"), 0);
+    expect(book.skipWaiting(["vol~a", "vol~b", "vol~none"], 0)).toEqual(["vol~a"]);
+    expect(book.skippedFor("vol~a")).toBe("timeout");
+    expect(book.skippedFor("vol~b")).toBe("undecodable");
+    expect(book.isDue("vol~a", 0)).toBe(true);
+    expect(book.release(new Map(), 30 * DAY)).toEqual([]);
+  });
+
+  it("forgets the records asked for, answering which of them were skipped", () => {
+    const book = loaded();
+    book.miss("vol~a", timeout, 0);
+    book.miss("vol~b", missFor("undecodable"), 0);
+    expect(book.forget(["vol~a", "vol~b"])).toEqual(["vol~b"]);
+    expect(book.summary()).toEqual({ waiting: 0, skipped: 0, waitingBy: {}, skippedBy: {} });
+  });
+
+  it("counts every change, and nothing that changed nothing", () => {
+    const book = loaded();
+    const start = book.version;
+    book.miss("vol~a", timeout, 0);
+    const afterMiss = book.version;
+    book.read("vol~none");
+    book.forget(["vol~none"]);
+    expect(afterMiss).toBeGreaterThan(start);
+    expect(book.version).toBe(afterMiss);
   });
 
   it("starts over empty", () => {

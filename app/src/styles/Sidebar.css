@@ -65,6 +65,14 @@
   flex-direction: column;
   gap: 2px;
 }
+/* Collections and Utilities sit under Photos; the folded rail keeps every icon in one column. */
+.g-sb-section.nested {
+  padding-left: 12px;
+  transition: padding-left 0.18s ease;
+}
+.g-sidebar.collapsed .g-sb-section.nested {
+  padding-left: 0;
+}
 
 .g-sb-nav .g-sb-item {
   height: 38px;
@@ -196,6 +204,17 @@
 .g-sb-grow {
   flex: 1 1 auto;
   min-height: 12px;
+}
+.g-sb-bottom {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+}
+.g-sb-bottom .g-sb-item {
+  height: 38px;
+  flex: 0 0 auto;
 }
 
 .g-sb-foot {

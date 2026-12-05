@@ -217,6 +217,51 @@ describe("finding a photo's sidecar in an export", () => {
     expect(index.find("Takeout/Google Photos/Vacation/IMG_5.jpg")?.takenMs).toBe(5);
   });
 
+  it("keeps two year folders' photos of the same name apart", () => {
+    const index = new SidecarIndex();
+    index.add("Takeout/Google Photos/Photos from 2019/IMG_0001.jpg.json", at(1));
+    index.add("Takeout/Google Photos/Photos from 2023/IMG_0001.jpg.supplemental-metadata.json", at(2));
+    expect(index.find("Takeout/Google Photos/Photos from 2019/IMG_0001.jpg")?.takenMs).toBe(1);
+    expect(index.find("Takeout/Google Photos/Photos from 2023/IMG_0001.jpg")?.takenMs).toBe(2);
+  });
+
+  it("keeps a Google album named metadata apart from the folder above it", () => {
+    const index = new SidecarIndex();
+    index.add("Takeout/Google Photos/IMG_5.jpg.json", at(5));
+    index.add("Takeout/Google Photos/metadata/IMG_5.jpg.json", at(6));
+    expect(index.find("Takeout/Google Photos/IMG_5.jpg")?.takenMs).toBe(5);
+    expect(index.find("Takeout/Google Photos/metadata/IMG_5.jpg")?.takenMs).toBe(6);
+  });
+
+  it("falls back to another folder when every copy of the name says the same", () => {
+    const index = new SidecarIndex();
+    index.add("Takeout/Google Photos/Photos from 2020/IMG_7.jpg.json", at(7));
+    index.add("Takeout/Google Photos/Album/IMG_7.jpg.json", at(7));
+    expect(index.find("Takeout/Google Photos/Other/IMG_7.jpg")?.takenMs).toBe(7);
+  });
+
+  it("gives nothing from another folder when two different photos share the name", () => {
+    const index = new SidecarIndex();
+    index.add("Takeout/Google Photos/Photos from 2019/IMG_0001.jpg.json", at(1));
+    index.add("Takeout/Google Photos/Photos from 2023/IMG_0001.jpg.json", at(2));
+    expect(index.find("Takeout/Google Photos/Vacation/IMG_0001.jpg")).toBeUndefined();
+  });
+
+  it("stays without a fallback once a name was seen with two records, whatever comes after", () => {
+    const index = new SidecarIndex();
+    index.add("A/IMG_3.jpg.json", at(1));
+    index.add("B/IMG_3.jpg.json", at(2));
+    index.add("C/IMG_3.jpg.json", at(1));
+    expect(index.find("D/IMG_3.jpg")).toBeUndefined();
+  });
+
+  it("prefers a loose match in the photo's own folder over an exact one elsewhere", () => {
+    const index = new SidecarIndex();
+    index.add("Trip/IMG_8.json", at(8));
+    index.add("Other/IMG_8.jpg.json", at(9));
+    expect(index.find("Trip/IMG_8.jpg")?.takenMs).toBe(8);
+  });
+
   it("finds nothing for a photo with no sidecar", () => {
     const index = new SidecarIndex();
     index.add("Trip/metadata/beach.jpg.json", at(1));

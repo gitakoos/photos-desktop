@@ -25,10 +25,11 @@
 
 // Photos and videos that are already on this disk.
 //
-// Nothing here goes near the sidecar, and that is the whole point: double-clicking a
+// Nothing here needs the sidecar's session, and that is the whole point: double-clicking a
 // file in Explorer must open it with no vault, no session and no password, so no step
-// on this path may wait on the SDK process being up. The window already paints before
-// the sidecar is ever contacted, so the only thing missing was a way in.
+// on this path may wait on a sign-in. The window already paints before the sidecar is
+// ever contacted, and the one call this path makes to it, a TIFF the OS cannot decode
+// drawn by its image library, needs no session either.
 //
 // Two surfaces reach the webview. An ordinary photo or video goes through Tauri's asset
 // protocol, one admitted path at a time (`local_file_url`). A format the engine cannot
@@ -76,7 +77,8 @@ const MEDIA_TYPES: &[(&str, &str, bool)] = &[
     ("ico", "image/x-icon", true),
     // Stills that need the OS decoder first. HEIC leads the list because it is what a
     // recent iPhone writes; the rest are here because WIC reaches them through the same
-    // call once the machine has the codec.
+    // call once the machine has the codec. Without one, a HEIC, HEIF or JPEG XL is drawn by
+    // the app's ffmpeg and a camera RAW by the preview it embeds.
     ("heic", "image/heic", false),
     ("heif", "image/heif", false),
     ("hif", "image/heif", false),
@@ -86,26 +88,49 @@ const MEDIA_TYPES: &[(&str, &str, bool)] = &[
     ("dng", "image/x-adobe-dng", false),
     ("cr2", "image/x-canon-cr2", false),
     ("cr3", "image/x-canon-cr3", false),
+    ("crw", "image/x-canon-crw", false),
     ("nef", "image/x-nikon-nef", false),
+    ("nrw", "image/x-nikon-nrw", false),
     ("arw", "image/x-sony-arw", false),
+    ("sr2", "image/x-sony-sr2", false),
+    ("srf", "image/x-sony-srf", false),
     ("orf", "image/x-olympus-orf", false),
     ("rw2", "image/x-panasonic-rw2", false),
+    ("raw", "image/x-panasonic-raw", false),
     ("raf", "image/x-fuji-raf", false),
     ("srw", "image/x-samsung-srw", false),
     ("pef", "image/x-pentax-pef", false),
+    ("ptx", "image/x-pentax-ptx", false),
+    ("erf", "image/x-epson-erf", false),
+    ("dcr", "image/x-kodak-dcr", false),
+    ("k25", "image/x-kodak-k25", false),
+    ("kdc", "image/x-kodak-kdc", false),
+    ("mrw", "image/x-minolta-mrw", false),
+    ("x3f", "image/x-sigma-x3f", false),
+    ("iiq", "image/x-phaseone-iiq", false),
+    ("3fr", "image/x-hasselblad-3fr", false),
+    ("fff", "image/x-hasselblad-fff", false),
+    ("mef", "image/x-mamiya-mef", false),
+    ("rwl", "image/x-leica-rwl", false),
     // Video. `drawable` is true throughout: whether a given container actually plays is
     // the engine's business, and nothing here can help it if not, because the decoder
     // below this comment is a still-image decoder.
     ("mp4", "video/mp4", true),
     ("m4v", "video/mp4", true),
     ("mov", "video/quicktime", true),
+    ("qt", "video/quicktime", true),
     ("webm", "video/webm", true),
     ("mkv", "video/x-matroska", true),
     ("avi", "video/x-msvideo", true),
     ("wmv", "video/x-ms-wmv", true),
+    ("asf", "video/x-ms-asf", true),
     ("mpg", "video/mpeg", true),
     ("mpeg", "video/mpeg", true),
+    ("mpe", "video/mpeg", true),
+    ("flv", "video/x-flv", true),
+    ("ogv", "video/ogg", true),
     ("3gp", "video/3gpp", true),
+    ("3gpp", "video/3gpp", true),
     ("3g2", "video/3gpp2", true),
     ("ts", "video/mp2t", true),
     ("mts", "video/mp2t", true),
@@ -721,11 +746,23 @@ pub fn local_file_url(app: AppHandle, path: String) -> Result<String, String> {
 /// answer for the user. Matched exactly by the frontend, so it must never be reworded.
 pub const ERR_NO_CODEC: &str = "decode_preview/no-codec";
 
-/// The longest edge a decoded preview is given. Above this the picture is scaled down on
-/// the way through, which no display can show the difference of and which keeps a very
-/// large raw file from costing minutes and gigabytes. An ordinary phone photo is well
-/// under it and is never touched.
-const PREVIEW_MAX_EDGE: u32 = 4096;
+/// The longest edge a local picture past the decode ceilings is scaled down to: the side of the pixel ceiling.
+const LOCAL_MAX_EDGE: u32 = 0x3FFF;
+
+/// Windows has a decoder and it still failed, as a missing HEVC behind HEIF does. Matched exactly by the frontend.
+pub const ERR_DECODE_FAILED: &str = "decode_staged_original/failed";
+
+/// The staged original is not there to decode (the viewer already let it go), so says nothing of the codec.
+pub const ERR_NOT_STAGED: &str = "decode_staged_original/gone";
+
+/// Larger than an original is ever decoded at here; the viewer keeps its preview.
+pub const ERR_TOO_LARGE: &str = "decode_staged_original/too-large";
+
+/// The most pixels a cloud original is decoded at: sharp's input limit, which bounds the sidecar's TIFF transcode too.
+const ORIGINAL_MAX_PIXELS: u64 = 0x3FFF * 0x3FFF;
+
+/// The longest side a JPEG can record.
+const JPEG_MAX_EDGE: u32 = 65_535;
 
 /// The one decoded preview that exists at a time. Replacing it deletes the previous
 /// file, so a session of stepping through HEICs does not leave a pile of decoded
@@ -745,6 +782,45 @@ fn scaled_to_fit(width: u32, height: u32, max_edge: u32) -> Option<(u32, u32)> {
         ((width as f64 * scale).round() as u32).max(1),
         ((height as f64 * scale).round() as u32).max(1),
     ))
+}
+
+/// A local file's size: its own, as a cloud original is shown, and one past the ceilings
+/// scaled down to them rather than refused, since the viewer has no other picture of it.
+fn local_fit(width: u32, height: u32) -> Result<Option<(u32, u32)>, String> {
+    Ok(original_fit(width, height).unwrap_or_else(|_| scaled_to_fit(width, height, LOCAL_MAX_EDGE)))
+}
+
+/// A cloud original's size: its own, like an original the engine draws itself, within the ceilings.
+fn original_fit(width: u32, height: u32) -> Result<Option<(u32, u32)>, String> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > ORIGINAL_MAX_PIXELS || width.max(height) > JPEG_MAX_EDGE {
+        return Err(ERR_TOO_LARGE.to_string());
+    }
+    Ok(None)
+}
+
+/// What the frontend is told about a failed decode of a staged original.
+fn staged_decode_error(error: &str, source_gone: bool) -> &'static str {
+    if source_gone {
+        ERR_NOT_STAGED
+    } else if error == ERR_NO_CODEC {
+        ERR_NO_CODEC
+    } else if error == ERR_TOO_LARGE {
+        ERR_TOO_LARGE
+    } else {
+        ERR_DECODE_FAILED
+    }
+}
+
+/// The EXIF orientation still to apply after WIC decoded a file of `container`: none for
+/// HEIF, whose decoder already applies the container's own rotation and mirror.
+#[cfg(windows)]
+pub(crate) fn orientation_after_wic(container: windows::core::GUID, exif: u32) -> u32 {
+    if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatHeif {
+        1
+    } else {
+        exif
+    }
 }
 
 /// EXIF orientation as the WIC transform that undoes it, as the raw bits so the mapping
@@ -788,12 +864,15 @@ fn orientation_of(path: &Path) -> u32 {
         .unwrap_or(1)
 }
 
+/// The size to decode a `width` x `height` picture at: `None` keeps it, an error refuses it.
+type FitDecode = fn(u32, u32) -> Result<Option<(u32, u32)>, String>;
+
 /// Decode `src` with the OS and write it out as a JPEG at `dest`.
 ///
-/// Scaled down if it is enormous, and turned upright if its EXIF says so, because the
-/// JPEG written here carries no metadata for the engine to apply afterwards.
+/// Sized by `fit`, and turned upright if its EXIF says so, because the JPEG written here
+/// carries no metadata for the engine to apply afterwards.
 #[cfg(windows)]
-fn decode_with_wic(src: &Path, dest: &Path, orientation: u32) -> Result<(), String> {
+fn decode_with_wic(src: &Path, dest: &Path, orientation: u32, fit: FitDecode) -> Result<(), String> {
     use windows::core::{Interface, HSTRING};
     use windows::Win32::Foundation::{
         GENERIC_READ, RPC_E_CHANGED_MODE, WINCODEC_ERR_COMPONENTNOTFOUND,
@@ -847,7 +926,7 @@ fn decode_with_wic(src: &Path, dest: &Path, orientation: u32) -> Result<(), Stri
 
         let mut source: IWICBitmapSource = frame.cast().map_err(|_| "unreadable image".to_string())?;
 
-        if let Some((target_w, target_h)) = scaled_to_fit(width, height, PREVIEW_MAX_EDGE) {
+        if let Some((target_w, target_h)) = fit(width, height)? {
             let scaler = factory
                 .CreateBitmapScaler()
                 .map_err(|_| "this image could not be resized".to_string())?;
@@ -857,7 +936,8 @@ fn decode_with_wic(src: &Path, dest: &Path, orientation: u32) -> Result<(), Stri
             source = scaler.cast().map_err(|_| "unreadable image".to_string())?;
         }
 
-        if let Some(transform) = wic_transform_for(orientation) {
+        let container = decoder.GetContainerFormat().unwrap_or_default();
+        if let Some(transform) = wic_transform_for(orientation_after_wic(container, orientation)) {
             let rotator = factory
                 .CreateBitmapFlipRotator()
                 .map_err(|_| "this image could not be turned upright".to_string())?;
@@ -966,8 +1046,52 @@ pub(crate) fn encode_jpeg(
 }
 
 #[cfg(not(windows))]
-fn decode_with_wic(_src: &Path, _dest: &Path, _orientation: u32) -> Result<(), String> {
+fn decode_with_wic(_src: &Path, _dest: &Path, _orientation: u32, _fit: FitDecode) -> Result<(), String> {
     Err(ERR_NO_CODEC.to_string())
+}
+
+/// How long the app's ffmpeg may take over one still.
+const FFMPEG_DECODE_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Decode `src` into an upright JPEG at `dest` with the OS, and a HEIC, HEIF, JPEG XL or BMP the
+/// OS cannot read (no codec here, or no HEVC extension on Windows) with the app's ffmpeg.
+fn decode_to_jpeg(src: &Path, dest: &Path, orientation: u32, fit: FitDecode) -> Result<(), String> {
+    match decode_with_wic(src, dest, orientation, fit) {
+        Err(e) if e != ERR_TOO_LARGE && crate::video_compress::ff::draws_still(src) => decode_still_with_ffmpeg(src, dest, fit),
+        decoded => decoded,
+    }
+}
+
+/// Decode the still `src` (a HEIC, HEIF, JPEG XL or BMP) into a JPEG at `dest` with the app's
+/// ffmpeg, sized by `fit`.
+///
+/// No EXIF orientation is applied: ffmpeg already turns a HEIF by the file's own rotation and
+/// mirror, which its EXIF only repeats, and the other two carry none.
+pub(crate) fn decode_still_with_ffmpeg(src: &Path, dest: &Path, fit: FitDecode) -> Result<(), String> {
+    use crate::video_compress::ff;
+    let failed = || "this image could not be decoded".to_string();
+    if !ff::still(src, dest, None, FFMPEG_DECODE_LIMIT) {
+        let _ = std::fs::remove_file(dest);
+        return Err(failed());
+    }
+    let size = std::fs::read(dest).ok().and_then(|jpeg| crate::photo_edit::jpeg_sof_dimensions(&jpeg));
+    let Some((width, height)) = size else {
+        let _ = std::fs::remove_file(dest);
+        return Err(failed());
+    };
+    let target = fit(width, height).inspect_err(|_| {
+        let _ = std::fs::remove_file(dest);
+    })?;
+    let Some((to_width, to_height)) = target else {
+        return Ok(());
+    };
+    // Decoded again at the smaller size: the app's ffmpeg carries no JPEG reader to scale the first one.
+    if ff::still(src, dest, Some(to_width.max(to_height)), FFMPEG_DECODE_LIMIT) {
+        Ok(())
+    } else {
+        let _ = std::fs::remove_file(dest);
+        Err(failed())
+    }
 }
 
 /// A name no other staged file can collide with, from the same source of randomness the
@@ -995,33 +1119,212 @@ pub async fn decode_preview(app: AppHandle, path: String) -> Result<String, Stri
             .map_err(|_| "the preview folder could not be created".to_string())?;
         let dest = dir.join(staged_name());
 
-        let orientation = orientation_of(&resolved);
-        if let Err(e) = decode_with_wic(&resolved, &dest, orientation) {
+        let draw_tiff = |src: &Path, dest: &Path, max_edge: Option<u32>| tiff_through_sidecar(&app, src, dest, max_edge);
+        if let Err(e) = decode_local(&resolved, &dest, &draw_tiff) {
             // A half-written file is worse than none: the sweep would leave it until the
             // next start and the viewer might be handed it in the meantime.
             let _ = std::fs::remove_file(&dest);
             if e == ERR_NO_CODEC {
                 crate::note(&app, "[local] decode: Windows has no codec for this format");
             }
-            return Err(e);
+            if !raw_preview_instead(&resolved, &dest, &e) {
+                return Err(e);
+            }
         }
 
-        // One at a time, as with the cloud originals. A failure to delete is not worth
-        // reporting: the file is in the folder the startup sweep empties.
-        let previous = app
-            .state::<StagedPreview>()
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(dest.clone());
-        if let Some(previous) = previous {
-            let _ = std::fs::remove_file(previous);
-        }
+        // One at a time, as with the cloud originals.
+        keep_only(&app.state::<StagedPreview>().0, dest.clone());
 
         Ok(asset_url(&crate::strip_verbatim(dest)))
     })
     .await
     .map_err(|e| format!("decoding that file failed: {e}"))?
+}
+
+/// Writes the TIFF at the first path as a JPEG at the second, at most the given edge on its long side.
+type DrawTiff<'a> = &'a dyn Fn(&Path, &Path, Option<u32>) -> Result<(), String>;
+
+/// A local file decoded at its own size. A camera RAW other than a DNG is shown by its largest
+/// embedded preview, as from the cloud and on the phone, when that is at least Drive's preview
+/// size; the OS decodes everything else, and a TIFF it cannot is drawn by `draw_tiff`.
+fn decode_local(src: &Path, dest: &Path, draw_tiff: DrawTiff) -> Result<(), String> {
+    let ext = extension_of(&src.to_string_lossy());
+    if ext != "dng" && crate::file_types::is_raw_extension(&ext) {
+        let large = crate::raw_still::read(src, &ext)
+            .filter(|still| imagesize::blob_size(&still.jpeg).is_ok_and(|s| s.width.max(s.height) >= DRIVE_PREVIEW_EDGE));
+        if let Some(still) = large {
+            return std::fs::write(dest, &still.jpeg).map_err(|_| "the preview could not be written".to_string());
+        }
+    }
+    match decode_to_jpeg(src, dest, orientation_of(src), local_fit) {
+        Err(e) if drawn_by_sharp(&ext) => draw_tiff_at_local_size(src, dest, draw_tiff).map_err(|_| e),
+        decoded => decoded,
+    }
+}
+
+/// A still with no OS decoder here that the sidecar's sharp reads: a TIFF, as it does for one from the cloud.
+fn drawn_by_sharp(ext: &str) -> bool {
+    cfg!(not(windows)) && needs_decode(ext) && crate::file_types::SHARP_DECODES.contains(&ext)
+}
+
+/// The TIFF `src` drawn into `dest` by `draw_tiff` at the size `local_fit` gives its first page.
+fn draw_tiff_at_local_size(src: &Path, dest: &Path, draw_tiff: DrawTiff) -> Result<(), String> {
+    let failed = || "this image could not be decoded".to_string();
+    let _ = std::fs::remove_file(dest);
+    let size = imagesize::size(src).map_err(|_| failed())?;
+    let width = u32::try_from(size.width).map_err(|_| failed())?;
+    let height = u32::try_from(size.height).map_err(|_| failed())?;
+    let max_edge = local_fit(width, height)?.map(|(w, h)| w.max(h));
+    let drawn = draw_tiff(src, dest, max_edge).and_then(|()| {
+        let written = std::fs::read(dest).ok().and_then(|jpeg| crate::photo_edit::jpeg_sof_dimensions(&jpeg));
+        written.map(|_| ()).ok_or_else(failed)
+    });
+    if drawn.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    drawn
+}
+
+/// The sidecar's sharp, which already draws a cloud TIFF on every platform, reading the vetted local path.
+fn tiff_through_sidecar(app: &AppHandle, src: &Path, dest: &Path, max_edge: Option<u32>) -> Result<(), String> {
+    let params = serde_json::json!({
+        "path": crate::strip_verbatim(src.to_path_buf()).to_string_lossy(),
+        "dest": crate::strip_verbatim(dest.to_path_buf()).to_string_lossy(),
+        "maxEdge": max_edge,
+    });
+    crate::sidecar_rpc(app, "__localTiffJpeg", params).map(|_| ())
+}
+
+/// A camera RAW the OS could not decode shown by the preview it embeds, which carries the RAW's
+/// orientation as an EXIF tag the engine applies. False for anything else, and for a RAW too large.
+fn raw_preview_instead(src: &Path, dest: &Path, error: &str) -> bool {
+    let ext = extension_of(&src.to_string_lossy());
+    if error == ERR_TOO_LARGE || !crate::file_types::is_raw_extension(&ext) {
+        return false;
+    }
+    let (made, _) = crate::raw_still::write_jpeg(src, &ext, dest);
+    if !made {
+        let _ = std::fs::remove_file(dest);
+    }
+    made
+}
+
+/// A failed delete of the previous file is left to the startup sweep, which empties this folder.
+fn keep_only(slot: &Mutex<Option<PathBuf>>, dest: PathBuf) {
+    let previous = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(dest);
+    if let Some(previous) = previous {
+        let _ = std::fs::remove_file(previous);
+    }
+}
+
+// ---- Cloud originals the engine cannot draw ----
+
+/// The extensions the sidecar gives an original it stages for decoding, besides every camera RAW's.
+const STAGED_DECODE_EXTS: &[&str] = &["heic", "heif", "hif"];
+
+/// The long edge Drive's own preview of a photo is made at: an embedded RAW preview smaller than
+/// that shows less than the viewer already has.
+const DRIVE_PREVIEW_EDGE: usize = 1920;
+
+/// Its own slot rather than `StagedPreview`, so a local viewer window never deletes the cloud viewer's picture.
+#[derive(Default)]
+pub struct DecodedOriginal(Mutex<Option<PathBuf>>);
+
+/// Only a plain file directly inside `dir`, judged after links and `..` are resolved.
+fn checked_staged_original(path: &str, dir: &Path) -> Result<PathBuf, String> {
+    let refused = || ERR_NOT_STAGED.to_string();
+    let resolved = std::fs::canonicalize(path).map_err(|_| refused())?;
+    let dir = std::fs::canonicalize(dir).map_err(|_| refused())?;
+    if resolved.parent() != Some(dir.as_path()) || !resolved.is_file() {
+        return Err(refused());
+    }
+    let ext = extension_of(&resolved.to_string_lossy());
+    if !STAGED_DECODE_EXTS.contains(&ext.as_str()) && !crate::file_types::is_raw_extension(&ext) {
+        return Err(refused());
+    }
+    Ok(resolved)
+}
+
+/// A camera RAW from the cloud: a DNG through the OS first, since some carry only a small preview,
+/// and every RAW by its largest embedded preview, turned by an EXIF tag the engine applies.
+fn decode_staged_raw(src: &Path, ext: &str, dest: &Path) -> Result<(), String> {
+    if ext == "dng" && decode_to_jpeg(src, dest, orientation_of(src), original_fit).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(dest);
+    let still = crate::raw_still::read(src, ext).ok_or("this RAW holds no picture that can be read")?;
+    let size = imagesize::blob_size(&still.jpeg).map_err(|_| "this RAW's preview could not be read")?;
+    if size.width.max(size.height) < DRIVE_PREVIEW_EDGE {
+        return Err("this RAW's own preview is smaller than Drive's".to_string());
+    }
+    std::fs::write(dest, &still.jpeg).map_err(|_| "the preview could not be written".to_string())
+}
+
+/// The JPEG made of a staged original: the URL the viewer draws, and its file name in the
+/// staging folder, which the sidecar reads the photo's text from.
+#[derive(serde::Serialize)]
+pub struct DecodedStaged {
+    url: String,
+    name: String,
+}
+
+/// The staged original is left where it is: the sidecar owns it and deletes it when the viewer lets the photo go.
+fn decode_staged_in(path: &str, dir: &Path) -> Result<PathBuf, String> {
+    let source = checked_staged_original(path, dir)?;
+    let dest = dir.join(staged_name());
+    let ext = extension_of(&source.to_string_lossy());
+    let decoded = if crate::file_types::is_raw_extension(&ext) {
+        decode_staged_raw(&source, &ext, &dest)
+    } else {
+        decode_to_jpeg(&source, &dest, orientation_of(&source), original_fit)
+    };
+    if let Err(e) = decoded {
+        let _ = std::fs::remove_file(&dest);
+        return Err(staged_decode_error(&e, !source.exists()).to_string());
+    }
+    Ok(dest)
+}
+
+#[tauri::command]
+pub async fn decode_staged_original(app: AppHandle, path: String) -> Result<DecodedStaged, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = std::env::temp_dir().join("pfp-view");
+        let dest = decode_staged_in(&path, &dir).inspect_err(|e| {
+            if e == ERR_NO_CODEC {
+                crate::note(&app, "[view] decode: Windows has no codec for this format");
+            }
+        })?;
+        let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        keep_only(&app.state::<DecodedOriginal>().0, dest.clone());
+        Ok(DecodedStaged { url: asset_url(&crate::strip_verbatim(dest)), name })
+    })
+    .await
+    .map_err(|e| format!("decoding that file failed: {e}"))?
+}
+
+/// Only while it is still the one `url` names, so a late release cannot take the next photo's picture.
+#[tauri::command]
+pub fn release_decoded_original(app: AppHandle, url: String) {
+    release_if_named(&app.state::<DecodedOriginal>().0, &url);
+}
+
+pub(crate) fn drop_decoded_original(app: &AppHandle) {
+    let held = app.state::<DecodedOriginal>().0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(path) = held {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn release_if_named(slot: &Mutex<Option<PathBuf>>, url: &str) {
+    let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let named = held
+        .as_ref()
+        .is_some_and(|p| asset_url(&crate::strip_verbatim(p.clone())) == url);
+    if named {
+        if let Some(path) = held.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 // ---- Renaming ----
@@ -1123,6 +1426,7 @@ pub fn rename_local_file(app: AppHandle, path: String, new_name: String) -> Resu
         }
     }
 
+    crate::video_play::release(&resolved);
     move_file(&resolved, &dest)?;
     Ok(crate::strip_verbatim(dest).to_string_lossy().into_owned())
 }
@@ -1143,6 +1447,7 @@ pub fn delete_local_file(app: AppHandle, path: String) -> Result<(), String> {
     if is_inside(&resolved, &crate::cloud_mount::sync_root_path()) {
         return Err("files in the Proton Photos folder are removed from the app".into());
     }
+    crate::video_play::release(&resolved);
     recycle(&resolved)
 }
 
@@ -1153,24 +1458,34 @@ pub fn delete_local_file(app: AppHandle, path: String) -> Result<(), String> {
 /// outright and still reports success, so "moved to the recycle bin" quietly becomes
 /// "gone" with nothing to say so. That is the wrong way for a mistake to go.
 ///
-/// `FOFX_RECYCLEONDELETE` is the difference. It makes recycling the operation rather
-/// than a wish: if the item cannot go to the bin the call FAILS, and the file is still
-/// there to try something else with. Nothing here can delete anything for good.
+/// `FOFX_RECYCLEONDELETE` asks for the bin, but Windows documents no promise to fail where
+/// the bin cannot take an item (one larger than the bin, a network share, a disk with no
+/// bin). So the operation carries `RecycleOnly`: the shell asks it before each delete, and
+/// it refuses every delete that would not recycle, which cancels the whole operation and
+/// leaves the item where it was.
 ///
 /// COM has to be up on this thread first. A Tauri command runs on a pool thread that
 /// has never initialised it, and the shell object cannot be created without it.
 #[cfg(windows)]
 pub(crate) fn recycle(path: &Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT};
+    shell_delete(path, FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI)
+}
+
+#[cfg(windows)]
+fn shell_delete(path: &Path, flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use windows::core::HSTRING;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{
-        FileOperation, IFileOperation, SHCreateItemFromParsingName, IShellItem, FOFX_RECYCLEONDELETE,
-        FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
     };
 
     let wide = HSTRING::from(crate::strip_verbatim(path.to_path_buf()).as_os_str());
+    let refused = Arc::new(AtomicBool::new(false));
 
     unsafe {
         // Ignored on purpose: a thread already initialised for another apartment
@@ -1179,13 +1494,16 @@ pub(crate) fn recycle(path: &Path) -> Result<(), String> {
         let result = (|| -> Result<(), String> {
             let op: IFileOperation =
                 CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|_| ERR)?;
-            op.SetOperationFlags(
-                FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
-            )
-            .map_err(|_| ERR)?;
+            op.SetOperationFlags(flags).map_err(|_| ERR)?;
+            let sink: IFileOperationProgressSink = recycle_only::RecycleOnly { refused: refused.clone() }.into();
+            let cookie = op.Advise(&sink).map_err(|_| ERR)?;
             let item: IShellItem = SHCreateItemFromParsingName(&wide, None).map_err(|_| ERR)?;
-            op.DeleteItem(&item, None).map_err(|_| ERR)?;
-            op.PerformOperations().map_err(|_| ERR)?;
+            let done = op.DeleteItem(&item, None).and_then(|_| op.PerformOperations());
+            let _ = op.Unadvise(cookie);
+            if refused.load(Ordering::SeqCst) {
+                return Err(NOT_RECYCLABLE.into());
+            }
+            done.map_err(|_| ERR)?;
             // The shell reports a cancelled batch through this rather than as an error,
             // so without it a file still sitting there would read as one that had gone.
             if op.GetAnyOperationsAborted().map_err(|_| ERR)?.as_bool() {
@@ -1200,10 +1518,90 @@ pub(crate) fn recycle(path: &Path) -> Result<(), String> {
     }
 }
 
+/// The progress sink that lets the shell delete only what goes to the recycle bin.
+#[cfg(windows)]
+mod recycle_only {
+    #![allow(non_snake_case)]
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use windows::Win32::Foundation::E_ABORT;
+    use windows::Win32::UI::Shell::{IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, TSF_DELETE_RECYCLE_IF_POSSIBLE};
+    use windows_core::{implement, Ref, Result, HRESULT, PCWSTR};
+
+    #[implement(IFileOperationProgressSink)]
+    pub(super) struct RecycleOnly {
+        pub(super) refused: Arc<AtomicBool>,
+    }
+
+    /// Whether the shell is about to delete an item outright rather than recycle it.
+    pub(super) fn outright(flags: u32) -> bool {
+        flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0
+    }
+
+    impl IFileOperationProgressSink_Impl for RecycleOnly_Impl {
+        fn PreDeleteItem(&self, dwflags: u32, _item: Ref<IShellItem>) -> Result<()> {
+            if outright(dwflags) {
+                self.refused.store(true, Ordering::SeqCst);
+                return Err(E_ABORT.into());
+            }
+            Ok(())
+        }
+        fn StartOperations(&self) -> Result<()> {
+            Ok(())
+        }
+        fn FinishOperations(&self, _hr: HRESULT) -> Result<()> {
+            Ok(())
+        }
+        fn PreRenameItem(&self, _flags: u32, _item: Ref<IShellItem>, _name: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn PostRenameItem(&self, _flags: u32, _item: Ref<IShellItem>, _name: &PCWSTR, _hr: HRESULT, _new: Ref<IShellItem>) -> Result<()> {
+            Ok(())
+        }
+        fn PreMoveItem(&self, _flags: u32, _item: Ref<IShellItem>, _to: Ref<IShellItem>, _name: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn PostMoveItem(&self, _flags: u32, _item: Ref<IShellItem>, _to: Ref<IShellItem>, _name: &PCWSTR, _hr: HRESULT, _new: Ref<IShellItem>) -> Result<()> {
+            Ok(())
+        }
+        fn PreCopyItem(&self, _flags: u32, _item: Ref<IShellItem>, _to: Ref<IShellItem>, _name: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn PostCopyItem(&self, _flags: u32, _item: Ref<IShellItem>, _to: Ref<IShellItem>, _name: &PCWSTR, _hr: HRESULT, _new: Ref<IShellItem>) -> Result<()> {
+            Ok(())
+        }
+        fn PostDeleteItem(&self, _flags: u32, _item: Ref<IShellItem>, _hr: HRESULT, _new: Ref<IShellItem>) -> Result<()> {
+            Ok(())
+        }
+        fn PreNewItem(&self, _flags: u32, _to: Ref<IShellItem>, _name: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn PostNewItem(&self, _flags: u32, _to: Ref<IShellItem>, _name: &PCWSTR, _template: &PCWSTR, _attributes: u32, _hr: HRESULT, _new: Ref<IShellItem>) -> Result<()> {
+            Ok(())
+        }
+        fn UpdateProgress(&self, _total: u32, _done: u32) -> Result<()> {
+            Ok(())
+        }
+        fn ResetTimer(&self) -> Result<()> {
+            Ok(())
+        }
+        fn PauseTimer(&self) -> Result<()> {
+            Ok(())
+        }
+        fn ResumeTimer(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+}
+
 /// One message for every way the shell can refuse. Which COM call failed is no help to
 /// anyone reading it, and the file is still there either way.
 #[cfg(windows)]
 const ERR: &str = "that file could not be moved to the recycle bin";
+
+#[cfg(windows)]
+const NOT_RECYCLABLE: &str = "the recycle bin cannot take that item, so it was left where it is";
 
 /// Proof that a delete is recoverable, which is the one thing about it that cannot be
 /// read off the code: the earlier attempt at this compiled, ran, reported success, and
@@ -1216,6 +1614,10 @@ const ERR: &str = "that file could not be moved to the recycle bin";
 #[cfg(all(test, windows))]
 mod recycle_tests {
     use super::*;
+    use crate::test_path::TestPath;
+
+    /// The tests that count what the bin holds take turns, or each sees the other's item.
+    static BIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// How many items the recycle bin is holding, across every drive.
     fn bin_items() -> i64 {
@@ -1229,10 +1631,65 @@ mod recycle_tests {
     }
 
     #[test]
+    fn only_a_delete_that_recycles_is_let_through() {
+        use windows::Win32::UI::Shell::TSF_DELETE_RECYCLE_IF_POSSIBLE;
+        let recycles = TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32;
+
+        assert!(recycle_only::outright(0));
+        assert!(recycle_only::outright(0x2 | 0x40));
+        assert!(!recycle_only::outright(recycles));
+        assert!(!recycle_only::outright(recycles | 0x2));
+    }
+
+    /// A delete that does not recycle, as where the bin cannot take an item, is stopped by the guard.
+    #[test]
+    fn a_delete_the_bin_would_not_take_is_refused_and_the_file_stays() {
+        use windows::Win32::UI::Shell::{FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT};
+        let path = TestPath::new(std::env::temp_dir().join(format!("pfp-outright-{}.jpg", std::process::id())));
+        std::fs::write(&path, b"not a real photo").unwrap();
+
+        let result = shell_delete(&path, FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI);
+
+        assert_eq!(result, Err(NOT_RECYCLABLE.to_string()));
+        assert!(path.exists(), "the file must still be where it was");
+    }
+
+    #[test]
+    fn a_folder_the_bin_would_not_take_is_refused_whole() {
+        use windows::Win32::UI::Shell::{FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT};
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-outright-dir-{}", std::process::id())));
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        std::fs::write(dir.join("inner").join("a.jpg"), b"a").unwrap();
+        std::fs::write(dir.join("b.jpg"), b"b").unwrap();
+
+        let result = shell_delete(&dir, FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI);
+
+        assert_eq!(result, Err(NOT_RECYCLABLE.to_string()));
+        assert!(dir.join("inner").join("a.jpg").exists());
+        assert!(dir.join("b.jpg").exists());
+    }
+
+    #[test]
+    #[ignore = "puts a folder in the real recycle bin; run by name"]
+    fn a_deleted_folder_lands_in_the_recycle_bin() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-recycle-dir-{}", std::process::id())));
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        std::fs::write(dir.join("inner").join("a.jpg"), b"not a real photo").unwrap();
+        let _turn = BIN.lock().unwrap_or_else(|e| e.into_inner());
+        let before = bin_items();
+
+        recycle(&dir).expect("the shell should have taken it");
+
+        assert!(!dir.exists(), "the folder should be gone from where it was");
+        assert_eq!(bin_items(), before + 1, "and it should be in the recycle bin as one item");
+    }
+
+    #[test]
     #[ignore = "puts a file in the real recycle bin; run by name"]
     fn a_deleted_file_lands_in_the_recycle_bin() {
-        let path = std::env::temp_dir().join(format!("pfp-recycle-{}.jpg", std::process::id()));
+        let path = TestPath::new(std::env::temp_dir().join(format!("pfp-recycle-{}.jpg", std::process::id())));
         std::fs::write(&path, b"not a real photo").unwrap();
+        let _turn = BIN.lock().unwrap_or_else(|e| e.into_inner());
         let before = bin_items();
 
         recycle(&path).expect("the shell should have taken it");
@@ -1373,6 +1830,51 @@ fn portal_copy_real_folder(path: &Path) -> Option<PathBuf> {
 #[cfg(not(target_os = "linux"))]
 fn portal_copy_real_folder(_path: &Path) -> Option<PathBuf> {
     None
+}
+
+/// The real path behind a file or folder the file chooser handed out through the document
+/// portal, for the page to show and the sidecar to watch; None for any other path, or where
+/// the portal cannot name it.
+#[tauri::command]
+pub(crate) fn portal_host_path(path: String) -> Option<String> {
+    host_path_of(Path::new(&path))
+}
+
+#[cfg(target_os = "linux")]
+fn host_path_of(path: &Path) -> Option<String> {
+    let (id, name, below) = document_parts(path, &document_roots())?;
+    let real = document_host_path(id)?;
+    if !real.is_absolute() || real.file_name()? != name {
+        return None;
+    }
+    let full = if below.as_os_str().is_empty() { real } else { real.join(below) };
+    Some(full.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_path_of(_path: &Path) -> Option<String> {
+    None
+}
+
+/// A path under the document portal split into its document id, the document's own name, and
+/// the part below it (empty for the document itself).
+#[cfg(any(test, target_os = "linux"))]
+fn document_parts<'a>(path: &'a Path, roots: &[PathBuf]) -> Option<(&'a str, &'a std::ffi::OsStr, PathBuf)> {
+    use std::path::Component;
+    let rest = roots.iter().find_map(|r| path.strip_prefix(r).ok())?;
+    let mut parts = rest.components();
+    let (Some(Component::Normal(id)), Some(Component::Normal(name))) = (parts.next(), parts.next()) else {
+        return None;
+    };
+    let id = id.to_str().filter(|id| is_document_id(id))?;
+    let mut below = PathBuf::new();
+    for part in parts {
+        match part {
+            Component::Normal(p) => below.push(p),
+            _ => return None,
+        }
+    }
+    Some((id, name, below))
 }
 
 /// How a file reaches the trash on Linux.
@@ -1531,13 +2033,14 @@ const TRASH_ERR: &str = "that file could not be moved to the trash, so it was le
 #[cfg(all(test, not(windows)))]
 mod trash_tests {
     use super::*;
+    use crate::test_path::TestPath;
 
     #[test]
     #[ignore = "puts a file in the real trash; run by name"]
     fn a_deleted_file_lands_in_the_trash() {
         // Under the home folder, whose own trash takes it whatever disk the temp folder is.
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let dir = home.join(".cache").join(format!("pfp-trash-{}", std::process::id()));
+        let dir = TestPath::new(home.join(".cache").join(format!("pfp-trash-{}", std::process::id())));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pfp-trash-test.jpg");
         std::fs::write(&path, b"not a real photo").unwrap();
@@ -1557,7 +2060,6 @@ mod trash_tests {
             });
             assert!(noted, "and the trash should know where it came from");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1591,6 +2093,7 @@ fn move_file(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_path::TestPath;
 
     #[test]
     fn the_media_table_answers_all_three_questions() {
@@ -1612,6 +2115,42 @@ mod tests {
         assert!(!needs_decode("jpg"));
         assert!(!needs_decode("mkv"), "a video is never sent to the still decoder");
         assert!(!needs_decode("txt"));
+    }
+
+    #[test]
+    fn every_type_the_upload_takes_opens_here_under_its_own_media_type() {
+        for (ext, mime) in crate::file_types::FILE_TYPES {
+            let (_, ours, _) = media_entry(ext).unwrap_or_else(|| panic!("{ext} is refused by the viewer and the frame staging"));
+            // An M4V plays as the MP4 it is; the upload names it as Apple does.
+            if *ext != "m4v" {
+                assert_eq!(ours, mime, "{ext}");
+            }
+        }
+        for ext in crate::file_types::RAW_EXTENSIONS {
+            assert!(needs_decode(ext), "{ext} goes to the still decoder");
+        }
+    }
+
+    #[test]
+    fn only_a_raw_falls_back_to_its_embedded_preview() {
+        let dir = std::env::temp_dir().join(format!("pfp-raw-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpeg = [0xFFu8, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x40, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x12, 0xFF, 0xD9];
+        let raw = dir.join("shot.cr3");
+        let heic = dir.join("shot.heic");
+        std::fs::write(&raw, [&[0u8; 64][..], &jpeg].concat()).unwrap();
+        std::fs::write(&heic, [&[0u8; 64][..], &jpeg].concat()).unwrap();
+        let dest = dir.join("out.jpg");
+
+        let took_raw = raw_preview_instead(&raw, &dest, ERR_NO_CODEC);
+        let written = std::fs::read(&dest).ok();
+        let took_heic = raw_preview_instead(&heic, &dir.join("heic.jpg"), ERR_NO_CODEC);
+        let took_large = raw_preview_instead(&raw, &dir.join("large.jpg"), ERR_TOO_LARGE);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(took_raw);
+        assert_eq!(written.as_deref(), Some(jpeg.as_slice()));
+        assert!(!took_heic && !took_large);
     }
 
     #[test]
@@ -1746,6 +2285,33 @@ mod tests {
         assert!(h >= 1, "an edge was rounded away");
     }
 
+    /// Against a real HEIC, HEIF, JPEG XL or BMP named in `PFP_TEST_STILL`: decoded by the app's
+    /// ffmpeg at its own size, then scaled down by a smaller fit. Ignored by default, as it needs a file.
+    #[test]
+    #[ignore]
+    fn decodes_a_real_still_with_ffmpeg() {
+        let Ok(src) = std::env::var("PFP_TEST_STILL") else { return };
+        let full = TestPath::new(std::env::temp_dir().join("pfp-heif-test-full.jpg"));
+        decode_still_with_ffmpeg(Path::new(&src), &full, original_fit).expect("full decode");
+        let size = crate::photo_edit::jpeg_sof_dimensions(&std::fs::read(&full).unwrap()).unwrap();
+        println!("full: {size:?}");
+        let small = TestPath::new(std::env::temp_dir().join("pfp-heif-test-small.jpg"));
+        decode_still_with_ffmpeg(Path::new(&src), &small, |w, h| Ok(scaled_to_fit(w, h, 1000))).expect("scaled decode");
+        let scaled = crate::photo_edit::jpeg_sof_dimensions(&std::fs::read(&small).unwrap()).unwrap();
+        assert_eq!(scaled.0.max(scaled.1), 1000, "{scaled:?}");
+        assert_eq!(size.0 < size.1, scaled.0 < scaled.1, "the scaled copy keeps the shape");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn heif_is_not_turned_again_after_wic() {
+        use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatHeif, GUID_ContainerFormatJpeg};
+        assert_eq!(orientation_after_wic(GUID_ContainerFormatHeif, 6), 1);
+        assert_eq!(orientation_after_wic(GUID_ContainerFormatHeif, 8), 1);
+        assert_eq!(orientation_after_wic(GUID_ContainerFormatJpeg, 6), 6);
+        assert_eq!(orientation_after_wic(GUID_ContainerFormatJpeg, 1), 1);
+    }
+
     #[test]
     fn every_exif_orientation_maps_to_the_transform_that_undoes_it() {
         const ROTATE_90: i32 = 1;
@@ -1845,6 +2411,292 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_original_is_only_a_plain_file_directly_in_the_staging_folder() {
+        let root = TestPath::new(std::env::temp_dir().join(format!("pfp-staged-{}", std::process::id())));
+        let dir = root.join("pfp-view");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let staged = dir.join("a1b2.heic");
+        std::fs::write(&staged, b"heic").unwrap();
+        std::fs::write(dir.join("sub").join("deep.heic"), b"heic").unwrap();
+        std::fs::write(dir.join("note.txt"), b"text").unwrap();
+        std::fs::write(root.join("outside.heic"), b"heic").unwrap();
+        let sibling = root.join("pfp-view-evil");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("x.heic"), b"heic").unwrap();
+        std::fs::create_dir_all(dir.join("folder.dng")).unwrap();
+
+        let accepted = checked_staged_original(&staged.to_string_lossy(), &dir).unwrap();
+        assert_eq!(accepted, std::fs::canonicalize(&staged).unwrap());
+
+        let refused = |p: PathBuf| checked_staged_original(&p.to_string_lossy(), &dir).is_err();
+        assert!(refused(root.join("outside.heic")), "a file outside the folder");
+        assert!(refused(dir.join("..").join("outside.heic")), "a walk out with ..");
+        assert!(refused(dir.join("sub").join("deep.heic")), "a file in a subfolder");
+        assert!(refused(sibling.join("x.heic")), "a sibling folder named the same way");
+        assert!(refused(dir.join("folder.dng")), "a folder");
+        assert!(refused(dir.join("note.txt")), "a file the sidecar never stages for decoding");
+        assert!(refused(dir.join("missing.heic")), "a file that is not there");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_staging_folder_cannot_reach_out_of_it() {
+        let root = TestPath::new(std::env::temp_dir().join(format!("pfp-staged-link-{}", std::process::id())));
+        let dir = root.join("pfp-view");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("secret.heic"), b"heic").unwrap();
+        std::os::unix::fs::symlink(root.join("secret.heic"), dir.join("link.heic")).unwrap();
+
+        assert!(checked_staged_original(&dir.join("link.heic").to_string_lossy(), &dir).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_in_the_staging_folder_cannot_reach_out_of_it_on_windows() {
+        let root = TestPath::new(std::env::temp_dir().join(format!("pfp-staged-wlink-{}", std::process::id())));
+        let dir = root.join("pfp-view");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("secret.heic"), b"heic").unwrap();
+        // Creating a link needs Developer Mode or an elevated prompt; without either there is nothing to test.
+        if std::os::windows::fs::symlink_file(root.join("secret.heic"), dir.join("link.heic")).is_err() {
+            return;
+        }
+
+        assert!(checked_staged_original(&dir.join("link.heic").to_string_lossy(), &dir).is_err());
+    }
+
+    #[test]
+    fn a_cloud_original_is_decoded_at_its_own_size_within_the_ceilings() {
+        assert_eq!(original_fit(4032, 3024), Ok(None), "an ordinary phone photo");
+        assert_eq!(original_fit(12_000, 8_000), Ok(None), "far past the local preview's edge");
+        assert_eq!(original_fit(16_383, 16_383), Ok(None), "exactly the pixel ceiling");
+        assert_eq!(original_fit(16_384, 16_383), Err(ERR_TOO_LARGE.to_string()));
+        assert_eq!(original_fit(65_536, 100), Err(ERR_TOO_LARGE.to_string()), "wider than a JPEG can be");
+        assert_eq!(original_fit(u32::MAX, u32::MAX), Err(ERR_TOO_LARGE.to_string()));
+    }
+
+    #[test]
+    fn a_local_picture_keeps_its_own_size_up_to_the_ceilings() {
+        assert_eq!(local_fit(4032, 3024), Ok(None), "an ordinary phone photo");
+        assert_eq!(local_fit(8192, 4096), Ok(None), "a 32 MP panorama");
+        assert_eq!(local_fit(16_383, 16_383), Ok(None), "exactly the pixel ceiling");
+        assert_eq!(local_fit(20_000, 10_000), Ok(None), "200 MP, under the pixel ceiling");
+        assert_eq!(local_fit(20_000, 15_000), Ok(Some((16_383, 12_287))), "past the pixel ceiling: scaled to it, not refused");
+        assert_eq!(local_fit(100_000, 100), Ok(Some((16_383, 16))), "wider than a JPEG can be");
+    }
+
+    /// A TIFF that names its size and holds no picture, so the OS cannot decode it.
+    fn tiff_without_pixels(dir: &Path, name: &str, width: u32, height: u32) -> PathBuf {
+        let mut tiff = b"II*\0".to_vec();
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [(256u16, width), (257u16, height)] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&value.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let path = dir.join(name);
+        std::fs::write(&path, tiff).unwrap();
+        path
+    }
+
+    /// A drawer that records the edge it was asked for and writes a JPEG frame.
+    fn recording_drawer(asked: &Mutex<Vec<Option<u32>>>) -> impl Fn(&Path, &Path, Option<u32>) -> Result<(), String> + '_ {
+        move |_src, dest, max_edge| {
+            asked.lock().unwrap().push(max_edge);
+            let (_, jpeg) = staged_raw(dest.parent().unwrap(), "frame.bin", 64, 32);
+            std::fs::write(dest, jpeg).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn a_tiff_is_drawn_at_its_own_size() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-tiff-own-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiff = tiff_without_pixels(&dir, "scan.tif", 7000, 4667);
+        let dest = dir.join("out.jpg");
+        let asked = Mutex::new(Vec::new());
+
+        draw_tiff_at_local_size(&tiff, &dest, &recording_drawer(&asked)).expect("drawn");
+
+        assert_eq!(*asked.lock().unwrap(), vec![None]);
+        assert!(crate::photo_edit::jpeg_sof_dimensions(&std::fs::read(&dest).unwrap()).is_some());
+    }
+
+    #[test]
+    fn a_tiff_past_the_pixel_ceiling_is_drawn_at_the_local_edge() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-tiff-big-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiff = tiff_without_pixels(&dir, "poster.tiff", 20_000, 15_000);
+        let asked = Mutex::new(Vec::new());
+
+        draw_tiff_at_local_size(&tiff, &dir.join("out.jpg"), &recording_drawer(&asked)).expect("drawn");
+
+        assert_eq!(*asked.lock().unwrap(), vec![Some(16_383)]);
+    }
+
+    #[test]
+    fn a_tiff_that_is_not_drawn_leaves_no_file() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-tiff-none-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiff = tiff_without_pixels(&dir, "scan.tif", 800, 600);
+        let dest = dir.join("out.jpg");
+        let refusing = |_: &Path, dest: &Path, _: Option<u32>| -> Result<(), String> {
+            std::fs::write(dest, b"half").unwrap();
+            Err("sharp refused it".into())
+        };
+        let silent = |_: &Path, _: &Path, _: Option<u32>| -> Result<(), String> { Ok(()) };
+
+        assert!(draw_tiff_at_local_size(&tiff, &dest, &refusing).is_err());
+        assert!(!dest.exists(), "no half-written JPEG");
+        assert!(draw_tiff_at_local_size(&tiff, &dest, &silent).is_err(), "nothing written is no picture");
+    }
+
+    #[test]
+    fn a_file_with_no_tiff_size_is_not_handed_on() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-tiff-nosize-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let garbage = dir.join("garbage.tif");
+        std::fs::write(&garbage, b"not a picture").unwrap();
+        let asked = Mutex::new(Vec::new());
+
+        assert!(draw_tiff_at_local_size(&garbage, &dir.join("out.jpg"), &recording_drawer(&asked)).is_err());
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tiff_the_os_cannot_decode_goes_to_sharp_off_windows_and_keeps_the_viewers_message() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-tiff-route-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiff = tiff_without_pixels(&dir, "scan.tif", 800, 600);
+        let dest = dir.join("out.jpg");
+        let asked = Mutex::new(Vec::new());
+        let refusing = |_: &Path, _: &Path, _: Option<u32>| -> Result<(), String> { Err("sharp refused it".into()) };
+
+        let drawn = decode_local(&tiff, &dest, &recording_drawer(&asked));
+        let _ = std::fs::remove_file(&dest);
+        let refused = decode_local(&tiff, &dest, &refusing).unwrap_err();
+
+        assert_eq!(drawn.is_ok(), cfg!(not(windows)), "Windows keeps WIC's answer");
+        assert_eq!(asked.lock().unwrap().len(), usize::from(cfg!(not(windows))));
+        assert_ne!(refused, "sharp refused it", "the viewer keeps its own message");
+        #[cfg(not(windows))]
+        assert_eq!(refused, ERR_NO_CODEC);
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn only_a_tiff_goes_to_the_sidecar() {
+        assert_eq!(drawn_by_sharp("tif"), cfg!(not(windows)));
+        assert_eq!(drawn_by_sharp("tiff"), cfg!(not(windows)));
+        for ext in ["jpg", "png", "webp", "heic", "jxl", "dng", "nef", "mp4", ""] {
+            assert!(!drawn_by_sharp(ext), "{ext}");
+        }
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-tiff-other-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("broken.png");
+        std::fs::write(&png, b"not a picture").unwrap();
+        let asked = Mutex::new(Vec::new());
+
+        assert!(decode_local(&png, &dir.join("out.jpg"), &recording_drawer(&asked)).is_err());
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_codec_failure_is_reported_as_one() {
+        assert_eq!(staged_decode_error(ERR_NO_CODEC, false), ERR_NO_CODEC);
+        assert_eq!(staged_decode_error("this file could not be decoded", false), ERR_DECODE_FAILED);
+        assert_eq!(staged_decode_error("this file holds no readable image", false), ERR_DECODE_FAILED);
+        assert_eq!(staged_decode_error(ERR_TOO_LARGE, false), ERR_TOO_LARGE);
+        assert_eq!(staged_decode_error("this file could not be decoded", true), ERR_NOT_STAGED);
+        assert_eq!(staged_decode_error(ERR_NO_CODEC, true), ERR_NOT_STAGED, "gone mid-decode");
+    }
+
+    #[test]
+    fn a_decode_leaves_the_staged_original_to_the_sidecar_and_no_half_jpeg() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-kept-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("c3d4.heic");
+        std::fs::write(&staged, b"not a picture").unwrap();
+
+        let decoded = decode_staged_in(&staged.to_string_lossy(), &dir);
+
+        assert!(decoded.is_err());
+        assert!(staged.exists(), "the sidecar still reads the original it staged");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("c3d4.heic")]);
+    }
+
+    /// A RAW whose only picture is a JPEG frame of `width` x `height`, after some sensor bytes.
+    fn staged_raw(dir: &Path, name: &str, width: u16, height: u16) -> (PathBuf, Vec<u8>) {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+        jpeg.extend_from_slice(&height.to_be_bytes());
+        jpeg.extend_from_slice(&width.to_be_bytes());
+        jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 7, 7, 0xFF, 0xD9]);
+        let path = dir.join(name);
+        std::fs::write(&path, [&[0x5Au8; 64][..], &jpeg].concat()).unwrap();
+        (path, jpeg)
+    }
+
+    #[test]
+    fn a_staged_camera_raw_shows_its_embedded_preview() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-staged-raw-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (staged, jpeg) = staged_raw(&dir, "e5f6.nef", 6048, 4024);
+
+        let dest = decode_staged_in(&staged.to_string_lossy(), &dir).expect("the preview");
+
+        assert_eq!(std::fs::read(&dest).unwrap(), jpeg);
+        assert!(staged.exists(), "the sidecar still owns the original");
+    }
+
+    #[test]
+    fn a_staged_raw_whose_preview_is_smaller_than_drives_keeps_the_preview_the_viewer_has() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-staged-small-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (staged, _) = staged_raw(&dir, "a7b8.orf", 1600, 1200);
+
+        assert_eq!(decode_staged_in(&staged.to_string_lossy(), &dir), Err(ERR_DECODE_FAILED.to_string()));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("a7b8.orf")], "no half-written JPEG");
+    }
+
+    #[test]
+    fn a_missing_staged_original_is_reported_as_gone() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-gone-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let refused = checked_staged_original(&dir.join("missing.heic").to_string_lossy(), &dir);
+
+        assert_eq!(refused, Err(ERR_NOT_STAGED.to_string()));
+    }
+
+    #[test]
+    fn a_release_drops_only_the_decoded_original_it_names() {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-decoded-{}", std::process::id())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.jpg");
+        let second = dir.join("second.jpg");
+        std::fs::write(&first, b"a").unwrap();
+        std::fs::write(&second, b"b").unwrap();
+        let slot = Mutex::new(None);
+
+        keep_only(&slot, first.clone());
+        keep_only(&slot, second.clone());
+        assert!(!first.exists(), "the previous decode is deleted when the next one lands");
+
+        release_if_named(&slot, &asset_url(&first));
+        assert!(second.exists(), "a late release for the photo just left keeps this one");
+
+        release_if_named(&slot, &asset_url(&second));
+        assert!(!second.exists());
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn a_path_is_only_inside_a_folder_on_a_component_boundary() {
         let temp = std::env::temp_dir();
         let Ok(base) = std::fs::canonicalize(&temp) else {
@@ -1861,7 +2713,7 @@ mod tests {
 
     #[test]
     fn a_picked_copy_never_overwrites_and_leaves_no_half_file() {
-        let dir = std::env::temp_dir().join(format!("pfp-picked-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-picked-{}", std::process::id())));
         std::fs::create_dir_all(&dir).unwrap();
         let taken = dir.join("taken.jpg");
         std::fs::write(&taken, b"original").unwrap();
@@ -1883,7 +2735,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read(&written).unwrap(), b"edited");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1905,5 +2756,25 @@ mod tests {
         assert_eq!(route("/run/flatpak/doc/../doc/22c2fe1f/b.jpg", &roots), TrashRoute::Unreachable);
         assert_eq!(route("/run/flatpak/docs/22c2fe1f/b.jpg", &roots), TrashRoute::Direct);
         assert_eq!(route("/run/user/1000/doc/22c2fe1f/b.jpg", &roots), TrashRoute::Document("22c2fe1f"));
+    }
+
+    #[test]
+    fn a_portal_path_splits_into_its_document_its_name_and_what_lies_below() {
+        let roots = [PathBuf::from("/run/flatpak/doc"), PathBuf::from("/run/user/0/doc")];
+        let parts = |p: &'static str| document_parts(Path::new(p), &roots).map(|(id, name, below)| (id.to_string(), name.to_string_lossy().into_owned(), below));
+
+        assert_eq!(parts("/run/user/0/doc/1289e594/PFP_sync"), Some(("1289e594".into(), "PFP_sync".into(), PathBuf::new())));
+        assert_eq!(parts("/run/user/0/doc/1289e594/PFP_sync/sub/c.txt"), Some(("1289e594".into(), "PFP_sync".into(), PathBuf::from("sub").join("c.txt"))));
+        assert_eq!(parts("/run/flatpak/doc/22c2fe1f/b.jpg"), Some(("22c2fe1f".into(), "b.jpg".into(), PathBuf::new())));
+        // Not one document: a path of its own, the portal's own folders, the bare id, a climb out.
+        assert_eq!(parts("/root/PFP_sync"), None);
+        assert_eq!(parts("/run/user/0/doc/by-app/eu.akoos.photos/22c2fe1f/b.jpg"), None);
+        assert_eq!(parts("/run/user/0/doc/1289e594"), None);
+        assert_eq!(parts("/run/user/0/doc/1289e594/PFP_sync/../x"), None);
+    }
+
+    #[test]
+    fn a_path_off_the_portal_has_no_host_path() {
+        assert_eq!(portal_host_path("/home/me/Pictures".into()), None);
     }
 }

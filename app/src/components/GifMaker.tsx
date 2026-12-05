@@ -27,6 +27,8 @@ import { useT } from "../lib/i18n";
 import {
   GIF_EDGES,
   GIF_MAX_SECONDS,
+  GIF_MAX_ZOOM,
+  GIF_MIN_ZOOM,
   gifPlacement,
   gifRatio,
   gifSize,
@@ -285,14 +287,28 @@ export function GifMaker({ uid, onClose, onSaved }: { uid: string; onClose: () =
                 }
               }}
             />
-            <canvas
-              ref={canvasRef}
-              className={`gm-canvas${zoom > 1 ? " movable" : ""}`}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerUp}
-            />
+            <div className="gm-frame">
+              <canvas
+                ref={canvasRef}
+                className={`gm-canvas${zoom > 1 ? " movable" : ""}`}
+                onPointerDown={onPointerDown}
+                onPointerMove={onPointerMove}
+                onPointerUp={onPointerUp}
+                onPointerCancel={onPointerUp}
+              />
+              {(zoom !== GIF_MIN_ZOOM || pan.x !== 0 || pan.y !== 0) && (
+                <button
+                  className="gm-reset"
+                  disabled={!!saving}
+                  onClick={() => {
+                    setZoom(GIF_MIN_ZOOM);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                >
+                  {t("gif.resetCrop")}
+                </button>
+              )}
+            </div>
           </>
         )}
       </div>
@@ -340,7 +356,9 @@ export function GifMaker({ uid, onClose, onSaved }: { uid: string; onClose: () =
                 aria-pressed={aspect === a}
                 disabled={!!saving}
                 onClick={() => {
+                  if (a === aspect) return;
                   setAspect(a);
+                  setZoom(GIF_MIN_ZOOM);
                   setPan({ x: 0, y: 0 });
                 }}
               >
@@ -352,8 +370,8 @@ export function GifMaker({ uid, onClose, onSaved }: { uid: string; onClose: () =
             <span>{t("gif.zoom")}</span>
             <input
               type="range"
-              min={1}
-              max={4}
+              min={GIF_MIN_ZOOM}
+              max={GIF_MAX_ZOOM}
               step={0.05}
               value={zoom}
               disabled={!!saving}

@@ -27,7 +27,7 @@ import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { initStore, setDataKey, wipeCache } from "./store.ts";
-import { forgetTrashItems, listTrashed, restorePhotos } from "./trash.ts";
+import { forgetTrashItems, listTrashed, restorePhotos, trashThumbOf } from "./trash.ts";
 
 beforeEach(() => {
   initStore(mkdtempSync(join(tmpdir(), "pfp-trash-")));
@@ -140,5 +140,143 @@ describe("reading the trash", () => {
     wipeCache();
     await listTrashed(d.photos);
     expect(d.asked).toHaveLength(2);
+  });
+});
+
+describe("whether a trashed item has a thumbnail", () => {
+  it("has one when its revision lists the grid's thumbnail", () => {
+    expect(trashThumbOf({ type: "photo", activeRevision: { uid: "r", thumbnails: [{ uid: "t", type: 1 }] } })).toBe(true);
+  });
+
+  it("has none when its revision lists no thumbnail", () => {
+    expect(trashThumbOf({ type: "photo", activeRevision: { uid: "r", thumbnails: [] } })).toBe(false);
+  });
+
+  it("has none when its revision lists only the large picture", () => {
+    expect(trashThumbOf({ type: "photo", activeRevision: { uid: "r", thumbnails: [{ uid: "t", type: 2 }] } })).toBe(false);
+  });
+
+  it("is not known when its revision could not be read", () => {
+    expect(trashThumbOf({ type: "photo", activeRevision: { ok: false, error: "no key" } })).toBeNull();
+  });
+
+  it("has none for an album", () => {
+    expect(trashThumbOf({ type: "album" })).toBe(false);
+  });
+
+  it("is listed with the item", async () => {
+    const photos = {
+      async *iterateTrashedNodeUids() {
+        yield "a1";
+      },
+      async *iterateNodes() {
+        yield { uid: "a1", name: { ok: true, value: "a1.pdf" }, type: "photo", mediaType: "application/pdf", activeRevision: { uid: "r", thumbnails: [] }, photo: { captureTime: new Date(), tags: [] } };
+      },
+    };
+    expect((await listTrashed(photos))[0].thumb).toBe(false);
+  });
+});
+
+describe("a trashed photo the node records list no thumbnail for", () => {
+  it("is listed as having none, though the node handed out leaves the list out", async () => {
+    const photos = {
+      async *iterateTrashedNodeUids() {
+        yield* ["a1", "a2"];
+      },
+      async *iterateNodes(list: string[]) {
+        for (const uid of list) yield { uid, name: { ok: true, value: `${uid}.jpg` }, type: "photo", mediaType: "image/jpeg", activeRevision: { uid: "r" }, photo: { captureTime: new Date(), tags: [] } };
+      },
+      nodes: {
+        access: {
+          async *iterateNodes(list: string[]) {
+            for (const uid of list) yield { uid, type: "photo", activeRevision: { uid: "r", thumbnails: uid === "a1" ? [{ uid: "t", type: 1 }] : [] } };
+          },
+        },
+      },
+    };
+
+    const listed = await listTrashed(photos);
+
+    expect(Object.fromEntries(listed.map((i) => [i.uid, i.thumb]))).toEqual({ a1: true, a2: false });
+  });
+});
+
+describe("a trashed photo whose thumbnail list the SDK's records no longer give", () => {
+  const photosWith = (access: unknown) => ({
+    async *iterateTrashedNodeUids() {
+      yield* ["a1"];
+    },
+    async *iterateNodes(list: string[]) {
+      for (const uid of list) yield { uid, name: { ok: true, value: `${uid}.jpg` }, type: "photo", mediaType: "image/jpeg", activeRevision: { uid: "r" }, photo: { captureTime: new Date(), tags: [] } };
+    },
+    nodes: { access },
+  });
+
+  it("is listed as not known when the records come in another shape", async () => {
+    const photos = photosWith({
+      async *iterateNodes(list: string[]) {
+        for (const uid of list) yield { uid, type: "photo", revision: { thumbs: [1] } };
+      },
+    });
+
+    const listed = await listTrashed(photos);
+
+    expect(listed.map((i) => [i.uid, i.thumb])).toEqual([["a1", null]]);
+  });
+
+  it("is listed as not known when asking the records fails", async () => {
+    const photos = photosWith({
+      // eslint-disable-next-line require-yield
+      async *iterateNodes() {
+        throw new TypeError("changed");
+      },
+    });
+
+    const listed = await listTrashed(photos);
+
+    expect(listed.map((i) => [i.uid, i.thumb])).toEqual([["a1", null]]);
+  });
+
+  it("is listed as not known when the records cannot be reached", async () => {
+    const listed = await listTrashed(photosWith({ nodes: "changed" }));
+
+    expect(listed.map((i) => [i.uid, i.thumb])).toEqual([["a1", null]]);
+  });
+
+  it("is not asked about again at the next read once the records could not tell", async () => {
+    let asks = 0;
+    const photos = photosWith({
+      async *iterateNodes(list: string[]) {
+        asks++;
+        for (const uid of list) yield { uid, type: "photo" };
+      },
+    });
+    await listTrashed(photos);
+
+    await listTrashed(photos);
+
+    expect(asks).toBe(1);
+  });
+});
+
+describe("a trashed photo kept before its thumbnail list was read", () => {
+  it("gets the list on the next read, without being read whole again", async () => {
+    const d = drive(() => ["a1"]);
+    await listTrashed(d.photos);
+    const withList = {
+      ...d.photos,
+      nodes: {
+        access: {
+          async *iterateNodes(list: string[]) {
+            for (const uid of list) yield { uid, type: "photo", activeRevision: { uid: "r", thumbnails: [] } };
+          },
+        },
+      },
+    };
+
+    const listed = await listTrashed(withList);
+
+    expect(listed[0].thumb).toBe(false);
+    expect(d.asked).toEqual(["a1"]);
   });
 });

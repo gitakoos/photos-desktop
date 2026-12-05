@@ -37,61 +37,63 @@ import { whatsNewSections, type WhatsNewSection } from "./whatsNewCards";
 const bodies = (sections: WhatsNewSection[]) => sections.map((s) => [s.heading, s.cards.map((c) => c.body)]);
 
 describe("the what's new cards", () => {
-  it("show the folder move and File Explorer cards on Windows", () => {
+  it("show the Recycle Bin, video conversion and File Explorer cards on Windows", () => {
     expect(bodies(whatsNewSections("windows"))).toEqual([
       [
         "whatsNew.newHeading",
         [
-          "whatsNew.videoEditorBody", "whatsNew.collageBody", "whatsNew.slideshowBody", "whatsNew.detailsBody",
-          "whatsNew.labelSearchBody", "whatsNew.albumOrderBody", "whatsNew.placeInfoBody", "whatsNew.compressBody",
-          "whatsNew.hidePersonBody", "whatsNew.themesBody", "whatsNew.backupBody", "whatsNew.importBody",
-          "whatsNew.folderBody", "whatsNew.macosBody",
+          "whatsNew.myFilesBody", "whatsNew.computersBody", "whatsNew.shareBody", "whatsNew.editSaveBody",
+          "whatsNew.collageBody", "whatsNew.albumSelectBody", "whatsNew.textSearchBody", "whatsNew.calendarBody",
+          "whatsNew.fileTypesBody", "whatsNew.fullSizeBody", "whatsNew.placeFromFileBody", "whatsNew.previewsBody",
+          "whatsNew.explorerDeleteBody",
         ],
       ],
       [
         "whatsNew.improvedHeading",
         [
-          "whatsNew.signOutBody", "whatsNew.trashBody", "whatsNew.videosBody", "whatsNew.explorerBody",
-          "whatsNew.speedBody", "whatsNew.smallFixesBody",
+          "whatsNew.importsBody", "whatsNew.hiddenBody", "whatsNew.dateChangesBody", "whatsNew.peopleBody",
+          "whatsNew.speedBody", "whatsNew.languagesBody", "whatsNew.smallFixesBody",
         ],
       ],
     ]);
   });
 
-  it("show the file manager and Linux video cards on Linux, without the folder move", () => {
+  it("word the computers and file types cards for Linux, with its own smaller fixes", () => {
     expect(bodies(whatsNewSections("linux"))).toEqual([
       [
         "whatsNew.newHeading",
         [
-          "whatsNew.videoEditorBody", "whatsNew.collageBody", "whatsNew.slideshowBody", "whatsNew.detailsBody",
-          "whatsNew.labelSearchBody", "whatsNew.albumOrderBody", "whatsNew.placeInfoBody", "whatsNew.compressBody",
-          "whatsNew.hidePersonBody", "whatsNew.themesBody", "whatsNew.backupBody", "whatsNew.importBody",
-          "whatsNew.macosBody",
+          "whatsNew.myFilesBody", "whatsNew.computersBodyTrash", "whatsNew.shareBody", "whatsNew.editSaveBody",
+          "whatsNew.collageBody", "whatsNew.albumSelectBody", "whatsNew.textSearchBody", "whatsNew.calendarBody",
+          "whatsNew.fileTypesBodyOther", "whatsNew.fullSizeBody", "whatsNew.placeFromFileBody", "whatsNew.previewsBody",
         ],
       ],
       [
         "whatsNew.improvedHeading",
         [
-          "whatsNew.signOutBody", "whatsNew.trashBody", "whatsNew.videosBodyLinux", "whatsNew.fileManagerBody",
-          "whatsNew.speedBody", "whatsNew.smallFixesBody",
+          "whatsNew.importsBody", "whatsNew.hiddenBody", "whatsNew.dateChangesBody", "whatsNew.peopleBody",
+          "whatsNew.speedBody", "whatsNew.languagesBody", "whatsNew.smallFixesBodyLinux",
         ],
       ],
     ]);
   });
 
-  it("word the collage and videos for a Mac, with no folder, file manager or macOS card", () => {
+  it("word the computers and file types cards for a Mac, with its own smaller fixes", () => {
     expect(bodies(whatsNewSections("mac"))).toEqual([
       [
         "whatsNew.newHeading",
         [
-          "whatsNew.videoEditorBody", "whatsNew.collageBodyMac", "whatsNew.slideshowBody", "whatsNew.detailsBody",
-          "whatsNew.labelSearchBody", "whatsNew.albumOrderBody", "whatsNew.placeInfoBody", "whatsNew.compressBody",
-          "whatsNew.hidePersonBody", "whatsNew.themesBody", "whatsNew.backupBody", "whatsNew.importBody",
+          "whatsNew.myFilesBody", "whatsNew.computersBodyTrash", "whatsNew.shareBody", "whatsNew.editSaveBody",
+          "whatsNew.collageBody", "whatsNew.albumSelectBody", "whatsNew.textSearchBody", "whatsNew.calendarBody",
+          "whatsNew.fileTypesBodyOther", "whatsNew.fullSizeBody", "whatsNew.placeFromFileBody", "whatsNew.previewsBody",
         ],
       ],
       [
         "whatsNew.improvedHeading",
-        ["whatsNew.signOutBody", "whatsNew.trashBody", "whatsNew.videosBodyMac", "whatsNew.speedBody", "whatsNew.smallFixesBody"],
+        [
+          "whatsNew.importsBody", "whatsNew.hiddenBody", "whatsNew.dateChangesBody", "whatsNew.peopleBody",
+          "whatsNew.speedBody", "whatsNew.languagesBody", "whatsNew.smallFixesBodyMac",
+        ],
       ],
     ]);
   });

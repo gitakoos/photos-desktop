@@ -392,36 +392,6 @@
   cursor: default;
 }
 
-/* ---- Picking people: a tick in the corner, shown on hover and kept once picked ---- */
-.lib-check {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  z-index: 2;
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.9);
-  background: rgba(0, 0, 0, 0.25);
-  color: transparent;
-  opacity: 0;
-  transition: opacity 0.12s ease, background 0.12s ease;
-}
-.lib-card:hover .lib-check {
-  opacity: 1;
-}
-.lib-card.selected .lib-check {
-  opacity: 1;
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent);
-}
-.lib-card.selected {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
 
 /* ---- A person's side panel: photos that might be them, and "Find more photos" ---- */
 .lib-findpanel {
@@ -533,18 +503,6 @@
 }
 .lib-findcell:hover::after {
   box-shadow: inset 0 0 0 2px var(--fg-mute);
-}
-.lib-findcell.selected::after {
-  box-shadow: inset 0 0 0 3px var(--accent);
-}
-.lib-findcell:hover .lib-check,
-.lib-findcell.selected .lib-check {
-  opacity: 1;
-}
-.lib-findcell.selected .lib-check {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent);
 }
 .lib-findactions {
   display: flex;

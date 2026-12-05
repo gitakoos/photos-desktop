@@ -62,6 +62,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -77,6 +78,42 @@ const ARCHES = (process.env.PFP_SIDECAR_ARCHES || process.arch)
   .filter(Boolean);
 const RUNTIME = process.env.PFP_SIDECAR_RUNTIME || process.execPath;
 
+/**
+ * The first release of each Node line whose Windows build sets the size of the struct it reads
+ * the Windows version into before every outgoing TCP connection. Older ones leave it unset, and
+ * now and then the leftover value lets the call write past the struct: the process then ends at
+ * once with 0xC0000409 and no message. The sidecar opens such connections all the time. A line
+ * not listed has no fixed release, except the ones after the last listed, which carry the fix.
+ */
+export const FIXED_WINDOWS_RUNTIMES = ["24.16.0", "26.1.0"];
+
+/** Why a runtime of `version` (as `process.version` prints it) must not ship on `platform`, or null when it may. */
+export function runtimeProblem(version, platform) {
+  if (platform !== "win32") return null;
+  const found = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(version).trim());
+  if (!found) return `cannot read the sidecar runtime's version from "${version}"`;
+  const have = found.slice(1, 4).map(Number);
+  const fixed = FIXED_WINDOWS_RUNTIMES.map((v) => v.split(".").map(Number));
+  const lastMajor = fixed[fixed.length - 1][0];
+  const fixedInLine = fixed.find(([major]) => major === have[0]);
+  if (have[0] > lastMajor || (fixedInLine && !isOlder(have, fixedInLine))) return null;
+  return (
+    `node ${version} ends the sidecar with 0xC0000409 now and then on an outgoing connection; ` +
+    `build with Node ${FIXED_WINDOWS_RUNTIMES.join(" or ")} or a later release of that line`
+  );
+}
+
+function isOlder(a, b) {
+  for (let k = 0; k < 3; k++) if (a[k] !== b[k]) return a[k] < b[k];
+  return false;
+}
+
+/** The version of the runtime this build copies, which is not this Node's when PFP_SIDECAR_RUNTIME names another. */
+function runtimeVersion() {
+  if (RUNTIME === process.execPath) return process.version;
+  return execFileSync(RUNTIME, ["-p", "process.version"], { encoding: "utf8" }).trim();
+}
+
 const banner = [
   "import { createRequire as __createRequire } from 'module';",
   "import { fileURLToPath as __fileURLToPath } from 'url';",
@@ -86,79 +123,121 @@ const banner = [
   "const __dirname = __pathDirname(__filename);",
 ].join("\n");
 
-await build({
-  // Resolve imports, and the openpgp alias below, from the sidecar dir rather than the
-  // process working directory, so the bundle builds the same whether it is invoked as
-  // `npm run build` here or as `node sidecar/build.mjs` from the repo root, which is how
-  // the Flatpak build runs it. Without this the alias resolves against the wrong tree
-  // and openpgp is not found.
-  absWorkingDir: here,
-  entryPoints: [join(here, "server.ts")],
-  outfile: join(outDir, "server.mjs"),
-  bundle: true,
-  platform: "node",
-  target: "node22",
-  format: "esm",
-  external: ["sharp", "onnxruntime-node"],
-  alias: { "openpgp/lightweight": "openpgp" },
-  banner: { js: banner },
-  legalComments: "none",
-  logLevel: "warning",
-});
-console.log("bundled  -> build/server.mjs");
+async function main() {
+  if (process.platform === "win32") {
+    const problem = runtimeProblem(runtimeVersion(), process.platform);
+    if (problem) throw new Error(problem);
+  }
 
-// The thread the ONNX models run on (proton/ortSession.ts starts it from beside server.mjs), on its
-// own: it loads only node's modules and the runtime.
-await build({
-  absWorkingDir: here,
-  entryPoints: [join(here, "proton", "ortWorker.ts")],
-  outfile: join(outDir, "ortWorker.mjs"),
-  bundle: true,
-  platform: "node",
-  target: "node22",
-  format: "esm",
-  external: ["onnxruntime-node"],
-  banner: { js: banner },
-  legalComments: "none",
-  logLevel: "warning",
-});
-console.log("bundled  -> build/ortWorker.mjs");
-
-// sharp is the one dependency that cannot be bundled, so stage just it, with
-// its own dependency tree, beside the bundle where Node will resolve it.
-// The exact version the sidecar itself is installed with, so the build ships what was
-// tested and listed in the notices, not whatever 0.35.x is newest on the day.
-const SHARP_VERSION = JSON.parse(readFileSync(join(here, "package.json"), "utf8")).dependencies.sharp;
-writeFileSync(
-  join(outDir, "package.json"),
-  JSON.stringify({ name: "sidecar-dist", private: true, dependencies: { sharp: SHARP_VERSION } }, null, 2),
-);
-if (process.env.PFP_OFFLINE === "1" || ARCHES.length > 1) {
-  // The Flatpak build runs without network, so sharp is copied out of the sidecar's own
-  // installed dependencies instead of being installed a second time. A universal build
-  // takes it from there too: an install here would fetch this machine's architecture only.
-  stageSharpFromDeps();
-} else {
-  // `shell: true` is required on Windows: since Node 20, spawning a `.cmd` such as
-  // npm.cmd without a shell is refused.
-  const npm = spawnSync("npm", ["install", "--omit=dev", "--silent"], {
-    cwd: outDir,
-    stdio: "inherit",
-    shell: true,
+  await build({
+    // Resolve imports, and the openpgp alias below, from the sidecar dir rather than the
+    // process working directory, so the bundle builds the same whether it is invoked as
+    // `npm run build` here or as `node sidecar/build.mjs` from the repo root, which is how
+    // the Flatpak build runs it. Without this the alias resolves against the wrong tree
+    // and openpgp is not found.
+    absWorkingDir: here,
+    entryPoints: [join(here, "server.ts")],
+    outfile: join(outDir, "server.mjs"),
+    bundle: true,
+    platform: "node",
+    target: "node22",
+    format: "esm",
+    external: ["sharp", "onnxruntime-node"],
+    alias: { "openpgp/lightweight": "openpgp" },
+    banner: { js: banner },
+    legalComments: "none",
+    logLevel: "warning",
   });
-  if (npm.status !== 0) throw new Error("installing sharp beside the bundle failed");
-}
-stageOnnxRuntime();
-cleanResourceTree(join(outDir, "node_modules"));
-console.log("staged   -> build/node_modules (sharp, onnxruntime-node)");
+  console.log("bundled  -> build/server.mjs");
 
-// The vocabulary the search tokenizer reads, beside the bundle where it looks for it.
-mkdirSync(join(outDir, "assets"), { recursive: true });
-copyFileSync(
-  join(here, "proton", "assets", "bpe_simple_vocab_16e6.txt.gz"),
-  join(outDir, "assets", "bpe_simple_vocab_16e6.txt.gz"),
-);
-console.log("staged   -> build/assets (search vocabulary)");
+  // The thread the ONNX models run on (proton/ortSession.ts starts it from beside server.mjs), on its
+  // own: it loads only node's modules and the runtime.
+  await build({
+    absWorkingDir: here,
+    entryPoints: [join(here, "proton", "ortWorker.ts")],
+    outfile: join(outDir, "ortWorker.mjs"),
+    bundle: true,
+    platform: "node",
+    target: "node22",
+    format: "esm",
+    external: ["onnxruntime-node"],
+    banner: { js: banner },
+    legalComments: "none",
+    logLevel: "warning",
+  });
+  console.log("bundled  -> build/ortWorker.mjs");
+
+  // sharp is the one dependency that cannot be bundled, so stage just it, with
+  // its own dependency tree, beside the bundle where Node will resolve it.
+  // The exact version the sidecar itself is installed with, so the build ships what was
+  // tested and listed in the notices, not whatever 0.35.x is newest on the day.
+  const SHARP_VERSION = JSON.parse(readFileSync(join(here, "package.json"), "utf8")).dependencies.sharp;
+  writeFileSync(
+    join(outDir, "package.json"),
+    JSON.stringify({ name: "sidecar-dist", private: true, dependencies: { sharp: SHARP_VERSION } }, null, 2),
+  );
+  if (process.env.PFP_OFFLINE === "1" || ARCHES.length > 1) {
+    // The Flatpak build runs without network, so sharp is copied out of the sidecar's own
+    // installed dependencies instead of being installed a second time. A universal build
+    // takes it from there too: an install here would fetch this machine's architecture only.
+    stageSharpFromDeps();
+  } else {
+    // `shell: true` is required on Windows: since Node 20, spawning a `.cmd` such as
+    // npm.cmd without a shell is refused.
+    const npm = spawnSync("npm", ["install", "--omit=dev", "--silent"], {
+      cwd: outDir,
+      stdio: "inherit",
+      shell: true,
+    });
+    if (npm.status !== 0) throw new Error("installing sharp beside the bundle failed");
+  }
+  stageOnnxRuntime();
+  cleanResourceTree(join(outDir, "node_modules"));
+  console.log("staged   -> build/node_modules (sharp, onnxruntime-node)");
+
+  // The vocabulary the search tokenizer reads, beside the bundle where it looks for it.
+  mkdirSync(join(outDir, "assets"), { recursive: true });
+  copyFileSync(
+    join(here, "proton", "assets", "bpe_simple_vocab_16e6.txt.gz"),
+    join(outDir, "assets", "bpe_simple_vocab_16e6.txt.gz"),
+  );
+  console.log("staged   -> build/assets (search vocabulary)");
+
+  // Tauri's externalBin looks for a target-triple suffix and strips it when it
+  // copies the file next to the app executable.
+  const triple = execFileSync("rustc", ["-vV"], { encoding: "utf8" })
+    .split("\n")
+    .find((line) => line.startsWith("host:"))
+    .slice("host:".length)
+    .trim();
+
+  mkdirSync(binDir, { recursive: true });
+  const target = join(binDir, `sidecar-${triple}${process.platform === "win32" ? ".exe" : ""}`);
+  copyFileSync(RUNTIME, target);
+  console.log(`runtime  -> binaries/sidecar-${triple} (${RUNTIME === process.execPath ? `node ${process.version}` : RUNTIME})`);
+
+  // A macOS bundle keeps the runtime in Contents/Resources, where the host looks for it,
+  // not in Contents/MacOS where Tauri puts an externalBin. tauri.macos.conf.json lists this
+  // copy as a resource instead.
+  if (process.platform === "darwin") {
+    const macDir = join(binDir, "macos");
+    mkdirSync(macDir, { recursive: true });
+    copyFileSync(RUNTIME, join(macDir, "sidecar-runtime"));
+    console.log("runtime  -> binaries/macos/sidecar-runtime");
+  }
+}
+
+if (runAsScript()) await main();
+
+/** Whether node was started on this file, rather than a test importing it for `runtimeProblem`. */
+function runAsScript() {
+  if (!process.argv[1]) return false;
+  const canonical = (path) => {
+    const real = realpathSync.native(path);
+    return process.platform === "win32" ? real.toLowerCase() : real;
+  };
+  return canonical(process.argv[1]) === canonical(fileURLToPath(import.meta.url));
+}
 
 /**
  * The ONNX runtime the search's text encoder runs on, copied from the installed packages with
@@ -265,27 +344,4 @@ function cleanResourceTree(dir) {
       cleanResourceTree(p);
     }
   }
-}
-
-// Tauri's externalBin looks for a target-triple suffix and strips it when it
-// copies the file next to the app executable.
-const triple = execFileSync("rustc", ["-vV"], { encoding: "utf8" })
-  .split("\n")
-  .find((line) => line.startsWith("host:"))
-  .slice("host:".length)
-  .trim();
-
-mkdirSync(binDir, { recursive: true });
-const target = join(binDir, `sidecar-${triple}${process.platform === "win32" ? ".exe" : ""}`);
-copyFileSync(RUNTIME, target);
-console.log(`runtime  -> binaries/sidecar-${triple} (${RUNTIME === process.execPath ? `node ${process.version}` : RUNTIME})`);
-
-// A macOS bundle keeps the runtime in Contents/Resources, where the host looks for it,
-// not in Contents/MacOS where Tauri puts an externalBin. tauri.macos.conf.json lists this
-// copy as a resource instead.
-if (process.platform === "darwin") {
-  const macDir = join(binDir, "macos");
-  mkdirSync(macDir, { recursive: true });
-  copyFileSync(RUNTIME, join(macDir, "sidecar-runtime"));
-  console.log("runtime  -> binaries/macos/sidecar-runtime");
 }

@@ -426,6 +426,16 @@ pub fn without_edits(action: Action) -> Action {
     }
 }
 
+/// The photo a delete in `Photos\` takes off this PC alone, with deletes no longer sent to
+/// the trash: the library keeps it. A move into `Trash\` asks for the trash by name and
+/// still goes there, and a delete elsewhere never trashed anything.
+pub fn removed_here_only(change: &Change, action: &Action, deletes_to_trash: bool) -> Option<String> {
+    match (change, action) {
+        (Change::Removed { dir: false, .. }, Action::Trash { photo }) if !deletes_to_trash => Some(photo.clone()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +715,46 @@ mod tests {
             without_edits(Action::IntoAlbum { album: "a".into(), photo: photo(), leaving: Some("b".into()) }),
             Action::IntoAlbum { album: "a".into(), photo: photo(), leaving: None }
         );
+    }
+
+    #[test]
+    fn with_deletes_kept_from_the_trash_a_delete_in_photos_only_leaves_this_pc() {
+        let l = lib();
+        let change = Change::Removed { rel: "Photos\\a.jpg".into(), dir: false };
+        let action = action_for(&change, &l);
+
+        assert_eq!(removed_here_only(&change, &action, false), Some("p-a".to_string()));
+    }
+
+    #[test]
+    fn with_deletes_sent_to_the_trash_a_delete_in_photos_trashes_as_before() {
+        let l = lib();
+        let change = Change::Removed { rel: "Photos\\a.jpg".into(), dir: false };
+        let action = action_for(&change, &l);
+
+        assert_eq!(removed_here_only(&change, &action, true), None);
+        assert_eq!(action, Action::Trash { photo: "p-a".into() });
+    }
+
+    #[test]
+    fn a_move_into_the_trash_folder_still_trashes_with_deletes_kept_from_the_trash() {
+        let l = lib();
+        let change = Change::Moved { from: "Photos\\a.jpg".into(), to: "Trash\\a.jpg".into(), dir: false };
+        let action = action_for(&change, &l);
+
+        assert_eq!(removed_here_only(&change, &action, false), None);
+        assert_eq!(action, Action::Trash { photo: "p-a".into() });
+    }
+
+    #[test]
+    fn deletes_that_never_trashed_are_left_as_they_were() {
+        let l = lib();
+        let favourite = Change::Removed { rel: "Photos\\Favorites\\a.jpg".into(), dir: false };
+        let in_album = Change::Removed { rel: "Albums\\Trip\\b.jpg".into(), dir: false };
+        let album = Change::Removed { rel: "Albums\\Trip".into(), dir: true };
+
+        assert_eq!(removed_here_only(&favourite, &action_for(&favourite, &l), false), None);
+        assert_eq!(removed_here_only(&in_album, &action_for(&in_album, &l), false), None);
+        assert_eq!(removed_here_only(&album, &action_for(&album, &l), false), None);
     }
 }

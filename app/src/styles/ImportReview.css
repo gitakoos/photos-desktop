@@ -27,12 +27,7 @@
 .ir-cell {
   cursor: pointer;
 }
-.ir-cell.kept .g-seldot {
-  opacity: 1;
-  background: var(--accent);
-  border-color: var(--accent);
-}
-.ir-cell.out .g-seldot {
+.ir-cell .g-seldot {
   opacity: 1;
 }
 .ir-cell.out img,

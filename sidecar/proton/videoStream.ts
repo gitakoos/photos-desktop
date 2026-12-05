@@ -75,6 +75,8 @@ export type VideoAnswer = VideoSource | typeof NOT_STREAMABLE | null;
 export type VideoSource = {
   size: number;
   mime: string;
+  /** How long it plays, as Drive records it, when it records it. */
+  durationS?: number;
   /**
    * The bytes from `start` to `end` inclusive, in pieces, until done or `gone` fires.
    * Throws if the video turns out shorter than `size` before `end` is reached.
@@ -526,6 +528,12 @@ export class OpenVideos {
     for (const uid of [...this.open.keys()]) this.drop(uid);
     this.refusals.clear();
     this.stopSweep();
+  }
+
+  /** Closes one video and forgets its refusal, as its content changed here. */
+  forget(uid: string): void {
+    this.drop(uid);
+    this.refusals.delete(uid);
   }
 
   /** How many videos are open (for tests). */

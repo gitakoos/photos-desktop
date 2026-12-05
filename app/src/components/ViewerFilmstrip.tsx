@@ -62,6 +62,18 @@ function windowOf(
   return { first, last };
 }
 
+/**
+ * Where a list scrolled to `scroll` over `viewport` px has to go so row `index` is fully in
+ * view, or null when it already is. It moves only as far as needed, so a reader's own scroll
+ * is kept while the selection stays on screen.
+ */
+export function scrollToShowRow(index: number, scroll: number, viewport: number, row: number): number | null {
+  const top = index * row;
+  if (top < scroll) return top;
+  if (top + row > scroll + viewport) return Math.max(0, top + row - viewport);
+  return null;
+}
+
 /** The element's own size, kept current as the window is resized. */
 function useViewport(ref: React.RefObject<HTMLElement | null>, vertical = false): number {
   const [size, setSize] = useState(0);
@@ -119,7 +131,8 @@ function ViewerThumb({ index, list }: { index: number; list: ViewerList }) {
 
   // No spinner and no broken-image state: an empty tile is the backing colour, and the
   // picture appears over it when it lands.
-  return url ? <img className="lbx-strip-img" src={url} alt="" draggable={false} /> : null;
+  if (url) return <img className="lbx-strip-img" src={url} alt="" draggable={false} />;
+  return item?.icon ? <span className="lbx-strip-icon">{item.icon}</span> : null;
 }
 
 type StripProps = {
@@ -137,8 +150,28 @@ type StripProps = {
  * one departure is that a video tile is marked as one, because this viewer has no
  * scrubber to widen the tile into the way the phone does.
  */
+/** How long the pointer rests on a tile before what it opens is read ahead. */
+export const HOVER_PREFETCH_MS = 200;
+
+/** Hover handlers that call `list.prefetch` once the pointer has rested on a tile. */
+function useHoverPrefetch(list: ViewerList) {
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  return (i: number) =>
+    list.prefetch
+      ? {
+          onMouseEnter: () => {
+            clearTimeout(timer.current);
+            timer.current = setTimeout(() => list.prefetch?.(i), HOVER_PREFETCH_MS);
+          },
+          onMouseLeave: () => clearTimeout(timer.current),
+        }
+      : {};
+}
+
 export function ViewerFilmstrip({ list, onRange }: StripProps) {
   const t = useT();
+  const hover = useHoverPrefetch(list);
   const ref = useRef<HTMLDivElement>(null);
   const viewport = useViewport(ref);
   const scroll = useScrollOffset(ref);
@@ -170,13 +203,13 @@ export function ViewerFilmstrip({ list, onRange }: StripProps) {
         key={i}
         className={`lbx-strip-tile ${i === index ? "cur" : ""}`}
         style={{ left: PAD + i * STEP }}
-        title={item?.name}
         aria-label={item?.name ?? String(i + 1)}
         aria-current={i === index || undefined}
         onClick={(e) => {
           e.stopPropagation();
           list.go(i);
         }}
+        {...hover(i)}
       >
         <ViewerThumb index={i} list={list} />
         {item?.video && (
@@ -229,6 +262,7 @@ type ContentsProps = StripProps & { closing?: boolean; onClose: () => void };
  */
 export function ViewerContents({ list, onRange, closing, onClose }: ContentsProps) {
   const t = useT();
+  const hover = useHoverPrefetch(list);
   const ref = useRef<HTMLDivElement>(null);
   const viewport = useViewport(ref, true);
   const scroll = useScrollOffset(ref, true);
@@ -244,9 +278,21 @@ export function ViewerContents({ list, onRange, closing, onClose }: ContentsProp
   useLayoutEffect(() => {
     const el = ref.current;
     if (el) el.scrollTop = Math.max(0, index * ROW - el.clientHeight / 2 + ROW / 2);
-    // Once, on open: following the selection afterwards would fight the reader's scroll.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Then follows the selection, only when it would leave the view.
+  const opened = useRef(false);
+  useEffect(() => {
+    if (!opened.current) {
+      opened.current = true;
+      return;
+    }
+    const el = ref.current;
+    if (!el) return;
+    const to = scrollToShowRow(index, el.scrollTop, el.clientHeight, ROW);
+    if (to !== null) el.scrollTo({ top: to, behavior: "smooth" });
+  }, [index]);
 
   const rows = [];
   for (let i = first; i <= last; i++) {
@@ -258,6 +304,7 @@ export function ViewerContents({ list, onRange, closing, onClose }: ContentsProp
         style={{ top: i * ROW }}
         aria-current={i === index || undefined}
         onClick={() => list.go(i)}
+        {...hover(i)}
       >
         {/* The badge sits over the picture rather than beside the name, so a row with a
             video in it keeps the same columns as a row without one. */}

@@ -24,7 +24,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useThumbnails } from "../hooks/useThumbnails";
 import { dateProblem, type DateProblem } from "../lib/fixDates";
-import { useLang, useT } from "../lib/i18n";
+import { useLang, useT, useTn } from "../lib/i18n";
 import { NameReader } from "../lib/nameReader";
 import { rpc } from "../lib/rpc";
 import "../styles/FixDates.css";
@@ -77,6 +77,7 @@ export function FixDates({
   onView: (uids: string[], at: string) => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const { lang } = useLang();
   const dateFormat = useMemo(() => new Intl.DateTimeFormat(lang, { year: "numeric", month: "long", day: "numeric" }), [lang]);
   const dateText = (ms: number) => dateFormat.format(ms);
@@ -235,7 +236,7 @@ export function FixDates({
           ))}
           {rows.length > shownCount && (
             <button className="g-chip fd-more" onClick={() => setShownCount((n) => n + PAGE)}>
-              {t("fixDates.more", { count: rows.length - shownCount })}
+              {tn("fixDates.more", rows.length - shownCount)}
             </button>
           )}
         </div>

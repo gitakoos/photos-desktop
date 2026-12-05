@@ -27,9 +27,18 @@ import type { ImportState } from "../hooks/useUploads";
  * number to give. Downloading and unpacking a zip are measured. The steps after it report no count,
  * and a bar left at nothing while they run reads as a program that has stopped.
  */
-export function importFraction(state: Pick<ImportState, "phase" | "done" | "total">): number | null {
+export function importFraction(
+  state: Pick<ImportState, "phase" | "done" | "total" | "direct" | "checked" | "items">,
+): number | null {
+  // Unreviewed, the library check is the last step before the upload, and it counts.
+  if (state.phase === "review" && state.direct && (state.items ?? 0) > 0) return Math.min((state.checked ?? 0) / state.items!, 1);
   if ((state.phase !== "downloading" && state.phase !== "unpacking") || state.total <= 0) return null;
   return Math.min(state.done / state.total, 1);
+}
+
+/** Whether an import waits on the review screen: one whose choices were made before it started never does. */
+export function reviewShown(importing: ImportState | undefined): importing is ImportState {
+  return importing?.phase === "review" && !importing.direct;
 }
 
 /**

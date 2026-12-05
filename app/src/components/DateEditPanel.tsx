@@ -23,7 +23,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { CloseIcon } from "./icons";
 import { rpc } from "../lib/rpc";
-import { useLang, useT } from "../lib/i18n";
+import { useLang, useT, useTn } from "../lib/i18n";
 import { errorText, newCaptureTime, type DateEditInfo, type DateEditMode, type DateEditStatus, type Shift } from "../lib/dateEdit";
 import "../styles/Library.css";
 import "../styles/Settings.css";
@@ -64,6 +64,7 @@ export function DateEditPanel({
   initialMode?: DateEditMode;
 }) {
   const t = useT();
+  const tn = useTn();
   const { lang } = useLang();
   const [info, setInfo] = useState<DateEditInfo[] | null>(null);
   const [error, setError] = useState("");
@@ -171,7 +172,7 @@ export function DateEditPanel({
           {run.errors.length > 0 && (
             <ul className="de-errors">
               {run.errors.slice(-20).map((e, i) => (
-                <li key={`${e.uid}-${i}`}>{errorText(e, t)}</li>
+                <li key={`${e.uid}-${i}`}>{errorText(e, t, tn)}</li>
               ))}
             </ul>
           )}

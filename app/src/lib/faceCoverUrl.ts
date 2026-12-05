@@ -33,7 +33,7 @@ const COVER_STEPS = [128, 192, 256, 320];
  * the box cannot be named in the URL (outside the photo or without area once kept to it),
  * and the caller cuts the grid thumbnail as before.
  */
-export function faceCoverUrl(base: string, uid: string, box: Box, px?: number): string | null {
+export function faceCoverUrl(base: string, uid: string, box: Box, px?: number, version = 0): string | null {
   const share = (n: number) => Math.min(1, Math.max(0, n));
   const [l, t, r, b] = box.map(share);
   if (!(r > l) || !(b > t)) return null;
@@ -42,5 +42,7 @@ export function faceCoverUrl(base: string, uid: string, box: Box, px?: number): 
   // Rounded up to the server's steps: a small circle is cut from the grid thumbnail rather
   // than an HD preview, and circles of nearly the same size share one cut.
   const step = px ? COVER_STEPS.find((s) => px <= s) : undefined;
-  return `${base}${encodeURIComponent(uid)}/f/${text}${step ? `?w=${step}` : ""}`;
+  // `v` only makes the webview ask again once the sidecar has made a picture of the photo.
+  const query = [step ? `w=${step}` : "", version ? `v=${version}` : ""].filter(Boolean).join("&");
+  return `${base}${encodeURIComponent(uid)}/f/${text}${query ? `?${query}` : ""}`;
 }

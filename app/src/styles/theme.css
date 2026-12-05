@@ -35,6 +35,7 @@
 
 :root {
   /* Status colours are invariant across themes, as on Android. */
+  /* Red text and icons (Trash, errors) use --error; --status-error only fills, rings and dots. */
   --status-synced: #30d158;
   --status-pending: #ff9f0a;
   --status-error: #ff453a;

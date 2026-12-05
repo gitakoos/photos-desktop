@@ -37,6 +37,8 @@
   position: absolute;
   inset: 0;
   display: grid;
+  /* A fixed cell: an auto row grows to the picture's own height and cuts off its lower part. */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
 }
 .ss-slide.in {

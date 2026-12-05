@@ -37,26 +37,32 @@ import "../styles/ViewerDetails.css";
 
 /** Which sections the reader folded, kept for the session so the next photo opens the same way. */
 const folded = new Set<string>();
+/** The sections that start folded which the reader opened, kept the same way. */
+const unfolded = new Set<string>();
 
 /** One titled block of the details panel, which folds away under its title. */
 export function DetailsSection({
   id,
   title,
   children,
+  folds = false,
 }: {
   id: string;
   title: string;
   children: ReactNode;
+  /** Starts folded until the reader opens it. */
+  folds?: boolean;
 }) {
-  const [closed, setClosed] = useState(() => folded.has(id));
+  const [closed, setClosed] = useState(() => (folds ? !unfolded.has(id) : folded.has(id)));
   return (
     <section className={`dsec${closed ? " closed" : ""}`}>
       <button
         className="dsec-h"
         aria-expanded={!closed}
         onClick={() => {
-          if (closed) folded.delete(id);
-          else folded.add(id);
+          const remembered = folds ? unfolded : folded;
+          if (closed === folds) remembered.add(id);
+          else remembered.delete(id);
           setClosed(!closed);
         }}
       >
@@ -149,6 +155,44 @@ export function CameraSection({
       )}
     </DetailsSection>
   );
+}
+
+const FILE_PLACE_POLL_MS = 1000;
+const FILE_PLACE_POLL_TRIES = 90;
+
+/** Where the photo's own file says it was taken, read by the same reads that fill the map; null until found. */
+export function useFilePlace(uid: string, ask: boolean): { lat: number; lon: number } | null {
+  const [found, setFound] = useState<{ uid: string; place: { lat: number; lon: number } | null } | null>(null);
+
+  useEffect(() => {
+    if (!ask) return;
+    let live = true;
+    let timer = 0;
+    let tries = 0;
+    const poll = async () => {
+      try {
+        const reply = await rpc<{ state: "working" | "held" } | { state: "done"; place: { lat: number; lon: number } | null }>(
+          "filePlace",
+          { uid },
+        );
+        if (!live || reply.state === "held") return;
+        if (reply.state === "done") {
+          setFound({ uid, place: reply.place });
+          return;
+        }
+      } catch {
+        return;
+      }
+      if (++tries < FILE_PLACE_POLL_TRIES) timer = window.setTimeout(poll, FILE_PLACE_POLL_MS);
+    };
+    void poll();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [uid, ask]);
+
+  return ask && found?.uid === uid ? found.place : null;
 }
 
 const MAP_PREF = "viewer.placeMap";

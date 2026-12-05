@@ -90,6 +90,10 @@ export const PEOPLE_FILE = "people.enc";
  *  takes it. */
 export const SEARCH_DIR = "search";
 
+/** The text read in each photo on this computer (textIndex.ts). The account's own data, so
+ *  `wipeCache` takes it. */
+export const TEXT_DIR = "text";
+
 /** The theme assignments of the library and the embedded theme prompts (themes.ts). The
  *  account's own data, so `wipeCache` takes it. */
 export const THEMES_DIR = "themes";
@@ -123,6 +127,22 @@ export const ACCOUNT_FILE = "account.enc";
 export const PHOTO_EVENTS_FILE = "photo-events.enc";
 /** The photos the face and search scan could not read (scanMisses.ts). The account's own, so `wipeCache` takes it. */
 export const SCAN_MISSES_FILE = "scan-misses.enc";
+/** The folders of My files as last read (myFilesKept.ts). The account's own, so `wipeCache` takes it. */
+export const MY_FILES_FILE = "my-files.enc";
+/** Every name of My files as last read whole (myFilesIndex.ts). The account's own, so `wipeCache` takes it. */
+export const MY_FILES_INDEX_FILE = "my-files-index.enc";
+/** The files and folders of My files kept offline (myFilesOffline.ts); their copies sit with the originals. The account's own, so `wipeCache` takes it. */
+export const MY_FILES_OFFLINE_FILE = "my-files-offline.enc";
+/** The edits of My files made with no network, waiting to upload (myFilesPendingEdits.ts); their bytes sit with the originals. */
+export const MY_FILES_PENDING_FILE = "my-files-pending.enc";
+/** The folders of this computer kept in sync with its folder on Drive (computerSyncStore.ts). The account's own, so `wipeCache` takes it. */
+export const COMPUTER_SYNC_FILE = "computer-sync.enc";
+/** Each synced folder's base, one sealed file per folder (computerSyncState.ts). The account's own, so `wipeCache` takes it. */
+export const COMPUTER_SYNC_STATE_DIR = "computer-sync-state";
+/** The last event of the computers' volume taken in, for the synced folders. The account's own, so `wipeCache` takes it. */
+export const COMPUTER_SYNC_EVENTS_FILE = "computer-sync-events.enc";
+/** The files of My files opened in the viewer, one sealed file per file and revision. */
+export const OPENED_DIR = "opened";
 
 let dataDir: string | null = null;
 let dataKey: Buffer | null = null;
@@ -230,6 +250,7 @@ export function wipeCache(): void {
     discardDir(join(dataDir, DRIVE_COPIES_DIR));
     discardDir(join(dataDir, FACES_DIR));
     discardDir(join(dataDir, SEARCH_DIR));
+    discardDir(join(dataDir, TEXT_DIR));
     discardDir(join(dataDir, THEMES_DIR));
     discardDir(join(dataDir, LABELS_DIR));
     rmSync(join(dataDir, DEVICE_ID_FILE), { force: true });
@@ -243,6 +264,14 @@ export function wipeCache(): void {
     rmSync(join(dataDir, ACCOUNT_FILE), { force: true });
     rmSync(join(dataDir, PHOTO_EVENTS_FILE), { force: true });
     rmSync(join(dataDir, SCAN_MISSES_FILE), { force: true });
+    rmSync(join(dataDir, MY_FILES_FILE), { force: true });
+    rmSync(join(dataDir, MY_FILES_INDEX_FILE), { force: true });
+    rmSync(join(dataDir, MY_FILES_OFFLINE_FILE), { force: true });
+    rmSync(join(dataDir, MY_FILES_PENDING_FILE), { force: true });
+    rmSync(join(dataDir, COMPUTER_SYNC_FILE), { force: true });
+    rmSync(join(dataDir, COMPUTER_SYNC_EVENTS_FILE), { force: true });
+    discardDir(join(dataDir, COMPUTER_SYNC_STATE_DIR));
+    discardDir(join(dataDir, OPENED_DIR));
     // The files set aside as unreadable, and the vaults set aside whole, belong to the account
     // as much as the ones above.
     for (const name of readdirSync(dataDir)) {
@@ -276,6 +305,7 @@ export function setAsideVault(files: string[]): string | null {
     DRIVE_COPIES_DIR,
     FACES_DIR,
     SEARCH_DIR,
+    TEXT_DIR,
     THEMES_DIR,
     LABELS_DIR,
     DEVICE_ID_FILE,
@@ -289,6 +319,13 @@ export function setAsideVault(files: string[]): string | null {
     ACCOUNT_FILE,
     PHOTO_EVENTS_FILE,
     SCAN_MISSES_FILE,
+    MY_FILES_FILE,
+    MY_FILES_INDEX_FILE,
+    MY_FILES_OFFLINE_FILE,
+    MY_FILES_PENDING_FILE,
+    COMPUTER_SYNC_FILE,
+    COMPUTER_SYNC_STATE_DIR,
+    COMPUTER_SYNC_EVENTS_FILE,
     ...files,
   ];
   let present: string[];
@@ -577,17 +614,153 @@ export function thumbPut(uid: string, type: number, data: Buffer): void {
   }
 }
 
+/** Forgets a cached thumbnail of each of `types`; a delete that fails leaves it for the next wipe. */
+export function thumbDelete(uid: string, types: number[]): void {
+  if (!dataDir) return;
+  for (const type of types) {
+    try {
+      rmSync(thumbPath(uid, type), { force: true });
+    } catch {
+      /* the next wipe takes it */
+    }
+  }
+}
+
+/** Previews made here of photos Drive keeps none of, one file per photo and size, in the thumbnails so a wipe takes them. */
+function localPreviewDir(): string {
+  return join(thumbDir(), "local");
+}
+
+function localPreviewPath(uid: string, type: number): string {
+  return join(localPreviewDir(), `${createHash("sha256").update(`local:${uid}:${type}`).digest("hex")}.bin`);
+}
+
+/** Whether a preview made here of `uid` at `type` is kept, of whichever revision. */
+export function localPreviewHas(uid: string, type: number): boolean {
+  if (!isReady()) return false;
+  return existsSync(localPreviewPath(uid, type));
+}
+
+/** The preview of `uid` at `type` made of `revision` (null: whichever is kept); one of another revision is dropped. */
+export function localPreviewGet(uid: string, type: number, revision: string | null): Buffer | null {
+  if (!isReady()) return null;
+  const path = localPreviewPath(uid, type);
+  if (!existsSync(path)) return null;
+  let plain: Buffer;
+  try {
+    plain = unseal(readFileSync(path));
+  } catch {
+    return null; // tampered or written under a previous key
+  }
+  const length = plain.length >= 2 ? plain.readUInt16BE(0) : -1;
+  if (length < 0 || plain.length < 2 + length) return null;
+  const kept = plain.subarray(2, 2 + length).toString("utf8");
+  if (revision !== null && kept !== revision) {
+    try {
+      rmSync(path, { force: true });
+    } catch {
+      /* the next put replaces it */
+    }
+    return null;
+  }
+  return plain.subarray(2 + length);
+}
+
+export function localPreviewPut(uid: string, type: number, revision: string, data: Buffer): void {
+  if (!isReady()) return;
+  try {
+    const tag = Buffer.from(revision, "utf8");
+    if (tag.length > 0xffff) return;
+    const length = Buffer.alloc(2);
+    length.writeUInt16BE(tag.length);
+    mkdirSync(localPreviewDir(), { recursive: true });
+    writeSealedAtomic(localPreviewPath(uid, type), Buffer.concat([length, tag, data]));
+  } catch {
+    /* best-effort, as the thumbnails */
+  }
+}
+
+/** How much the files opened in the viewer may hold on disk; the least recently opened go first. */
+export const OPENED_KEPT_BYTES = 512 * 1024 * 1024;
+
+const openedTag = (part: string) => createHash("sha256").update(`opened:${part}`).digest("hex").slice(0, 32);
+
+function openedDir(): string {
+  if (!dataDir) throw new Error("store not initialised");
+  return join(dataDir, OPENED_DIR);
+}
+
+/** One file per node and revision, named so the node's other revisions can be found without opening them. */
+function openedPath(uid: string, revision: string): string {
+  return join(openedDir(), `${openedTag(uid)}-${openedTag(`${uid}:${revision}`)}.bin`);
+}
+
+let openedLastUse = 0;
+
+/** Marks a kept file as just used; each use is later than the one before, so the order of use is exact. */
+function touchOpened(path: string): void {
+  openedLastUse = Math.max(Date.now(), openedLastUse + 1);
+  const at = new Date(openedLastUse);
+  utimesSync(path, at, at);
+}
+
+/** The bytes of `revision` of a file opened before, or null; a hit counts as a fresh use. */
+export function openedGet(uid: string, revision: string): Buffer | null {
+  if (!isReady()) return null;
+  const path = openedPath(uid, revision);
+  if (!existsSync(path)) return null;
+  try {
+    const plain = unseal(readFileSync(path));
+    touchOpened(path);
+    return plain;
+  } catch {
+    return null; // tampered or written under a previous key
+  }
+}
+
+/** Keeps the bytes of a file opened in the viewer, in place of its older revisions, within `keepBytes`. */
+export function openedPut(uid: string, revision: string, data: Buffer, keepBytes = OPENED_KEPT_BYTES): void {
+  if (!isReady() || data.length + SEAL_OVERHEAD > keepBytes) return;
+  try {
+    const dir = openedDir();
+    mkdirSync(dir, { recursive: true });
+    const path = openedPath(uid, revision);
+    const node = `${openedTag(uid)}-`;
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith(node) && join(dir, name) !== path) rmSync(join(dir, name), { force: true });
+    }
+    writeSealedAtomic(path, data);
+    touchOpened(path);
+    const kept = readdirSync(dir)
+      .filter((name) => name.endsWith(".bin"))
+      .map((name) => {
+        const st = statSync(join(dir, name));
+        return { path: join(dir, name), size: st.size, at: st.mtimeMs };
+      })
+      .sort((a, b) => a.at - b.at);
+    let total = kept.reduce((sum, f) => sum + f.size, 0);
+    for (const f of kept) {
+      if (total <= keepBytes) break;
+      if (f.path === path) continue;
+      rmSync(f.path, { force: true });
+      total -= f.size;
+    }
+  } catch {
+    /* best-effort, as the thumbnails */
+  }
+}
+
 // Per-node metadata, content-addressed and encrypted. Everything here is immutable
 // for the life of a node: a re-upload is a new uid, so the name, media type, the
 // revision's claimed size and a video's length never change. The search index writes
 // name + media type; the Explorer mount adds `size` (the exact cloud claimedSize) so a
 // later startup can place a photo's placeholder without re-fetching and re-decrypting
-// the node. `size` is optional because a search-index write has none — the mount fills
+// the node. `size` is optional because a search-index write has none; the mount fills
 // it in on the one getNode it still does for that photo.
 //
 // `durationMs` is a video's length, in milliseconds, from the same decrypted revision.
 // Present means resolved, and a resolved 0 means the node carries no length to show (an
-// image, or a video uploaded before the attribute existed) — so the grid asks once and
+// image, or a video uploaded before the attribute existed), so the grid asks once and
 // never re-decrypts a node that will not answer. Absent means simply not looked at yet.
 type NodeMetaBlob = {
   name: string;
@@ -625,6 +798,39 @@ export function metaPut(uid: string, meta: NodeMetaBlob): void {
   }
 }
 
+/** Where a photo's own file says it was taken, kept beside its record so a wipe takes it too. */
+function placePath(uid: string): string {
+  const name = createHash("sha256").update(`place:${uid}`).digest("hex");
+  return join(metaDir(), `${name}.bin`);
+}
+
+/** The place read from a photo's file (null inside for none), or null when not read yet. */
+export function placeGet(uid: string): { geo: [number, number] | null } | null {
+  if (!isReady()) return null;
+  const path = placePath(uid);
+  if (!existsSync(path)) return null;
+  try {
+    const geo = (JSON.parse(unseal(readFileSync(path)).toString("utf8")) as { geo?: unknown }).geo;
+    if (geo === null) return { geo: null };
+    if (Array.isArray(geo) && geo.length === 2 && geo.every((n) => typeof n === "number")) {
+      return { geo: [geo[0] as number, geo[1] as number] };
+    }
+    return null;
+  } catch {
+    return null; // tampered or written under a previous key
+  }
+}
+
+export function placePut(uid: string, geo: [number, number] | null): void {
+  if (!isReady()) return;
+  try {
+    mkdirSync(metaDir(), { recursive: true });
+    writeFileSync(placePath(uid), seal(Buffer.from(JSON.stringify({ geo }))));
+  } catch {
+    /* best-effort: the file is read again next time */
+  }
+}
+
 // ---- Originals kept for offline use ----
 //
 // A photo the user marked as available offline keeps its full-resolution original
@@ -642,13 +848,48 @@ const SEAL_OVERHEAD = NONCE_LEN + TAG_LEN;
 const gcmCipher = (key: Buffer, nonce: Buffer) => createCipheriv("aes-256-gcm", key, nonce);
 type GcmCipher = ReturnType<typeof gcmCipher>;
 
+/** Keys of edits made with no network: their blobs are the only copy of the edit, so no sweep or count of kept copies takes them. */
+export const PENDING_KEY_PREFIX = "pending:";
+const PENDING_SUFFIX = ".pend";
+
+const isPendingBlob = (name: string): boolean => name.endsWith(PENDING_SUFFIX) || name.endsWith(`${PENDING_SUFFIX}.part`);
+
 function originalPath(uid: string): string {
   const name = createHash("sha256").update(`orig:${uid}`).digest("hex");
-  return join(originalDir(), `${name}.bin`);
+  return join(originalDir(), `${name}${uid.startsWith(PENDING_KEY_PREFIX) ? PENDING_SUFFIX : ".bin"}`);
 }
 
-/** Whether this photo's original is stored and complete. */
+let pendingKeyOf: ((uid: string) => string | null) | null = null;
+
+/**
+ * Names the blob of an edit waiting to upload for a file, which every read of that file's stored
+ * bytes then gets instead of its kept copy. Writes and deletes always take the uid's own blob.
+ */
+export function setPendingOriginals(lookup: ((uid: string) => string | null) | null): void {
+  pendingKeyOf = lookup;
+}
+
+/** The blob a read of `uid` takes: its waiting edit's when it has one, else its own. */
+function readPath(uid: string): string {
+  if (pendingKeyOf && !uid.startsWith(PENDING_KEY_PREFIX)) {
+    const key = pendingKeyOf(uid);
+    if (key) return originalPath(key);
+  }
+  return originalPath(uid);
+}
+
+/** Whether this photo's original, or a file's waiting edit, is stored and complete. */
 export function originalHas(uid: string): boolean {
+  if (!isReady()) return false;
+  try {
+    return existsSync(readPath(uid));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the uid's own blob is stored, whatever edit waits for it. */
+export function originalOwnHas(uid: string): boolean {
   if (!isReady()) return false;
   try {
     return existsSync(originalPath(uid));
@@ -660,7 +901,7 @@ export function originalHas(uid: string): boolean {
 /** The stored original's plaintext bytes, or null on a miss / unreadable entry. */
 export function originalGet(uid: string): Buffer | null {
   if (!isReady()) return null;
-  const path = originalPath(uid);
+  const path = readPath(uid);
   if (!existsSync(path)) return null;
   try {
     return unseal(readFileSync(path));
@@ -680,7 +921,7 @@ export function originalGet(uid: string): Buffer | null {
 export function originalSize(uid: string): number | null {
   if (!isReady()) return null;
   try {
-    const size = statSync(originalPath(uid)).size;
+    const size = statSync(readPath(uid)).size;
     return size > SEAL_OVERHEAD ? size - SEAL_OVERHEAD : null;
   } catch {
     return null; // absent, or unreadable
@@ -742,7 +983,7 @@ export async function decryptOriginalTo(
   cancelled?: () => boolean,
 ): Promise<number> {
   if (!dataKey) throw new Error("store not initialised");
-  const src = originalPath(uid);
+  const src = readPath(uid);
   const total = statSync(src).size;
   if (total <= SEAL_OVERHEAD) throw new Error("blob truncated");
 
@@ -797,6 +1038,41 @@ export async function decryptOriginalTo(
 }
 
 /**
+ * One stored original's plaintext, a chunk at a time, as `decryptOriginalTo` reads it. GCM proves
+ * the blob only at its end, so a reader that keeps what it got must wait for the last chunk: a
+ * blob that fails the check throws there.
+ */
+export async function* originalStream(uid: string, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+  if (!dataKey) throw new Error("store not initialised");
+  const src = readPath(uid);
+  const total = statSync(src).size;
+  if (total <= SEAL_OVERHEAD) throw new Error("blob truncated");
+  const nonce = Buffer.alloc(NONCE_LEN);
+  const tag = Buffer.alloc(TAG_LEN);
+  const fd = openSync(src, "r");
+  try {
+    readSync(fd, nonce, 0, NONCE_LEN, 0);
+    readSync(fd, tag, 0, TAG_LEN, total - TAG_LEN);
+  } finally {
+    closeSync(fd);
+  }
+  const d = createDecipheriv("aes-256-gcm", dataKey, nonce);
+  d.setAuthTag(tag);
+  const input = createReadStream(src, { start: NONCE_LEN, end: total - TAG_LEN - 1 });
+  try {
+    for await (const chunk of input) {
+      if (signal?.aborted) throw new Error("CANCELLED");
+      const plain = d.update(chunk as Buffer);
+      if (plain.length) yield plain;
+    }
+    const tail = d.final();
+    if (tail.length) yield tail;
+  } finally {
+    input.destroy();
+  }
+}
+
+/**
  * Drop every stored original, whatever any list says is pinned, and answer how many
  * were reclaimed. A `.part` from an interrupted transfer goes with them.
  *
@@ -810,6 +1086,7 @@ export function originalDeleteAll(): number {
   let removed = 0;
   try {
     for (const name of readdirSync(originalDir())) {
+      if (isPendingBlob(name)) continue;
       try {
         rmSync(join(originalDir(), name), { force: true });
         if (name.endsWith(".bin")) removed++;

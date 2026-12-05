@@ -26,8 +26,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { setLightboxOpen } from "../lib/lightboxSignal";
 import { formatBytes } from "../lib/format";
 import { MIN_SCALE, PhotoViewer, ZOOM_STEP, type ZoomApi, type ZoomState } from "./PhotoViewer";
+import { TooltipLayer } from "./Tooltip";
+import { DOC_ZOOM_MAX, DOC_ZOOM_MIN, docZoomKey, docZoomStep, type DocZoom } from "../lib/docZoom";
 import { ViewerContents, ViewerFilmstrip } from "./ViewerFilmstrip";
-import { VideoControls } from "./VideoControls";
+import { VideoControls, type VideoTimeline } from "./VideoControls";
+import { playsWithoutPicture } from "../lib/videoPlayback";
+import { useVideoZoom } from "../hooks/useVideoZoom";
 import { WindowButtons } from "./Titlebar";
 import { ContextMenu, type MenuAction } from "./ContextMenu";
 import {
@@ -51,9 +55,11 @@ import "../styles/Lightbox.css";
 export type ViewerStage =
   | { kind: "image"; src?: string; loading?: boolean }
   /** `url` null means the video cannot play yet, and `note` says why. */
-  | { kind: "video"; url: string | null; poster?: string; note?: string | null; startAt?: number }
-  /** Nothing to draw, only something to say: the file would not open at all. */
-  | { kind: "message"; text: string; detail?: string };
+  | { kind: "video"; url: string | null; poster?: string; note?: string | null; startAt?: number; timeline?: VideoTimeline }
+  /** Nothing to draw, only something to say: the file would not open at all. `action` is a way on, such as a download. */
+  | { kind: "message"; text: string; detail?: string; action?: ReactNode; icon?: ReactNode }
+  /** A document drawn by the caller (a PDF, a text): it scrolls in the stage; with `zoom`, the shell draws its zoom control and keys. */
+  | { kind: "document"; node: ReactNode; zoom?: DocZoom };
 
 /** One neighbour, as little of it as the strip and the contents list need. */
 export type ViewerItem = {
@@ -63,6 +69,8 @@ export type ViewerItem = {
   /** Bytes, or null when the source knows there is no answer rather than none yet. */
   size?: number | null;
   video?: boolean;
+  /** Shown in the strip while there is no picture, and for an item that has none, such as a document. */
+  icon?: ReactNode;
 };
 
 /**
@@ -85,6 +93,8 @@ export type ViewerList = {
    */
   thumb: (key: string, cb: (url: string | null) => void) => () => void;
   go: (i: number) => void;
+  /** A tile rested on a moment: what opening it reads may be read ahead, within the viewer's own limits. */
+  prefetch?: (i: number) => void;
 };
 
 type Props = {
@@ -101,6 +111,8 @@ type Props = {
   stage: ViewerStage;
   /** The caller's own named actions along the bar. */
   toolbar?: ReactNode;
+  /** While the file is being edited: the editor's own bar in place of the viewer's, as the photo editor lays it out. */
+  editBar?: { start: ReactNode; end: ReactNode };
   /** Extra entries for the bar's overflow menu, below the built-in Details and Contents. */
   menuItems?: MenuAction[];
   /**
@@ -142,8 +154,10 @@ type Props = {
   onRename?: (name: string) => void | Promise<void>;
   /** Keys this shell did not claim, for the caller's own shortcuts. */
   onKey?: (e: KeyboardEvent) => void;
-  /** The video would not play; `at` is where it had got to (seconds). */
-  onVideoError?: (at: number) => void;
+  /** The video would not play; `at` is where it had got to (seconds), `code` the player's MediaError code (0 for none). */
+  onVideoError?: (at: number, code: number) => void;
+  /** The video plays with no picture; given, it is called in place of `onVideoPlaying`. */
+  onVideoNoPicture?: () => void;
   /** The video is playing. */
   onVideoPlaying?: () => void;
   /** Right-click on the stage, so the caller can raise a context menu. Called with the
@@ -213,6 +227,7 @@ export function ViewerShell({
   fileSize,
   stage,
   toolbar,
+  editBar,
   menuItems,
   details,
   detailsExtra,
@@ -229,6 +244,7 @@ export function ViewerShell({
   onRename,
   onKey,
   onVideoError,
+  onVideoNoPicture,
   onVideoPlaying,
   onContextMenu,
   textSource,
@@ -273,6 +289,12 @@ export function ViewerShell({
   const zoomApi = useRef<ZoomApi | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const onZoom = useCallback((z: ZoomState) => setZoom(z), []);
+  const videoZoom = useVideoZoom({
+    video: stage.kind === "video" ? videoEl : null,
+    resetKey: itemKey,
+    apiRef: zoomApi,
+    onZoom,
+  });
 
   function toggleStrip() {
     setStripOn((on) => {
@@ -328,12 +350,40 @@ export function ViewerShell({
     setRenaming(false);
   }, [itemKey]);
 
+  const shellRef = useRef<HTMLDivElement>(null);
+
+  // Ctrl and the wheel, or a pinch on a touchpad (sent as a wheel with Ctrl), zoom a document.
+  const docRef = useRef<HTMLDivElement>(null);
+  const docZoomNow = useRef<DocZoom | undefined>(undefined);
+  docZoomNow.current = stage.kind === "document" ? stage.zoom : undefined;
+  const hasDoc = stage.kind === "document";
+  useEffect(() => {
+    const el = docRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      const zoom = docZoomNow.current;
+      if (!zoom || !e.ctrlKey) return;
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0025));
+      zoom.set(Math.min(DOC_ZOOM_MAX, Math.max(DOC_ZOOM_MIN, Math.round(zoom.scale * factor * 1000) / 1000)));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [hasDoc, itemKey]);
+
   // No dependency list: every handler below closes over the current props, and
   // re-binding each render is what keeps them from going stale.
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (renaming) {
         if (e.key === "Escape") setRenaming(false);
+        return;
+      }
+      const docZoom = stage.kind === "document" ? stage.zoom : undefined;
+      const zoomKey = docZoom ? docZoomKey(e) : null;
+      if (docZoom && zoomKey !== null) {
+        e.preventDefault();
+        docZoom.set(zoomKey === 0 ? 1 : docZoomStep(docZoom.scale, zoomKey));
         return;
       }
       // Typing in a field of the details panel (a person's name) is not a shortcut.
@@ -349,6 +399,12 @@ export function ViewerShell({
         else onClose();
       } else if (e.key === "ArrowRight" && hasNext) onNext?.();
       else if (e.key === "ArrowLeft" && hasPrev) onPrev?.();
+      else if (showContents && list && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        // With the contents list open, up and down walk the list as left and right walk the strip.
+        e.preventDefault();
+        if (e.key === "ArrowDown" && hasNext) onNext?.();
+        else if (e.key === "ArrowUp" && hasPrev) onPrev?.();
+      }
       else if (e.key.toLowerCase() === "i" && details) toggleDetails();
       else if (e.key.toLowerCase() === "l" && list) toggleContents();
       else if (e.key === "F11") {
@@ -377,6 +433,7 @@ export function ViewerShell({
 
   const strip = list && list.count > 1 && stripOn;
   const isImage = stage.kind === "image";
+  const zoomable = isImage || (stage.kind === "video" && !!stage.url);
   const percent = Math.round(zoom.fitRatio * zoom.scale * 100);
   // The slider runs on a log scale from the fit to the furthest zoom, so each stretch of it
   // zooms by the same factor.
@@ -391,7 +448,7 @@ export function ViewerShell({
           {
             key: "contents",
             label: t("viewer.contents"),
-            icon: <ListIcon size={14} />,
+            icon: <ListIcon />,
             onSelect: () => toggleContents(),
           },
         ]
@@ -401,6 +458,7 @@ export function ViewerShell({
 
   return (
     <div
+      ref={shellRef}
       className={`lbx${ownsWindow ? " owns-window" : ""}${strip ? " with-strip" : ""}${fullscreen ? " fullscreen" : ""}${
         aside || (showDetails && details) || (showContents && list) ? " with-aside" : ""
       }`}
@@ -410,6 +468,15 @@ export function ViewerShell({
       {/* The attribute has to sit on whatever the pointer actually lands on, which
           is why the bar carries it and the controls on it do not: a button is its
           own target, so it stays a button rather than a handful of the window. */}
+      {editBar ? (
+        <div className="lbx-bar lbx-editbar" data-tauri-drag-region={ownsWindow || undefined} onClick={(e) => e.stopPropagation()}>
+          {editBar.start}
+          <div className="ed-topbar-right">
+            {editBar.end}
+            {ownsWindow && <WindowButtons />}
+          </div>
+        </div>
+      ) : (
       <div
         className="lbx-bar"
         data-tauri-drag-region={ownsWindow || undefined}
@@ -498,10 +565,12 @@ export function ViewerShell({
           )}
         </div>
       </div>
+      )}
 
       {error && (
-        <div className="lbx-error" onClick={(e) => e.stopPropagation()}>
-          {error}
+        <div className="lbx-error" role="alert" onClick={(e) => e.stopPropagation()}>
+          <InfoIcon size={15} />
+          <span>{error}</span>
         </div>
       )}
 
@@ -512,8 +581,7 @@ export function ViewerShell({
           onContextMenu &&
           ((e) => {
             e.preventDefault();
-            // Stop it here so the shell's document listener does not also answer this
-            // right-click with its own (Reload / More soon) menu behind the viewer.
+            // Stop it here so the page behind the viewer does not also answer this right-click.
             e.stopPropagation();
             onContextMenu(e);
           })
@@ -552,7 +620,8 @@ export function ViewerShell({
                   each bring back. The video is decrypted, so it must not reach the disk. */}
               <video
                 key={stage.url}
-                className="lbx-video"
+                className={`lbx-video${videoZoom.zoomed ? " zoomed" : ""}${videoZoom.panning ? " panning" : ""}`}
+                style={videoZoom.style}
                 ref={setVideoEl}
                 src={stage.url}
                 poster={stage.poster}
@@ -571,7 +640,7 @@ export function ViewerShell({
                   } catch {
                     /* the log line is no reason not to retry */
                   }
-                  onVideoError?.(e.currentTarget.currentTime || 0);
+                  onVideoError?.(e.currentTarget.currentTime || 0, e.currentTarget.error?.code ?? 0);
                 }}
                 // When it began waiting for data, for the log line: a wait the player gave
                 // up on reads differently from a failure at once.
@@ -583,10 +652,11 @@ export function ViewerShell({
                 }}
                 onPlaying={(e) => {
                   delete e.currentTarget.dataset.waiting;
-                  onVideoPlaying?.();
+                  if (onVideoNoPicture && playsWithoutPicture(e.currentTarget)) onVideoNoPicture();
+                  else onVideoPlaying?.();
                 }}
               />
-              <VideoControls video={videoEl} />
+              <VideoControls video={videoEl} timeline={stage.timeline} />
             </>
           ) : (
             <div className="lbx-video-fallback" onClick={(e) => e.stopPropagation()}>
@@ -596,8 +666,14 @@ export function ViewerShell({
           )
         ) : stage.kind === "message" ? (
           <div className="lbx-stage-msg" onClick={(e) => e.stopPropagation()}>
+            {stage.icon}
             <p className="lbx-stage-msg-text">{stage.text}</p>
             {stage.detail && <p className="lbx-stage-msg-detail">{stage.detail}</p>}
+            {stage.action}
+          </div>
+        ) : stage.kind === "document" ? (
+          <div className="lbx-doc" ref={docRef} onClick={(e) => e.stopPropagation()}>
+            {stage.node}
           </div>
         ) : (
           <PhotoViewer
@@ -651,7 +727,8 @@ export function ViewerShell({
         </div>
         <div className="lbx-status-center" />
         <div className="lbx-status-right">
-          {isImage && (
+          {stage.kind === "document" && stage.zoom && <DocZoomControl zoom={stage.zoom} />}
+          {zoomable && (
             <>
               <button
                 className="lbx-ibtn small"
@@ -710,6 +787,8 @@ export function ViewerShell({
           </button>
         </div>
       </div>
+
+      <TooltipLayer within={shellRef} />
 
       {(showContents || leaving === "contents") && list && (
         <ViewerContents
@@ -781,4 +860,34 @@ function writeStripPref(on: boolean): void {
   } catch {
     /* the choice lasts this session only */
   }
+}
+
+/** The zoom of a document, as the photo viewer's: out, the percentage (back to 100%), in. */
+function DocZoomControl({ zoom }: { zoom: DocZoom }) {
+  const t = useT();
+  return (
+    <>
+      <button className="lbx-zoom-val" onClick={() => zoom.set(1)} title={t("viewer.fit")}>
+        {Math.round(zoom.scale * 100)}%
+      </button>
+      <button
+        className="lbx-ibtn small"
+        disabled={zoom.scale <= DOC_ZOOM_MIN}
+        onClick={() => zoom.set(docZoomStep(zoom.scale, -1))}
+        title={`${t("viewer.zoomOut")} (Ctrl+-)`}
+        aria-label={t("viewer.zoomOut")}
+      >
+        <ZoomOutIcon size={17} />
+      </button>
+      <button
+        className="lbx-ibtn small"
+        disabled={zoom.scale >= DOC_ZOOM_MAX}
+        onClick={() => zoom.set(docZoomStep(zoom.scale, 1))}
+        title={`${t("viewer.zoomIn")} (Ctrl++)`}
+        aria-label={t("viewer.zoomIn")}
+      >
+        <ZoomInIcon size={17} />
+      </button>
+    </>
+  );
 }

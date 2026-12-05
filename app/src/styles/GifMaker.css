@@ -93,9 +93,33 @@
   opacity: 0;
   pointer-events: none;
 }
+.gm-frame {
+  position: relative;
+  display: flex;
+}
 .gm-canvas {
   border-radius: 12px;
   background: #000;
+}
+.gm-reset {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 12px;
+  background: var(--pill-bg);
+  border: 0.5px solid var(--border);
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.gm-reset:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 .gm-canvas.movable {
   cursor: grab;

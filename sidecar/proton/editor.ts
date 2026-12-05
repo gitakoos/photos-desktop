@@ -28,10 +28,10 @@
 // in device pixels. `saveCloudEdit` uploads the edited image as a NEW node on the
 // timeline, carrying the source's date, place and camera.
 //
-// The edit is always a new photo, never an overwrite: Drive has no in-place revision for
-// a photo (the server refuses it), and a copy is what the Android app and the local-file
-// editor both do. The upload reuses the tested engine's metadata shaping (`mediaAttributes`)
-// and rides the SDK's own uploader, exactly as the drop-upload path does.
+// The edit always goes up as a new node: Drive has no in-place revision for a photo (the
+// server refuses it), so replacing the original is the copy taking its place (`editSave.ts`).
+// The upload reuses the tested engine's metadata shaping (`mediaAttributes`) and rides the
+// SDK's own uploader, exactly as the drop-upload path does.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { createHash } from "node:crypto";
@@ -40,13 +40,14 @@ import { WritableStream } from "node:stream/web";
 
 import sharp from "sharp";
 
-import { activeRevisionOf, toMillis } from "./nodes.ts";
+import { encodeWithExif } from "./editExif.ts";
+import { ffmpegStillExtension, heifJpeg } from "./heif.ts";
+import { FILE_TYPES, RAW_EXTENSIONS } from "./fileTypes.ts";
+import { activeRevisionOf, nodeName, toMillis } from "./nodes.ts";
 import { mediaAttributes, thumbnailPair } from "./upload.ts";
 import { openDownloader } from "./downloadSlots.ts";
 import { untilIdle } from "./stallGuard.ts";
-
-/** The longest edge the editor works at, matching the local-file editor's working cap. */
-const EDIT_MAX_EDGE = 4096;
+import { uprightJpeg } from "./uprightJpeg.ts";
 
 /**
  * What the editor needs to open a cloud photo: the pixels as a same-origin data URL, the
@@ -74,11 +75,63 @@ export type CloudEditMeta = {
   longitude: number | null;
 };
 
+/** What an edit of one photo takes over from it beyond `CloudEditMeta`: a name of its own, tags, the original's EXIF, its format. */
+export type EditCarry = { name?: string; tags?: number[]; exif?: Buffer | null; format?: "jpeg" | "png" | "webp" };
+
+const FORMAT_TYPES = { jpeg: "image/jpeg", png: "image/png", webp: "image/webp" } as const;
+
 /**
- * Media types sharp has no decoder for, so a cloud photo of this kind cannot be edited
- * here. The frontend gates the Edit button on the same rule; this is the backstop.
+ * Media types nothing here decodes, the camera RAW stills, so a cloud photo of this kind cannot be
+ * edited. The frontend gates the Edit button on the same rule; this is the backstop. A HEIC, HEIF,
+ * JPEG XL or BMP goes through the app's ffmpeg first.
  */
-const CANNOT_DECODE = new Set(["image/heic", "image/heif", "image/x-adobe-dng"]);
+const CANNOT_DECODE = new Set([
+  "image/dng",
+  ...FILE_TYPES.filter(([ext]) => RAW_EXTENSIONS.has(ext)).map(([, mime]) => mime),
+]);
+
+/** The formats the webview decodes itself, by sharp's name for each, with the media type it is served as. */
+const WEBVIEW_DECODES = new Map([
+  ["jpeg", "image/jpeg"],
+  ["png", "image/png"],
+  ["webp", "image/webp"],
+]);
+
+/** Most pixels the editor opens a photo at, the phone's cap: a 108 MP photo opens whole, a larger one shrinks. */
+const EDITOR_MAX_PIXELS = 128_000_000;
+
+/** The long edge that brings a `width` x `height` photo within `maxPixels`, or undefined when it fits. */
+export function pixelCapEdge(width: number, height: number, maxPixels = EDITOR_MAX_PIXELS): number | undefined {
+  const pixels = width * height;
+  if (pixels <= maxPixels) return undefined;
+  return Math.floor(Math.max(width, height) * Math.sqrt(maxPixels / pixels));
+}
+
+/** The pixels the editor opens: an encoded image, its media type, and the size it decodes to. */
+export type EditorPixels = { bytes: Buffer; mediaType: string; width: number; height: number };
+
+/**
+ * The pixels the editor opens for a photo's `bytes`: upright (EXIF orientation baked in) at the photo's
+ * own size within `EDITOR_MAX_PIXELS`, or within `maxPixels` and no larger than `maxEdge` on its long side when
+ * those are given. An
+ * upright JPEG, PNG or WebP at its own size goes over as it is, with no lossy re-encode. Throws
+ * `UNSUPPORTED` when sharp cannot read it.
+ */
+export async function editorPixels(bytes: Buffer, maxEdge?: number, maxPixels?: number): Promise<EditorPixels> {
+  try {
+    const meta = await sharp(bytes, { failOn: "none" }).metadata();
+    const cap = pixelCapEdge(meta.width ?? 0, meta.height ?? 0, Math.min(maxPixels ?? EDITOR_MAX_PIXELS, EDITOR_MAX_PIXELS));
+    const edge = cap === undefined ? maxEdge : Math.min(cap, maxEdge ?? cap);
+    const asIs = WEBVIEW_DECODES.get(meta.format ?? "");
+    if (asIs && edge === undefined && (meta.orientation ?? 1) === 1 && meta.width && meta.height) {
+      return { bytes, mediaType: asIs, width: meta.width, height: meta.height };
+    }
+    const { data, info } = await uprightJpeg(bytes, 95, edge);
+    return { bytes: data, mediaType: "image/jpeg", width: info.width, height: info.height };
+  } catch {
+    throw new Error("UNSUPPORTED");
+  }
+}
 
 function activeRevision(node: any): any {
   return activeRevisionOf(node);
@@ -114,7 +167,8 @@ export function editedName(sourceName: string, when: Date): string {
   return `${stem}_edit_${nameStamp(when)}.jpg`;
 }
 
-function nameStamp(when: Date): string {
+/** `when` as an edit's name carries it: `YYYYMMDD_HHMMSS`, local time. */
+export function nameStamp(when: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return (
     `${when.getFullYear()}${pad(when.getMonth() + 1)}${pad(when.getDate())}` +
@@ -167,43 +221,52 @@ export async function downloadToBuffer(photos: any, uid: string, idleMs?: number
 }
 
 /**
- * A same-origin copy of a cloud photo's pixels for the editor: upright (EXIF orientation
- * baked in), capped to `EDIT_MAX_EDGE`, and served as a data: URL so the editor's canvas
- * can read it back. Throws `UNSUPPORTED` for a format sharp cannot decode.
+ * A same-origin copy of a cloud photo's pixels for the editor (`editorPixels`), served as a
+ * data: URL so the editor's canvas can read it back. Full size unless `maxEdge` or `maxPixels` caps it.
+ * Throws `UNSUPPORTED` for a format neither sharp nor, for a HEIC, the app's ffmpeg can decode.
  */
-export async function cloudEditorSource(photos: any, uid: string): Promise<CloudEditorSource> {
+export async function cloudEditorSource(
+  photos: any,
+  uid: string,
+  maxEdge?: number,
+  maxPixels?: number,
+  onOriginal?: (original: Buffer, node: any) => void,
+): Promise<CloudEditorSource> {
   const node = await photos.getNode(uid);
   const mediaType = String(node?.mediaType ?? "").toLowerCase().split(";")[0].trim();
   if (CANNOT_DECODE.has(mediaType)) throw new Error("UNSUPPORTED");
 
-  const bytes = await downloadToBuffer(photos, uid);
-  let out: Buffer;
-  let width = 0;
-  let height = 0;
-  try {
-    const image = sharp(bytes, { failOn: "none" }).rotate(); // bake in EXIF orientation
-    out = await image
-      .resize(EDIT_MAX_EDGE, EDIT_MAX_EDGE, { fit: "inside", withoutEnlargement: true })
-      .jpeg({ quality: 95 })
-      .toBuffer();
-    const meta = await sharp(out).metadata();
-    width = meta.width ?? 0;
-    height = meta.height ?? 0;
-  } catch {
-    throw new Error("UNSUPPORTED");
-  }
-
+  const original = await downloadToBuffer(photos, uid);
+  onOriginal?.(original, node);
   const extra = activeRevision(node)?.claimedAdditionalMetadata ?? null;
   const { latitude, longitude } = locationOf(extra);
   return {
-    dataUrl: `data:image/jpeg;base64,${out.toString("base64")}`,
-    width,
-    height,
+    ...(await editorPicture(original, mediaType, nodeName(node), maxEdge, maxPixels)),
     captureTime: node?.photo?.captureTime ? toMillis(node.photo.captureTime) : null,
     camera: cameraOf(extra),
     latitude,
     longitude,
   };
+}
+
+/** A photo's own bytes as the editor opens them, for one this computer holds; nothing is known of its date or place. */
+export async function editorSourceOfBytes(
+  original: Buffer,
+  mediaType: string,
+  name: string,
+  maxEdge?: number,
+  maxPixels?: number,
+): Promise<CloudEditorSource> {
+  const type = mediaType.toLowerCase().split(";")[0].trim();
+  if (CANNOT_DECODE.has(type)) throw new Error("UNSUPPORTED");
+  return { ...(await editorPicture(original, type, name, maxEdge, maxPixels)), captureTime: null, camera: null, latitude: null, longitude: null };
+}
+
+async function editorPicture(original: Buffer, mediaType: string, name: string, maxEdge?: number, maxPixels?: number) {
+  const stillExt = ffmpegStillExtension(mediaType, name);
+  const decodable = stillExt ? await heifJpeg(original, undefined, undefined, stillExt) : original;
+  const pixels = await editorPixels(decodable, maxEdge, maxPixels);
+  return { dataUrl: `data:${pixels.mediaType};base64,${pixels.bytes.toString("base64")}`, width: pixels.width, height: pixels.height };
 }
 
 /**
@@ -255,7 +318,7 @@ export async function addCopyToAlbum(add: AlbumAdd, albumUid: string, uid: strin
 
 /**
  * Save an edited cloud photo as a NEW node on the timeline, carrying the source's date,
- * place and camera. The original is never touched. Returns the new node's uid.
+ * place and camera, and what `carry` names. The original is not touched here. Returns the new node's uid.
  *
  * `jpegBase64` is the editor's canvas output (already quality ~0.92 and upright). Its
  * capture time is set to the source's, so it sorts next to the original rather than
@@ -265,25 +328,28 @@ export async function saveCloudEdit(
   photos: any,
   jpegBase64: string,
   meta: CloudEditMeta,
+  carry: EditCarry = {},
 ): Promise<{ uid: string }> {
-  const jpeg = Buffer.from(jpegBase64, "base64");
-  if (jpeg.byteLength === 0) throw new Error("empty image");
+  const canvas = Buffer.from(jpegBase64, "base64");
+  if (canvas.byteLength === 0) throw new Error("empty image");
+  const format = carry.format ?? "jpeg";
+  const jpeg = await encodeWithExif(canvas, format, carry.exif ?? null);
 
   const sha1 = createHash("sha1").update(jpeg).digest("hex");
   const captureTime = meta.captureTime ? new Date(meta.captureTime) : new Date();
-  const name = savedEditName(meta, new Date());
+  const name = carry.name ?? savedEditName(meta, new Date());
   const dims = await sharp(jpeg).metadata().catch(() => null);
   const thumbnails = await editThumbnails(jpeg);
 
   const uploader = await photos.getFileUploader(
     name,
     {
-      mediaType: "image/jpeg",
+      mediaType: FORMAT_TYPES[format],
       expectedSize: jpeg.byteLength,
       expectedSha1: sha1,
       modificationTime: new Date(),
       captureTime,
-      tags: [],
+      tags: carry.tags ?? [],
       additionalMetadata: mediaAttributes({
         width: dims?.width,
         height: dims?.height,

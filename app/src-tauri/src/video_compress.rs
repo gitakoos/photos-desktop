@@ -82,6 +82,7 @@ pub(crate) fn dispatch(app: &AppHandle, generation: u64, method: &str, call_id: 
             "videoProbe" => probe(params.get("path").and_then(Value::as_str).unwrap_or("")),
             "videoTranscode" => transcode(&params, &cancel, &progress).map(|_| Value::Null),
             "powerState" => Ok(crate::keep_all::power_state()),
+            "recyclePath" => recycle_path(params.get("path").and_then(Value::as_str).unwrap_or("")),
             #[cfg(target_os = "linux")]
             "keepDropOriginal" => {
                 crate::files_drive::keep_original(params.get("path").and_then(Value::as_str).unwrap_or(""))
@@ -95,6 +96,25 @@ pub(crate) fn dispatch(app: &AppHandle, generation: u64, method: &str, call_id: 
         };
         post(&app, generation, &line);
     });
+}
+
+/// A file or folder of a synced folder, gone on Drive, sent to the Recycle Bin or the desktop's
+/// trash; never deleted for good. Refuses anything but a full path below a disk's top.
+fn recycle_path(path: &str) -> Result<Value, String> {
+    let path = std::path::Path::new(path);
+    if !recyclable(path) {
+        return Err("not a path that can be recycled".into());
+    }
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(Value::Null);
+    }
+    crate::local_file::recycle(path).map(|_| Value::Null)
+}
+
+fn recyclable(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && path.parent().is_some_and(|p| p.parent().is_some())
+        && !path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
 }
 
 /// One line to the sidecar of `generation`, if it is still the one running.
@@ -246,11 +266,10 @@ pub(crate) fn run_ffmpeg(
     }
 }
 
-/// The upload's picture of a video or of a HEIC or HEIF still (upload_frame.rs): a JPEG in `dest`,
-/// upright, at most `edge` on its longer side, taken `at` seconds in. macOS only, where the
-/// app's own ffmpeg draws it; Windows asks the shell and Linux asks GStreamer. A file that holds
-/// its decoder longer than twenty seconds gets no picture, so one bad clip cannot stall a drop.
-#[cfg(target_os = "macos")]
+/// The upload's picture of a video (upload_frame.rs): a JPEG in `dest`,
+/// upright, at most `edge` on its longer side, taken `at` seconds in. Always on macOS; on Windows
+/// and Linux for a clip the shell or GStreamer could not draw. A file that holds its decoder longer
+/// than twenty seconds gets no picture, so one bad clip cannot stall a drop.
 pub fn picture(src: &std::path::Path, dest: &std::path::Path, edge: u32, at: f64) -> bool {
     let args = ff::picture_args(&src.to_string_lossy(), &dest.to_string_lossy(), edge, at);
     ff::finishes(ff::command("ffmpeg").args(args), std::time::Duration::from_secs(20))
@@ -620,10 +639,8 @@ pub(crate) mod ff {
         nodes.first().map(|n| format!("/dev/dri/{n}"))
     }
 
-    /// The arguments that draw one picture of `src` into `dst` as a JPEG, `at` seconds in: turned
-    /// upright (ffmpeg applies the turn a video or a HEIF still carries), at most `edge` on its
-    /// longer side and never enlarged. A HEIC made of tiles is put together by ffmpeg first.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// The arguments that draw one picture of the video `src` into `dst` as a JPEG, `at` seconds in:
+    /// turned upright, at most `edge` on its longer side and never enlarged.
     pub fn picture_args(src: &str, dst: &str, edge: u32, at: f64) -> Vec<String> {
         let mut a = strings(&["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
         if at > 0.0 {
@@ -637,6 +654,133 @@ pub(crate) mod ff {
         a.extend(strings(&["-c:v", "mjpeg", "-q:v", "3", "-f", "mjpeg"]));
         a.push(dst.to_string());
         a
+    }
+
+    fn extension(path: &std::path::Path) -> String {
+        path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+    }
+
+    /// Whether `path` names a HEIF still by its extension.
+    pub fn is_heif(path: &std::path::Path) -> bool {
+        matches!(extension(path).as_str(), "heic" | "heif" | "hif")
+    }
+
+    /// Whether `path` names a still the app's ffmpeg draws when the system cannot: a HEIC or HEIF,
+    /// a JPEG XL or a BMP.
+    pub fn draws_still(path: &std::path::Path) -> bool {
+        is_heif(path) || matches!(extension(path).as_str(), "jxl" | "bmp")
+    }
+
+    /// Write the still `src` (one `draws_still` names) into `dst` as an upright JPEG with the app's
+    /// ffmpeg, at most `edge` on its longer side when one is given. False when it gave no picture
+    /// within `limit`.
+    pub fn still(src: &std::path::Path, dst: &std::path::Path, edge: Option<u32>, limit: std::time::Duration) -> bool {
+        if is_heif(src) {
+            return heif_still(src, dst, edge, limit);
+        }
+        let args = still_args(&src.to_string_lossy(), &dst.to_string_lossy(), StillPicture::Own, edge);
+        finishes(command("ffmpeg").args(args), limit) && std::fs::metadata(dst).is_ok_and(|m| m.len() > 0)
+    }
+
+    /// Which picture of a HEIF ffmpeg draws: a tile grid put together (its stream group's index), one
+    /// stream of the file, or the picture ffmpeg picks itself.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum StillPicture {
+        Grid(u64),
+        Stream(u64),
+        Own,
+    }
+
+    /// The ffprobe arguments that list the stream groups and streams of `src` with their default mark.
+    pub fn still_probe_args(src: &str) -> Vec<String> {
+        let mut a = strings(&[
+            "-v",
+            "error",
+            "-show_entries",
+            "stream_group=index,type:stream_group_disposition=default:stream=index,codec_type:stream_disposition=default",
+            "-of",
+            "json",
+        ]);
+        a.push(src.to_string());
+        a
+    }
+
+    /// The primary picture of a HEIF as ffprobe describes it: the tile grid marked default, else the
+    /// image stream marked default. A file's first grid can be an auxiliary one (a gain map, a depth
+    /// map), so the mark decides, not the order.
+    pub fn primary_picture(probed: &Value) -> Option<StillPicture> {
+        let marked = |entry: &&Value| entry["disposition"]["default"].as_i64() == Some(1) && entry["index"].as_u64().is_some();
+        let listed = |key: &str| probed[key].as_array().cloned().unwrap_or_default();
+        if let Some(grid) = listed("stream_groups").iter().filter(|g| g["type"] == "Tile Grid").find(marked) {
+            return grid["index"].as_u64().map(StillPicture::Grid);
+        }
+        listed("streams").iter().filter(|s| s["codec_type"] == "video").find(marked).and_then(|s| s["index"].as_u64()).map(StillPicture::Stream)
+    }
+
+    /// The arguments that write `picture` of the HEIF still `src` into `dst` as one upright JPEG
+    /// (ffmpeg applies the file's own turn and mirror), at most `edge` on its longer side when one is
+    /// given. ffmpeg refuses a plain `-vf` on a tile grid, so there the scale goes into its graph.
+    pub fn still_args(src: &str, dst: &str, picture: StillPicture, edge: Option<u32>) -> Vec<String> {
+        let scale = edge
+            .map(|e| format!("scale=w='min({e},iw)':h='min({e},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,"))
+            .unwrap_or_default();
+        let mut a = strings(&["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]);
+        a.push(src.to_string());
+        match picture {
+            StillPicture::Grid(index) => {
+                a.extend(["-filter_complex".to_string(), format!("[0:g:{index}]{scale}format=yuvj420p[still]"), "-map".to_string(), "[still]".to_string()])
+            }
+            StillPicture::Stream(index) => a.extend(["-map".to_string(), format!("0:{index}"), "-vf".to_string(), format!("{scale}format=yuvj420p")]),
+            StillPicture::Own => a.extend(["-vf".to_string(), format!("{scale}format=yuvj420p")]),
+        }
+        let quality = if edge.is_some() { "3" } else { "2" };
+        a.extend(strings(&["-frames:v", "1", "-an", "-c:v", "mjpeg", "-q:v", quality, "-f", "mjpeg"]));
+        a.push(dst.to_string());
+        a
+    }
+
+    /// The pictures of the HEIF `src` to try in turn: the primary one ffprobe names, else the first
+    /// tile grid and then the picture ffmpeg picks itself.
+    pub(super) fn still_pictures(src: &str, limit: std::time::Duration) -> Vec<StillPicture> {
+        let primary = output_within(command("ffprobe").args(still_probe_args(src)), limit)
+            .and_then(|out| serde_json::from_slice::<Value>(&out).ok())
+            .and_then(|probed| primary_picture(&probed));
+        primary.map_or_else(|| vec![StillPicture::Grid(0), StillPicture::Own], |p| vec![p])
+    }
+
+    /// Write the primary picture of the HEIF still `src` into `dst` as an upright JPEG with the app's
+    /// ffmpeg. False when it gave no picture within `limit`.
+    pub fn heif_still(src: &std::path::Path, dst: &std::path::Path, edge: Option<u32>, limit: std::time::Duration) -> bool {
+        let (src, dst_text) = (src.to_string_lossy(), dst.to_string_lossy());
+        still_pictures(&src, limit).into_iter().any(|picture| {
+            finishes(command("ffmpeg").args(still_args(&src, &dst_text, picture, edge)), limit) && std::fs::metadata(dst).is_ok_and(|m| m.len() > 0)
+        })
+    }
+
+    /// What `command` wrote when it ended well within `limit`; one that runs on past it is stopped.
+    fn output_within(command: &mut Command, limit: std::time::Duration) -> Option<Vec<u8>> {
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).map(|_| out)
+        });
+        let started = std::time::Instant::now();
+        let ended_well = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if started.elapsed() < limit => std::thread::sleep(std::time::Duration::from_millis(20)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        let out = reader.join().ok()?.ok()?;
+        ended_well.then_some(out)
     }
 
     /// Whether `command` ends well within `limit`; one that runs on past it is stopped.
@@ -683,6 +827,24 @@ pub(crate) mod ff {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_path::TestPath;
+
+    #[test]
+    fn recycles_only_a_full_path_below_a_disks_top() {
+        let top = std::env::temp_dir();
+        let root = top.ancestors().last().unwrap().to_path_buf();
+        assert!(recyclable(&top.join("synced").join("a.txt")));
+        assert!(!recyclable(&root));
+        assert!(!recyclable(&root.join("folder")));
+        assert!(!recyclable(std::path::Path::new("relative/a.txt")));
+        assert!(!recyclable(&top.join("synced").join("..").join("a.txt")));
+    }
+
+    #[test]
+    fn a_path_already_gone_is_no_failure() {
+        let gone = std::env::temp_dir().join(format!("pfp-recycle-gone-{}", std::process::id())).join("a.txt");
+        assert_eq!(recycle_path(gone.to_str().unwrap()), Ok(Value::Null));
+    }
 
     /// Against a real video, named in `PFP_TEST_VIDEO`: reads it, writes it at 720p H.264, and
     /// reads the copy back. Ignored by default, as it needs a file and a few seconds.
@@ -698,7 +860,7 @@ mod tests {
         let target: f64 = std::env::var("PFP_TEST_SHORT").ok().and_then(|v| v.parse().ok()).unwrap_or(720.0);
         let scale = if short > target { target / short } else { 1.0 };
         let even = |v: f64| ((v / 2.0).round() * 2.0) as u64;
-        let dst = std::env::temp_dir().join("pfp-transcode-test.mp4");
+        let dst = TestPath::new(std::env::temp_dir().join("pfp-transcode-test.mp4"));
         let params = json!({
             "src": src,
             "dst": dst.to_string_lossy(),
@@ -763,8 +925,94 @@ mod ff_tests {
         assert!(!a.contains("noautorotate"), "the turn is applied to the picture");
         assert!(a.contains("scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease"), "{a}");
         assert!(a.ends_with("-c:v mjpeg -q:v 3 -f mjpeg /out.jpg"), "{a}");
-        let still = picture_args("/in.heic", "/out.jpg", 1920, 0.0).join(" ");
-        assert!(!still.contains("-ss"), "a still is read from its start: {still}");
+        let start = picture_args("/in.mov", "/out.jpg", 1920, 0.0).join(" ");
+        assert!(!start.contains("-ss"), "a zero offset reads from the start: {start}");
+    }
+
+    #[test]
+    fn a_heif_tile_grid_is_scaled_inside_its_own_graph() {
+        let a = still_args("/in.heic", "/out.jpg", StillPicture::Grid(2), Some(512)).join(" ");
+        assert!(a.contains("-i /in.heic -filter_complex [0:g:2]scale=w='min(512,iw)':h='min(512,ih)'"), "{a}");
+        assert!(a.contains("format=yuvj420p[still] -map [still] -frames:v 1"), "{a}");
+        assert!(!a.contains("-vf"), "ffmpeg refuses -vf on a tile grid: {a}");
+        assert!(a.ends_with("-c:v mjpeg -q:v 3 -f mjpeg /out.jpg"), "{a}");
+    }
+
+    #[test]
+    fn a_named_heif_stream_is_read_on_its_own_at_full_size() {
+        let a = still_args("/in.heif", "/out.jpg", StillPicture::Stream(1), None).join(" ");
+        assert!(a.contains("-i /in.heif -map 0:1 -vf format=yuvj420p -frames:v 1"), "{a}");
+        assert!(!a.contains("scale"), "{a}");
+        assert!(a.ends_with("-q:v 2 -f mjpeg /out.jpg"), "{a}");
+    }
+
+    #[test]
+    fn a_heif_with_no_named_picture_is_left_to_ffmpeg() {
+        let a = still_args("/in.heif", "/out.jpg", StillPicture::Own, None).join(" ");
+        assert!(a.contains("-i /in.heif -vf format=yuvj420p -frames:v 1"), "{a}");
+        assert!(!a.contains("-map"), "{a}");
+    }
+
+    #[test]
+    fn the_primary_heif_picture_is_the_grid_marked_default_even_after_an_auxiliary_grid() {
+        let probed = json!({
+            "stream_groups": [
+                {"index": 0, "type": "Tile Grid", "disposition": {"default": 0}},
+                {"index": 1, "type": "Tile Grid", "disposition": {"default": 1}}
+            ],
+            "streams": [{"index": 0, "codec_type": "video", "disposition": {"default": 0}}]
+        });
+        assert_eq!(primary_picture(&probed), Some(StillPicture::Grid(1)));
+    }
+
+    #[test]
+    fn the_primary_heif_picture_is_the_stream_marked_default_when_no_grid_is() {
+        let probed = json!({
+            "stream_groups": [{"index": 0, "type": "Tile Grid", "disposition": {"default": 0}}],
+            "streams": [
+                {"index": 0, "codec_type": "video", "disposition": {"default": 0}},
+                {"index": 3, "codec_type": "video", "disposition": {"default": 1}}
+            ]
+        });
+        assert_eq!(primary_picture(&probed), Some(StillPicture::Stream(3)));
+    }
+
+    #[test]
+    fn the_primary_heif_picture_is_unknown_when_nothing_is_marked_default() {
+        let probed = json!({
+            "stream_groups": [{"index": 0, "type": "Tile Grid", "disposition": {"default": 0}}],
+            "streams": [{"index": 0, "codec_type": "video", "disposition": {}}]
+        });
+        assert_eq!(primary_picture(&probed), None);
+        assert_eq!(primary_picture(&json!({})), None);
+    }
+
+    #[test]
+    #[ignore = "needs a camera HEIC named in PFP_TEST_HEIC"]
+    fn ffprobe_names_the_primary_picture_of_a_real_heif() {
+        let src = std::env::var("PFP_TEST_HEIC").expect("PFP_TEST_HEIC");
+        let pictures = still_pictures(&src, std::time::Duration::from_secs(20));
+        println!("pictures: {pictures:?}");
+        assert_eq!(pictures.len(), 1, "ffprobe named no primary picture: {pictures:?}");
+    }
+
+    #[test]
+    fn the_stills_ffmpeg_draws_are_known_by_extension() {
+        for name in ["a.heic", "a.HIF", "a.jxl", "a.BMP"] {
+            assert!(draws_still(std::path::Path::new(name)), "{name}");
+        }
+        for name in ["a.jpg", "a.cr3", "a.mp4", "a"] {
+            assert!(!draws_still(std::path::Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn heif_stills_are_known_by_extension() {
+        assert!(is_heif(std::path::Path::new("/a/IMG_1.HEIC")));
+        assert!(is_heif(std::path::Path::new("b.heif")));
+        assert!(is_heif(std::path::Path::new("c.hif")));
+        assert!(!is_heif(std::path::Path::new("d.jpg")));
+        assert!(!is_heif(std::path::Path::new("heic")));
     }
 
     #[test]

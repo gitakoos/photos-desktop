@@ -23,7 +23,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { CloseIcon } from "./icons";
 import { rpc } from "../lib/rpc";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { errorText, type DateEditStatus } from "../lib/dateEdit";
 import { describable, emptyFields, fieldsOf, stripChange, textChange, type MetaInfo, type StripChoice, type TextFields } from "../lib/metaEdit";
 import "../styles/Library.css";
@@ -62,6 +62,7 @@ export function MetaEditPanel({
   embedded?: boolean;
 }) {
   const t = useT();
+  const tn = useTn();
   const single = uids.length === 1;
   const [info, setInfo] = useState<MetaInfo[] | null>(null);
   const [error, setError] = useState("");
@@ -142,10 +143,10 @@ export function MetaEditPanel({
     kind === "text"
       ? single
         ? t("metaEdit.save")
-        : t("metaEdit.saveCount", { count: eligible.length })
+        : tn("metaEdit.saveCount", eligible.length)
       : single
         ? t("metaEdit.stripOne")
-        : t("metaEdit.stripCount", { count: eligible.length });
+        : tn("metaEdit.stripCount", eligible.length);
 
   return (
     <aside className={embedded ? "de-panel de-embedded" : "lib-findpanel de-panel"} style={embedded ? undefined : { top }} aria-label={title}>
@@ -174,7 +175,7 @@ export function MetaEditPanel({
           {status.errors.length > 0 && (
             <ul className="de-errors">
               {status.errors.slice(-20).map((e, i) => (
-                <li key={`${e.uid}-${i}`}>{errorText(e, t)}</li>
+                <li key={`${e.uid}-${i}`}>{errorText(e, t, tn)}</li>
               ))}
             </ul>
           )}
@@ -183,7 +184,7 @@ export function MetaEditPanel({
         <div className="lib-findsweep">
           {kind === "text" ? (
             <>
-              {!single && <p className="lib-findnote">{t("metaEdit.applies", { count: uids.length })}</p>}
+              {!single && <p className="lib-findnote">{tn("metaEdit.applies", uids.length)}</p>}
               {single && field("description", t("metaEdit.description"), true)}
               {field("author", t("metaEdit.author"))}
               {field("copyright", t("metaEdit.copyright"))}

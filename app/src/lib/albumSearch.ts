@@ -31,3 +31,11 @@ export function filterAlbums<T extends { name: string }>(albums: T[], query: str
   if (!needle) return albums;
   return albums.filter((a) => foldName(a.name || "").includes(needle));
 }
+
+/** The albums the list shows: the ones not hidden whose name holds the query. */
+export function shownAlbums<T extends { uid: string; name: string }>(albums: T[], query: string, isHidden: (uid: string) => boolean): T[] {
+  return filterAlbums(
+    albums.filter((a) => !isHidden(a.uid)),
+    query,
+  );
+}

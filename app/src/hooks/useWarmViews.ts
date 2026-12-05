@@ -49,17 +49,25 @@ import type { TrashItem } from "../views/Trash";
 export type WarmViews = {
   albums: Album[] | null;
   shared: SharedItem[] | null;
+  /** What Shared last read for the with-me tab; never warmed, only kept from its own reads. */
+  sharedWithMe: SharedItem[] | null;
   trash: TrashItem[] | null;
+  /** What was trashed out of My files, while My files is on. */
+  trashFiles: TrashItem[] | null;
   /** A view's own fresh read, so the snapshot keeps up with it. */
   putAlbums: (rows: Album[]) => void;
   putShared: (rows: SharedItem[]) => void;
+  putSharedWithMe: (rows: SharedItem[]) => void;
   putTrash: (rows: TrashItem[]) => void;
+  putTrashFiles: (rows: TrashItem[]) => void;
 };
 
-export function useWarmViews(ready: boolean, onTimeline: boolean, reloadKey: number): WarmViews {
+export function useWarmViews(ready: boolean, onTimeline: boolean, reloadKey: number, myFiles = false): WarmViews {
   const [albums, setAlbums] = useState<Album[] | null>(null);
   const [shared, setShared] = useState<SharedItem[] | null>(null);
+  const [sharedWithMe, setSharedWithMe] = useState<SharedItem[] | null>(null);
   const [trash, setTrash] = useState<TrashItem[] | null>(null);
+  const [trashFiles, setTrashFiles] = useState<TrashItem[] | null>(null);
 
   // What the shell has reloaded past. Anything read before it is thrown away
   // rather than shown, so a slow warm cannot land on top of newer data.
@@ -68,7 +76,9 @@ export function useWarmViews(ready: boolean, onTimeline: boolean, reloadKey: num
     generation.current = reloadKey;
     setAlbums(null);
     setShared(null);
+    setSharedWithMe(null);
     setTrash(null);
+    setTrashFiles(null);
   }, [reloadKey]);
 
   useEffect(() => {
@@ -93,8 +103,13 @@ export function useWarmViews(ready: boolean, onTimeline: boolean, reloadKey: num
       try {
         // Read ahead in the background lane: on a large trash this is a long walk, and
         // the window's own calls must not queue behind it.
-        const rows = await rpc<TrashItem[]>("listTrashedAhead");
+        const rows = await rpc<TrashItem[]>("listTrashedAhead", { withFiles: myFiles });
         if (fresh()) setTrash(rows);
+        if (myFiles && fresh()) {
+          // The walk itself ran in the background call above; this only collects what it found.
+          const files = await rpc<TrashItem[]>("myFilesTrashed");
+          if (fresh()) setTrashFiles(files);
+        }
       } catch {
         /* as above */
       }
@@ -113,14 +128,18 @@ export function useWarmViews(ready: boolean, onTimeline: boolean, reloadKey: num
     return () => {
       cancelled = true;
     };
-  }, [ready, onTimeline, reloadKey]);
+  }, [ready, onTimeline, reloadKey, myFiles]);
 
   return {
     albums,
     shared,
+    sharedWithMe,
     trash,
+    trashFiles,
     putAlbums: useCallback((rows: Album[]) => setAlbums(rows), []),
     putShared: useCallback((rows: SharedItem[]) => setShared(rows), []),
+    putSharedWithMe: useCallback((rows: SharedItem[]) => setSharedWithMe(rows), []),
     putTrash: useCallback((rows: TrashItem[]) => setTrash(rows), []),
+    putTrashFiles: useCallback((rows: TrashItem[]) => setTrashFiles(rows), []),
   };
 }

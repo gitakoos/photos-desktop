@@ -22,7 +22,7 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { hostCall, setHostWriter, takeHostLine } from "./hostCall.ts";
+import { hostCall, hostNotice, setHostWriter, takeHostLine } from "./hostCall.ts";
 
 afterEach(() => setHostWriter(null));
 
@@ -62,5 +62,17 @@ describe("a call made of the host", () => {
 
   it("fails at once with no app to ask", async () => {
     await expect(hostCall("videoEncoders", {})).rejects.toThrow();
+  });
+});
+
+describe("a notice to the host", () => {
+  it("goes out as a line with its name and what it is about, and no id", () => {
+    const lines: any[] = [];
+    setHostWriter((line) => lines.push(JSON.parse(line)));
+
+    hostNotice("timelineChanged");
+    hostNotice("previewsKept", { uids: ["vol~v"] });
+
+    expect(lines).toEqual([{ notice: "timelineChanged" }, { notice: "previewsKept", uids: ["vol~v"] }]);
   });
 });

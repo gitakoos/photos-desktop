@@ -24,7 +24,7 @@
 //! now on, or every photo of the timeline.
 //!
 //! The choice and what it has done belong to the signed-in account. They are sealed files in
-//! the app directory that sign-out deletes with the rest of the account's state, so the next
+//! the app directory that sign-out sets aside for that account's next sign-in, so another
 //! account starts with nothing kept and nothing to let go of.
 //!
 //! Downloads run on a thread of their own, outside the fill's lock, one photo at a time on the
@@ -98,16 +98,17 @@ pub fn release_cap(kept: usize) -> usize {
 }
 
 /// The photos a pass downloads, in the order given: the ones whose timeline copy is cloud-only
-/// right now, without what the user freed up and what is waiting to go to the trash.
+/// right now, without what the user freed up and what was deleted in Explorer (`left_out`):
+/// waiting to go to the trash, or removed from this PC only.
 pub fn pass_targets<'a>(
     candidates: impl IntoIterator<Item = &'a str>,
     cloud_only: impl Fn(&str) -> bool,
     freed: &HashSet<String>,
-    untrashed: &HashSet<String>,
+    left_out: &HashSet<String>,
 ) -> Vec<String> {
     candidates
         .into_iter()
-        .filter(|uid| !freed.contains(*uid) && !untrashed.contains(*uid) && cloud_only(uid))
+        .filter(|uid| !freed.contains(*uid) && !left_out.contains(*uid) && cloud_only(uid))
         .map(str::to_string)
         .collect()
 }
@@ -343,6 +344,27 @@ fn join_list(set: &HashSet<String>) -> String {
     lines.join("\n")
 }
 
+/// The copy is on the list exactly when its original was. True when the list changed.
+pub fn carry_member(list: &mut HashSet<String>, old: &str, new: &str) -> bool {
+    if list.remove(old) {
+        list.insert(new.to_string());
+        true
+    } else {
+        list.remove(new)
+    }
+}
+
+/// Takes the photos whose file the user put back in `Photos\` off the list of photos removed
+/// from this PC only. A photo missing from a listing stays on it: a listing can leave a photo
+/// out for a moment, and that is no reason to download it again. True when the list changed.
+pub fn settle_removed(removed: &mut HashSet<String>, put_back: &[String]) -> bool {
+    let before = removed.len();
+    for uid in put_back {
+        removed.remove(uid);
+    }
+    removed.len() != before
+}
+
 /// What the Settings page shows of the pass.
 #[derive(Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -385,6 +407,7 @@ mod win {
     const PENDING_FILE: &str = "mount_pending.txt";
     const HELD_FILE: &str = "mount_held.txt";
     const UNTRASHED_FILE: &str = "mount_untrashed.txt";
+    const REMOVED_FILE: &str = "mount_removed.txt";
 
     /// How often the folder is filled again while the app sits in the tray.
     const FILL_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -402,6 +425,9 @@ mod win {
         /// Photos deleted in Explorer whose delete did not reach the trash, to whether the trash
         /// was asked again for them once already.
         untrashed: HashMap<String, bool>,
+        /// Photos deleted in Explorer's `Photos\` while deletes stay out of the trash: still in
+        /// the library, left out of the folder and never downloaded by the pass.
+        removed: HashSet<String>,
         /// Photos the user freed in this session, kept in memory only. A fill that was already
         /// listing when the user freed space can name one of them as new after the free up ran.
         freed_now: HashSet<String>,
@@ -462,6 +488,7 @@ mod win {
                 .flatten()
                 .map(|t| parse_untrashed(&t))
                 .unwrap_or_default();
+            st.removed = read_list(app, REMOVED_FILE);
             st.loaded = true;
         }
         st
@@ -588,8 +615,72 @@ mod win {
         let _ = crate::secure_store::write_sealed(app, UNTRASHED_FILE, &join_untrashed(list));
     }
 
+    /// Photos deleted in `Photos\` that stay in the library: the folder leaves them out and the
+    /// pass does not download them again.
+    pub fn note_removed(app: &AppHandle, uids: &[String]) {
+        let mut st = loaded(app);
+        let st = &mut *st;
+        let (removed, kept, pending) = (st.removed.len(), st.kept.len(), st.pending.len());
+        for uid in uids {
+            st.removed.insert(uid.clone());
+            st.kept.remove(uid);
+            st.pending.remove(uid);
+        }
+        if st.removed.len() != removed {
+            write_list(app, REMOVED_FILE, &st.removed);
+        }
+        if st.kept.len() != kept {
+            write_list(app, KEPT_FILE, &st.kept);
+        }
+        if st.pending.len() != pending {
+            write_list(app, PENDING_FILE, &st.pending);
+        }
+    }
+
+    pub fn removed(app: &AppHandle) -> HashSet<String> {
+        loaded(app).removed.clone()
+    }
+
+    /// The photos whose file a fill found put back in `Photos\`.
+    pub fn note_put_back(app: &AppHandle, put_back: &[String]) {
+        let mut st = loaded(app);
+        if settle_removed(&mut st.removed, put_back) {
+            write_list(app, REMOVED_FILE, &st.removed);
+        }
+    }
+
+    /// Deletes go to the trash again: the photos removed from this PC only come back to the
+    /// folder at the next fill, and nothing is trashed for them.
+    pub fn bring_back_removed(app: &AppHandle) {
+        let mut st = loaded(app);
+        if st.removed.is_empty() {
+            return;
+        }
+        st.removed.clear();
+        write_list(app, REMOVED_FILE, &st.removed);
+    }
+
     pub fn kept(app: &AppHandle) -> HashSet<String> {
         loaded(app).kept.clone()
+    }
+
+    /// A photo replaced by a copy: the copy takes the original's place on every list.
+    pub fn carry_over(app: &AppHandle, old: &str, new: &str) {
+        let mut st = loaded(app);
+        let st = &mut *st;
+        for (list, file) in [
+            (&mut st.kept, KEPT_FILE),
+            (&mut st.freed, FREED_FILE),
+            (&mut st.pending, PENDING_FILE),
+            (&mut st.removed, REMOVED_FILE),
+        ] {
+            if carry_member(list, old, new) {
+                write_list(app, file, list);
+            }
+        }
+        if st.freed_now.remove(old) {
+            st.freed_now.insert(new.to_string());
+        }
     }
 
     /// Applies one fill's decision: the copies let go of, held back or left as the user's own.
@@ -744,7 +835,10 @@ mod win {
             return;
         }
         let generation = GENERATION.load(Ordering::SeqCst);
-        retry_untrashed(app);
+        // With deletes kept out of the trash, an earlier delete that missed it is not sent there.
+        if crate::cloud_mount::explorer_deletes_to_trash() {
+            retry_untrashed(app);
+        }
         let mode = mode(app);
         if mode == Mode::Off || PAUSED.load(Ordering::SeqCst) {
             set_waiting(app, None);
@@ -771,8 +865,9 @@ mod win {
         };
         let targets = {
             let st = loaded(app);
-            let untrashed: HashSet<String> = st.untrashed.keys().cloned().collect();
-            pass_targets(candidates.iter().map(String::as_str), downloads, &st.freed, &untrashed)
+            let mut left_out: HashSet<String> = st.untrashed.keys().cloned().collect();
+            left_out.extend(st.removed.iter().cloned());
+            pass_targets(candidates.iter().map(String::as_str), downloads, &st.freed, &left_out)
         };
         if mode == Mode::New {
             // An arrival that is local already, or gone from the folder, needs nothing more.
@@ -919,6 +1014,27 @@ mod tests {
 
     fn uids(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_copy_takes_the_place_of_its_original_on_a_list() {
+        let mut list = set(&["v~old", "v~other"]);
+        assert!(carry_member(&mut list, "v~old", "v~new"));
+        assert_eq!(list, set(&["v~new", "v~other"]));
+    }
+
+    #[test]
+    fn a_copy_of_a_photo_not_on_a_list_is_not_on_it_either() {
+        let mut list = set(&["v~new", "v~other"]);
+        assert!(carry_member(&mut list, "v~old", "v~new"));
+        assert_eq!(list, set(&["v~other"]));
+    }
+
+    #[test]
+    fn a_list_without_either_is_left_as_it_is() {
+        let mut list = set(&["v~other"]);
+        assert!(!carry_member(&mut list, "v~old", "v~new"));
+        assert_eq!(list, set(&["v~other"]));
     }
 
     #[test]
@@ -1233,5 +1349,32 @@ mod tests {
         assert_eq!(legacy.get("v~c"), Some(&true));
         assert_eq!(legacy.get("v~d"), Some(&true));
         assert_eq!(legacy.len(), 2);
+    }
+
+    #[test]
+    fn a_photo_removed_from_this_pc_only_is_not_downloaded_again() {
+        let targets = pass_targets(["a", "b"], |_| true, &set(&[]), &set(&["b"]));
+
+        assert_eq!(targets, uids(&["a"]));
+    }
+
+    #[test]
+    fn a_removed_photo_whose_file_was_put_back_leaves_the_list() {
+        let mut removed = set(&["a", "b"]);
+
+        let changed = settle_removed(&mut removed, &uids(&["a"]));
+
+        assert!(changed);
+        assert_eq!(removed, set(&["b"]));
+    }
+
+    #[test]
+    fn a_fill_with_nothing_put_back_leaves_the_removed_list_as_it_was() {
+        let mut removed = set(&["a"]);
+
+        let changed = settle_removed(&mut removed, &[]);
+
+        assert!(!changed);
+        assert_eq!(removed, set(&["a"]));
     }
 }

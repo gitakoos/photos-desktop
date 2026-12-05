@@ -20,21 +20,25 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import sharp from "sharp";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { PhotoTag } from "@protontech/drive-sdk";
 
 import {
   editDownloadDir,
   editedMediaName,
+  editFitsRevision,
   EditorDownloads,
   isEditOutput,
   isEditThumb,
   isHydratedDownload,
   saveEditedMedia,
+  sameStemName,
+  saveEditedToMyFiles,
   sourceExtension,
   stageSource,
   stagingRoot,
@@ -230,6 +234,43 @@ describe("the editor's own downloads", () => {
     expect(existsSync(b)).toBe(false);
     expect(() => downloads.cancel(b)).toThrow();
   });
+
+  it("follows and stages a copy written from this computer as it does a download", async () => {
+    const { downloads, calls } = io();
+    const path = join(editDownloadDir(), "pfp-hyd-3b9cf1d2-5a1e-4f6b-8c3a-1d2e3f4a5b6c.bin");
+    let finish = () => {};
+    downloads.addLocal(path, () => new Promise<void>((done) => (finish = () => (writeFileSync(path, "video"), done()))));
+    expect(downloads.progress(path)).toEqual({ done: false, error: null });
+
+    finish();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(downloads.progress(path)).toEqual({ done: true, error: null });
+    const staged = downloads.stage(path, "mp4");
+    made.push(join(staged.path, ".."));
+    expect(readFileSync(staged.path, "utf8")).toBe("video");
+    expect(calls).toEqual([]);
+  });
+
+  it("answers a copy from this computer that failed with its error, and stops one cancelled", async () => {
+    const { downloads, calls } = io();
+    const failed = join(editDownloadDir(), "pfp-hyd-4b9cf1d2-5a1e-4f6b-8c3a-1d2e3f4a5b6c.bin");
+    downloads.addLocal(failed, async () => {
+      throw new Error("blob truncated");
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(downloads.progress(failed)).toEqual({ done: false, error: "blob truncated" });
+
+    const stopped = join(editDownloadDir(), "pfp-hyd-5b9cf1d2-5a1e-4f6b-8c3a-1d2e3f4a5b6c.bin");
+    let asked: () => boolean = () => false;
+    downloads.addLocal(stopped, (cancelled) => {
+      asked = cancelled;
+      return new Promise(() => {});
+    });
+    expect(downloads.cancel(stopped)).toEqual({ cancelled: true });
+    expect(asked()).toBe(true);
+    expect(calls).toEqual([]);
+  });
 });
 
 describe("uploading an edit", () => {
@@ -294,6 +335,38 @@ describe("uploading an edit", () => {
       Location: { Latitude: 47.5, Longitude: 19.04 },
       Camera: { Device: "Pixel 8" },
     });
+  });
+
+  it("goes up under the original's stem with its tags when it takes the original's place", async () => {
+    const dir = join(root, "job-replace-test");
+    mkdirSync(dir, { recursive: true });
+    made.push(dir);
+    const out = join(dir, "out.mp4");
+    writeFileSync(out, Buffer.alloc(64, 7));
+
+    let given: { name: string; meta: any } | null = null;
+    const photos = {
+      getFileUploader: async (name: string, meta: any) => {
+        given = { name, meta };
+        return {
+          uploadFromStream: async (stream: any) => {
+            for await (const _ of stream) void _;
+            return { completion: async () => ({ nodeUid: "node-2" }) };
+          },
+        };
+      },
+    };
+    const input = { path: out, thumb: null, name: "holiday.mov", captureTime: 1, camera: null, latitude: null, longitude: null, width: null, height: null, durationMs: null };
+
+    await saveEditedMedia(photos, input, { asOriginal: true, tags: [PhotoTag.Favorites] });
+
+    expect(given!.name).toBe("holiday.mp4");
+    expect(given!.meta.tags).toEqual([PhotoTag.Videos, PhotoTag.Favorites]);
+  });
+
+  it("names an edit that takes the original's place by its stem and the edit's extension", () => {
+    expect(sameStemName("IMG_1.HEIC", "jpg")).toBe("IMG_1.jpg");
+    expect(sameStemName("clip", "mp4")).toBe("clip.mp4");
   });
 
   it("makes the thumbnails of an animated GIF from its first frame", async () => {
@@ -380,5 +453,113 @@ describe("uploading an edit", () => {
       });
     }
     expect(seen).toEqual(["image/gif", "image/jpeg"]);
+  });
+});
+
+describe("saving an edit of a My files video", () => {
+  const AT = new Date(Date.UTC(2026, 10, 30, 12, 0, 0));
+  const edit = (path: string, name: string) => ({
+    path,
+    thumb: null,
+    name,
+    captureTime: null,
+    camera: null,
+    latitude: null,
+    longitude: null,
+    width: 640,
+    height: 360,
+    durationMs: 2000,
+  });
+  const outputIn = (job: string, file: string) => {
+    const dir = join(root, job);
+    mkdirSync(dir, { recursive: true });
+    made.push(dir);
+    return file_(join(dir, file));
+  };
+  const file_ = (path: string) => {
+    writeFileSync(path, Buffer.alloc(512, 3));
+    return path;
+  };
+  const drive = () => {
+    const calls: { how: "revision" | "new"; at: string; name?: string; meta: any }[] = [];
+    const uploader = (done: any) => ({
+      uploadFromStream: async (stream: any) => {
+        for await (const _ of stream) void _;
+        return { completion: async () => done };
+      },
+    });
+    const client = {
+      getFileRevisionUploader: async (uid: string, meta: any) => {
+        calls.push({ how: "revision", at: uid, meta });
+        return uploader({ nodeUid: uid, nodeRevisionUid: "rev-2" });
+      },
+      getFileUploader: async (parent: string, name: string, meta: any) => {
+        calls.push({ how: "new", at: parent, name, meta });
+        return uploader({ nodeUid: "node-new" });
+      },
+    };
+    return { client, calls };
+  };
+
+  it("keeps an MP4 edit as the next revision of an MP4, MOV or M4V file", () => {
+    expect(editFitsRevision("mp4", "a.mp4")).toBe(true);
+    expect(editFitsRevision("mp4", "a.MOV")).toBe(true);
+    expect(editFitsRevision("mp4", "a.m4v")).toBe(true);
+  });
+
+  it("does not keep a GIF, a frame or an edit of another container as a revision", () => {
+    expect(editFitsRevision("gif", "a.mp4")).toBe(false);
+    expect(editFitsRevision("jpg", "a.mp4")).toBe(false);
+    expect(editFitsRevision("mp4", "a.mkv")).toBe(false);
+    expect(editFitsRevision("mp4", "a.webm")).toBe(false);
+  });
+
+  it("uploads the edit as the file's next revision under the file's own media type", async () => {
+    const { client, calls } = drive();
+    const out = outputIn("job-myfiles-rev", "out.mp4");
+
+    const saved = await saveEditedToMyFiles(
+      client,
+      edit(out, "trip.mov"),
+      { uid: "file-1", parentUid: "folder-1", mediaType: "video/quicktime", baseRevisionUid: "rev-1" },
+      () => AT,
+    );
+
+    expect(saved).toEqual({ uid: "file-1", size: 512, revisionUid: "rev-2", modifiedMs: AT.getTime() });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ how: "revision", at: "file-1", meta: { mediaType: "video/quicktime", expectedSize: 512 } });
+    expect(calls[0].meta.additionalMetadata).toMatchObject({ Media: { Width: 640, Height: 360, Duration: 2 } });
+  });
+
+  it("refuses a revision the file's container cannot take", async () => {
+    const { client, calls } = drive();
+    const out = outputIn("job-myfiles-mkv", "out.mp4");
+
+    await expect(
+      saveEditedToMyFiles(client, edit(out, "trip.mkv"), { uid: "f", parentUid: "p", mediaType: "video/x-matroska", baseRevisionUid: "r" }),
+    ).rejects.toThrow("NOT_EDITABLE");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("saves a GIF as a new file in the video's folder", async () => {
+    const { client, calls } = drive();
+    const out = outputIn("job-myfiles-gif", "out.gif");
+
+    const saved = await saveEditedToMyFiles(client, edit(out, "trip.mp4"), { uid: "file-1", parentUid: "folder-1", mediaType: "video/mp4" }, () => AT);
+
+    expect(saved).toEqual({ uid: "node-new", size: 512, modifiedMs: AT.getTime() });
+    expect(calls[0]).toMatchObject({ how: "new", at: "folder-1", meta: { mediaType: "image/gif" } });
+    expect(calls[0].name).toMatch(/^trip_gif_\d{8}_\d{6}\.gif$/);
+  });
+
+  it("refuses a file the host did not make", async () => {
+    const { client, calls } = drive();
+    const stray = file(join(base, "stray", "out.mp4"));
+    made.push(join(base, "stray"));
+
+    await expect(
+      saveEditedToMyFiles(client, edit(stray, "a.mp4"), { uid: "f", parentUid: "p", mediaType: "video/mp4", baseRevisionUid: "r" }),
+    ).rejects.toThrow("not a file of the editor");
+    expect(calls).toHaveLength(0);
   });
 });

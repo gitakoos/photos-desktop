@@ -1,0 +1,94 @@
+/*
+ * Photos for Proton
+ * Copyright (C) 2026 Akoos <https://akoos.eu>
+ *
+ * Source:  https://github.com/gitakoos/photos-desktop
+ * Website: https://www.photosforproton.eu
+ *
+ * This file is part of Photos for Proton.
+ *
+ * Photos for Proton is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* The month being passed, over the top of the scroll, and the way back to the top near the foot. */
+.sp-pillbar,
+.sp-topbar {
+  position: sticky;
+  z-index: 5;
+  display: flex;
+  justify-content: center;
+  height: 0;
+}
+.sp-pillbar {
+  top: calc(12px + var(--sp-inset, 0px));
+  align-items: flex-start;
+}
+.sp-topbar {
+  bottom: 88px;
+  align-items: flex-end;
+}
+.sp-mpill,
+.sp-totop {
+  border: 0.5px solid var(--border);
+  border-radius: 999px;
+  background: var(--pill-bg-opaque);
+  box-shadow: var(--menu-shadow);
+  color: var(--fg-primary);
+  white-space: nowrap;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.2s ease,
+    visibility 0s linear 0.2s;
+}
+.sp-mpill.on,
+.sp-totop.on {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.12s ease;
+}
+.sp-mpill {
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.sp-totop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 16px 0 11px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.sp-totop svg {
+  transform: rotate(180deg);
+}
+.sp-totop:hover {
+  background: var(--surface-2);
+}
+.sp-totop:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sp-mpill,
+  .sp-totop,
+  .sp-mpill.on,
+  .sp-totop.on {
+    transition: none;
+  }
+}

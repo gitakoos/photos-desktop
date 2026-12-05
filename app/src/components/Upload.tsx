@@ -25,23 +25,50 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { isWindows } from "../lib/platform";
-import type { UploadItem, UploadStatus } from "../hooks/useUploads";
-import { useT } from "../lib/i18n";
-import { formatBytes } from "../lib/format";
+import {
+  IMPORT_ARCHIVE_DAMAGED,
+  IMPORT_FAILED,
+  IMPORT_NOTHING_FOUND,
+  IMPORT_SOURCE_UNREADABLE,
+  IMPORT_STORAGE_FULL,
+  type UploadItem,
+  type UploadStatus,
+} from "../hooks/useUploads";
+import { useT, useTn } from "../lib/i18n";
+import { formatBytes, locale } from "../lib/format";
 import { importFraction, importOwnsBar } from "../lib/importProgress";
 import { ContextMenu, type MenuAt } from "./ContextMenu";
 import { CheckIcon, ChevronLeftIcon, SpinnerIcon, UploadArrowIcon } from "./icons";
 import type { SyncInfo } from "../lib/mountActivity";
+import { myFilesApi } from "../lib/myFilesApi";
+import type { MyFilesUploadInto, MyFilesUploadStatus } from "../lib/myFiles";
+import { computersApi, type SyncedFolder } from "../lib/computers";
+import { myFilesPlace, rowShown, UPLOAD_FILTERS, uploadRows, uploadTotals, type UploadFilter, type UploadRow } from "../lib/uploadRows";
+import { UPLOAD_EXTENSIONS } from "../lib/fileTypes";
 import "../styles/Upload.css";
 
-export const MEDIA_EXTENSIONS = [
-  "jpg", "jpeg", "png", "webp", "gif", "avif", "tif", "tiff", "heic", "heif", "dng",
-  "mp4", "mov", "m4v", "webm", "mkv", "3gp",
-];
+export const MEDIA_EXTENSIONS = [...UPLOAD_EXTENSIONS];
+
+/**
+ * The paths picked to upload: files, or one folder. On Windows the app's own picker, which also
+ * reads a camera or phone over USB: what it picks there has no path, and the plugin's picker
+ * reported it as nothing.
+ */
+export async function pickForUpload(directory: boolean, filterName: string): Promise<string[]> {
+  const selected = isWindows
+    ? await invoke<string[]>("pick_for_upload", { directory, filterName })
+    : await open({
+        multiple: !directory,
+        directory,
+        filters: directory ? undefined : [{ name: filterName, extensions: MEDIA_EXTENSIONS }],
+      });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
 
 /** A byte count in whole megabytes, for the unpacking line. */
 function megabytes(bytes: number): string {
-  return `${Math.round(bytes / (1024 * 1024)).toLocaleString()} MB`;
+  return `${Math.round(bytes / (1024 * 1024)).toLocaleString(locale)} MB`;
 }
 
 type Props = {
@@ -51,6 +78,8 @@ type Props = {
   error: string;
   /** The last drop held no photo or video. */
   nothingFound: boolean;
+  /** How many files of the last drop, dropped or picked by name, were not a photo or video. */
+  notMedia: number;
   start: (paths: string[]) => Promise<void>;
   /** Imports a Google Takeout or Ente export, from zips or a folder. */
   startImport: (paths: string[]) => Promise<void>;
@@ -59,15 +88,84 @@ type Props = {
   /** What the app is syncing besides uploads, and why; null when nothing. */
   sync: SyncInfo | null;
   onClose: () => void;
+  /** Opens a folder of My files an upload went into; its path under My files with "/" between names. */
+  onOpenMyFilesFolder?: (folderUid: string, path: string) => void;
+  /** Opened from My files: the folder the pickers and drops upload into, instead of Photos. */
+  into?: MyFilesUploadInto | null;
 };
+
+const MY_FILES_POLL_MS = 700;
+const FIRST_READ_MS = 300;
+const SYNC_GAP_MS = 3000;
+
+/** The upload into My files, read while the page is open; null when there is none to show, undefined before the first read. */
+function useMyFilesUpload(): [MyFilesUploadStatus | null | undefined, () => void] {
+  const [status, setStatus] = useState<MyFilesUploadStatus | null | undefined>(undefined);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const read = () =>
+      void myFilesApi
+        .uploadStatus()
+        .then((s) => {
+          const items = s.items ?? [];
+          if (alive)
+            setStatus(s.running || s.total > 0 || items.length > 0 ? { ...s, items, itemsTotal: s.itemsTotal ?? items.length } : null);
+        })
+        .catch(() => alive && setStatus(null));
+    read();
+    const id = window.setInterval(read, MY_FILES_POLL_MS);
+    // A slow first answer never holds the page blank: past this it shows without My files.
+    const wait = window.setTimeout(() => alive && setStatus((now) => (now === undefined ? null : now)), FIRST_READ_MS);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+      window.clearTimeout(wait);
+    };
+  }, [tick]);
+  return [status, () => setTick((n) => n + 1)];
+}
+
+/** The synced folders while one of them sends files to Drive, read while the page is open. */
+function useSyncUploads(): SyncedFolder[] {
+  const [folders, setFolders] = useState<SyncedFolder[]>([]);
+  useEffect(() => {
+    let alive = true;
+    let lastSendMs = 0;
+    const read = () =>
+      void computersApi.status().then(
+        (all) => {
+          if (!alive) return;
+          const sending = all.some((f) => f.current?.up);
+          if (sending) lastSendMs = Date.now();
+          // The gap between two files of one run keeps the list up rather than flashing the empty page.
+          if (sending || Date.now() - lastSendMs > SYNC_GAP_MS) setFolders(sending ? all : []);
+        },
+        () => alive && setFolders([]),
+      );
+    read();
+    const id = window.setInterval(read, MY_FILES_POLL_MS);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, []);
+  return folders;
+}
 
 /** Which of the queue's rows are shown: all of them, or one kind picked from the summary. */
 type Show = "all" | "done" | "skipped" | "failed" | "waiting";
 
 /** What is moving first, then what needs a look, then what waits, then what is finished. */
-const RANK: Record<UploadItem["status"], number> = { uploading: 0, failed: 1, pending: 2, done: 3, skipped: 3 };
+const RANK: Record<UploadItem["status"], number> = {
+  uploading: 0,
+  failed: 1,
+  pending: 2,
+  done: 3,
+  skipped: 3,
+};
 
-function itemShown(it: UploadItem, show: Show): boolean {
+function itemShown(it: Pick<UploadItem, "status">, show: Show): boolean {
   if (show === "all") return true;
   if (show === "waiting") return it.status === "pending" || it.status === "uploading";
   return it.status === show;
@@ -75,7 +173,7 @@ function itemShown(it: UploadItem, show: Show): boolean {
 
 /** How far an uploading file is, 0..1, or null before its first block is out; while its lighter
  *  copy is being made, how far that is. */
-function itemProgress(it: UploadItem): number | null {
+function itemProgress(it: Pick<UploadItem, "status" | "compressing" | "size" | "sent">): number | null {
   if (it.status === "uploading" && it.compressing !== undefined) return it.compressing;
   return it.status === "uploading" && it.size && it.sent ? Math.min(1, it.sent / it.size) : null;
 }
@@ -83,7 +181,7 @@ function itemProgress(it: UploadItem): number | null {
 const RING = 2 * Math.PI * 9;
 
 /** The mark at the start of a row: a tick, a ring filling as the file goes, a warning, a dot. */
-function StateMark({ item }: { item: UploadItem }) {
+function StateMark({ item }: { item: Pick<UploadItem, "status" | "compressing" | "size" | "sent"> }) {
   if (item.status === "done" || item.status === "skipped") {
     return (
       <span className={`up-mark ${item.status}`}>
@@ -123,15 +221,38 @@ function StateMark({ item }: { item: UploadItem }) {
  * belongs to the queue: where the whole of it stands, whose counts also pick which rows
  * show, and the files, each with its state at the front.
  */
-export function Upload({ status, running, error, nothingFound, start, startImport, cancel, clear, sync, onClose }: Props) {
+export function Upload({
+  status,
+  running,
+  error,
+  nothingFound,
+  notMedia,
+  start,
+  startImport,
+  cancel,
+  clear,
+  sync,
+  onClose,
+  onOpenMyFilesFolder,
+  into,
+}: Props) {
   const t = useT();
+  const tn = useTn();
+  const [myFilesRead, readMyFiles] = useMyFilesUpload();
+  const syncUploads = useSyncUploads();
+  const syncSending = syncUploads.length > 0;
+  const myFiles = myFilesRead ?? null;
+  const [source, setSource] = useState<UploadFilter>(into ? "myfiles" : "all");
   // Only the file picker's own failures. A refused upload belongs to `useUploads`,
   // which every way in shares, so both routes report through the one line below.
   const [pickError, setPickError] = useState("");
   const [show, setShow] = useState<Show>("all");
   const [importMenu, setImportMenu] = useState<MenuAt<null> | null>(null);
   // Photos being copied off a camera or phone before they upload: how many of how many.
-  const [deviceCopy, setDeviceCopy] = useState<{ copied: number; total: number } | null>(null);
+  const [deviceCopy, setDeviceCopy] = useState<{
+    copied: number;
+    total: number;
+  } | null>(null);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -163,19 +284,16 @@ export function Upload({ status, running, error, nothingFound, start, startImpor
   async function pick(directory: boolean) {
     setPickError("");
     try {
-      // On Windows the app's own picker, which also reads a camera or phone over USB:
-      // what it picks there has no path, and the plugin's picker reported it as nothing.
-      const selected = isWindows
-        ? await invoke<string[]>("pick_for_upload", { directory, filterName: t("upload.filterName") })
-        : await open({
-            multiple: !directory,
-            directory,
-            filters: directory
-              ? undefined
-              : [{ name: t("upload.filterName"), extensions: MEDIA_EXTENSIONS }],
-          });
-      if (!selected || selected.length === 0) return;
-      await start(Array.isArray(selected) ? selected : [selected as string]);
+      if (into) {
+        const picked = await open({ multiple: !directory, directory });
+        const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+        if (paths.length > 0) await into.upload(paths);
+        readMyFiles();
+        return;
+      }
+      const selected = await pickForUpload(directory, t("upload.filterName"));
+      if (selected.length === 0) return;
+      await start(selected);
     } catch (e) {
       setPickError(String(e));
     } finally {
@@ -202,7 +320,7 @@ export function Upload({ status, running, error, nothingFound, start, startImpor
   const importLine = !importing
     ? ""
     : importing.phase === "downloading" && importing.parts > 0
-      ? t("upload.myFilesDownloading", {
+      ? tn("upload.myFilesDownloading", importing.parts, {
           part: importing.part,
           parts: importing.parts,
           done: megabytes(importing.done),
@@ -219,50 +337,103 @@ export function Upload({ status, running, error, nothingFound, start, startImpor
         ? t("upload.importVideos")
         : t("upload.importReading");
 
-  const settled = status.done + status.skipped + status.failed;
-  const waiting = Math.max(0, status.total - settled);
+  const photosBusy = status.total > 0 || status.items.length > 0 || !!importing;
+  // The filter is offered only while both queues have something to tell apart.
+  const sourceShown: UploadFilter = (photosBusy && myFiles) || into ? source : "all";
+  const totals = uploadTotals(status, myFiles, sourceShown);
+  const myFilesRunning = sourceShown !== "photos" && !!myFiles?.running;
+  const photosRunning = sourceShown !== "myfiles" && running;
+  const anyRunning = photosRunning || myFilesRunning;
+  const myFilesFailed =
+    sourceShown !== "photos" &&
+    !myFiles?.running &&
+    (myFiles?.items.some((it) => (it.status === "failed" || it.status === "pending") && it.folderUid) ?? false);
+  const settled = totals.done + totals.skipped + totals.failed;
+  const waiting = Math.max(0, totals.total - settled);
   // Before anything is queued the bar belongs to the import, even over the totals of an
   // upload that finished earlier: its bytes while a zip downloads or unpacks, and a moving
   // bar, with no percentage, through the steps that have no count.
-  const importOnly = importOwnsBar(importing, running);
+  const importOnly = sourceShown !== "myfiles" && importOwnsBar(importing, running) && !myFilesRunning;
   const importShare = importOnly ? importFraction(importing) : null;
   const importUncounted = importOnly && importShare === null;
-  const progress = importShare ?? (status.total > 0 ? settled / status.total : 0);
-  const moved = status.moveResult;
-  const busy = status.total > 0 || status.items.length > 0 || !!importing;
-  const message = error || pickError || (nothingFound ? t("upload.nothingFound") : "") || status.importError;
+  const progress = importShare ?? (totals.total > 0 ? settled / totals.total : 0);
+  const moved = sourceShown !== "myfiles" ? status.moveResult : undefined;
+  const busy = photosBusy || !!myFiles || syncSending;
+  const importErrorKeys: Record<string, string> = {
+    [IMPORT_NOTHING_FOUND]: "upload.nothingFound",
+    [IMPORT_STORAGE_FULL]: "upload.importStorageFull",
+    [IMPORT_ARCHIVE_DAMAGED]: "upload.importArchiveDamaged",
+    [IMPORT_SOURCE_UNREADABLE]: "upload.importSourceUnreadable",
+    [IMPORT_FAILED]: "upload.importFailed",
+  };
+  const importError = status.importError ? t(importErrorKeys[status.importError] ?? "upload.importFailed") : undefined;
+  const message =
+    error ||
+    pickError ||
+    (nothingFound ? t("upload.nothingFound") : "") ||
+    (notMedia > 0 ? tn("upload.notMedia", notMedia) : "") ||
+    importError;
 
   const counts: Record<Exclude<Show, "all">, number> = {
-    done: status.done,
+    done: totals.done,
     waiting,
-    skipped: status.skipped,
-    failed: status.failed,
+    skipped: totals.skipped,
+    failed: totals.failed,
   };
   // A count picked from the summary that has since gone to nothing shows everything again.
   const showing: Show = show !== "all" && counts[show] === 0 ? "all" : show;
   const chips: [Exclude<Show, "all">, string][] = [
-    ["done", t("upload.doneCount", { count: status.done })],
-    ["waiting", t("upload.waitingCount", { count: waiting })],
-    ["skipped", t("upload.alreadyThere", { count: status.skipped })],
-    ["failed", t("upload.failedCount", { count: status.failed })],
+    ["done", tn("upload.doneCount", totals.done)],
+    ["waiting", tn("upload.waitingCount", waiting)],
+    ["skipped", tn("upload.alreadyThere", totals.skipped)],
+    ["failed", tn("upload.failedCount", totals.failed)],
   ];
 
   const rows = useMemo(
     () =>
-      status.items
+      uploadRows(status.items, myFiles?.items ?? [], syncUploads)
         .map((it, i) => ({ it, i }))
-        .filter(({ it }) => itemShown(it, showing))
+        .filter(({ it }) => rowShown(it, sourceShown) && itemShown(it, showing))
         .sort((a, b) => RANK[a.it.status] - RANK[b.it.status] || a.i - b.i),
-    [status.items, showing],
+    [status.items, myFiles?.items, syncUploads, sourceShown, showing],
   );
+  const shownRows = (sourceShown !== "myfiles" ? status.items.length : 0) + (sourceShown !== "photos" ? (myFiles?.items.length ?? 0) : 0);
+  const allRows =
+    (sourceShown !== "myfiles" ? (status.itemsTotal ?? status.items.length) : 0) +
+    (sourceShown !== "photos" ? (myFiles?.itemsTotal ?? 0) : 0);
+
+  const cancelShown = () => {
+    if (photosRunning || (sourceShown !== "myfiles" && importing)) cancel();
+    if (myFilesRunning) void myFilesApi.uploadCancel().catch(() => {});
+  };
+  const clearShown = () => {
+    if (sourceShown !== "myfiles") clear();
+    if (sourceShown !== "photos" && myFiles) void myFilesApi.uploadClear().then(readMyFiles, () => {});
+  };
+  const retryMyFiles = () => void myFilesApi.uploadRetry().then(readMyFiles, (e) => setPickError(String(e)));
+
+  const destinationOf = (row: UploadRow) => {
+    const d = row.destination;
+    if (d.kind === "album") return <span className="up-album">{d.name}</span>;
+    if (d.kind === "photos") return <span className="up-album">{t("nav.photos")}</span>;
+    if (d.kind === "computer") return <span className="up-album">{myFilesPlace(d.folder, d.path)}</span>;
+    const place = myFilesPlace(t("myFilesView.title"), d.path);
+    return onOpenMyFilesFolder && d.folderUid ? (
+      <button className="up-album up-place" title={place} onClick={() => onOpenMyFilesFolder(d.folderUid, d.path)}>
+        {place}
+      </button>
+    ) : (
+      <span className="up-album">{place}</span>
+    );
+  };
 
   const pickers = (
     <>
       <button className="up-btn ghost" onClick={() => pick(true)}>
-        {t("upload.chooseFolder")}
+        {t("upload.folder")}
       </button>
       <button className="up-btn" onClick={() => pick(false)}>
-        {t("upload.chooseFiles")}
+        {t("upload.files")}
       </button>
     </>
   );
@@ -277,20 +448,30 @@ export function Upload({ status, running, error, nothingFound, start, startImpor
         <div className="up-spacer" data-tauri-drag-region />
         {busy && (
           <div className="up-headactions">
-            <button
-              className="up-btn ghost"
-              disabled={!!importing}
-              onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect();
-                setImportMenu({ x: r.left, y: r.bottom + 6, target: null });
-              }}
-            >
-              {t("upload.import")}
-            </button>
+            {!into && (
+              <button
+                className="up-btn ghost"
+                disabled={!!importing}
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setImportMenu({ x: r.left, y: r.bottom + 6, target: null });
+                }}
+              >
+                {t("upload.import")}
+              </button>
+            )}
             {pickers}
           </div>
         )}
       </header>
+
+      {into && busy && (
+        <p className="up-into">
+          {t("upload.toPlace", {
+            place: myFilesPlace(t("myFilesView.title"), into.path),
+          })}
+        </p>
+      )}
 
       {/* What the app is doing besides uploads, so a "syncing" up top is never left unexplained. */}
       {sync && (
@@ -303,25 +484,39 @@ export function Upload({ status, running, error, nothingFound, start, startImpor
             <p className="up-syncwhy">{sync.why}</p>
             {sync.total > 0 && (
               <div className="up-bar">
-                <div className="up-barfill" style={{ width: `${Math.round((sync.done / sync.total) * 100)}%` }} />
+                <div
+                  className="up-barfill"
+                  style={{
+                    width: `${Math.round((sync.done / sync.total) * 100)}%`,
+                  }}
+                />
               </div>
             )}
           </div>
         </div>
       )}
 
-      {!busy ? (
+      {!busy && myFilesRead === undefined ? null : !busy ? (
         <div className="up-stage">
           <div className="up-drop">
             <div className="up-dropicon">
               <UploadArrowIcon size={30} />
             </div>
-            <p className="up-droptitle">{t("upload.dropHint")}</p>
-            <p className="up-dropsub">{t("upload.dropSub")}</p>
+            <p className="up-droptitle">{t(into ? "upload.myFilesDropHint" : "upload.dropHint")}</p>
+            <p className="up-dropsub">
+              {into
+                ? t("upload.myFilesDropSub", {
+                    place: myFilesPlace(t("myFilesView.title"), into.path),
+                  })
+                : t("upload.dropSub")}
+            </p>
             <div className="up-actions">{pickers}</div>
             {deviceCopy && (
               <p className="up-dropsub">
-                {t("upload.deviceCopying", { copied: deviceCopy.copied, total: deviceCopy.total })}
+                {t("upload.deviceCopying", {
+                  copied: deviceCopy.copied,
+                  total: deviceCopy.total,
+                })}
               </p>
             )}
           </div>
@@ -329,94 +524,129 @@ export function Upload({ status, running, error, nothingFound, start, startImpor
           {message && <p className="up-error">{message}</p>}
 
           {/* An export from another service: its dates, places and albums come with it. */}
-          <div className="up-import">
-            <p className="up-importtitle">{t("upload.importTitle")}</p>
-            <p className="up-importsub">{t("upload.importSub")}</p>
-            <div className="up-actions">
-              <button className="up-btn ghost" onClick={() => pickExport(false)}>
-                {t("upload.importZip")}
-              </button>
-              <button className="up-btn ghost" onClick={() => pickExport(true)}>
-                {t("upload.importFolder")}
-              </button>
+          {!into && (
+            <div className="up-import">
+              <p className="up-importtitle">{t("upload.importTitle")}</p>
+              <p className="up-importsub">{t("upload.importSub")}</p>
+              <div className="up-actions">
+                <button className="up-btn ghost" onClick={() => pickExport(false)}>
+                  {t("upload.importZip")}
+                </button>
+                <button className="up-btn ghost" onClick={() => pickExport(true)}>
+                  {t("upload.importFolder")}
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       ) : (
         <div className="up-body">
-          <div className="up-summary">
-            <div className="up-sumtop">
-              {!importUncounted && <span className="up-percent">{Math.floor(progress * 100)}%</span>}
-              <span className="up-sumtext">
-                <span className="up-sumtitle">
-                  {status.total === 0
-                    ? importLine
-                    : status.albumStep
-                      ? t("upload.albumStep", {
-                          album: status.albumStep.album,
-                          added: status.albumStep.added,
-                          total: status.albumStep.total,
-                        })
-                      : t(running ? "upload.progressRunning" : "upload.progressFinished", {
-                          settled,
-                          total: status.total,
-                        })}
+          {(photosBusy || !!myFiles) && (
+            <div className="up-summary">
+              <div className="up-sumtop">
+                {!importUncounted && <span className="up-percent">{Math.floor(progress * 100)}%</span>}
+                <span className="up-sumtext">
+                  <span className="up-sumtitle">
+                    {totals.total === 0
+                      ? importLine
+                      : status.albumStep && sourceShown !== "myfiles"
+                        ? t("upload.albumStep", {
+                            album: status.albumStep.album,
+                            added: status.albumStep.added,
+                            total: status.albumStep.total,
+                          })
+                        : tn(anyRunning ? "upload.progressRunning" : "upload.progressFinished", totals.total, {
+                            settled,
+                            total: totals.total,
+                          })}
+                  </span>
+                  {status.albumStep && sourceShown !== "myfiles" && (
+                    <span className="up-sumsub">
+                      {tn(settled < totals.total ? "upload.progressRunning" : "upload.progressFinished", totals.total, {
+                        settled,
+                        total: totals.total,
+                      })}
+                    </span>
+                  )}
+                  {sourceShown !== "myfiles" &&
+                    status.albumNotes?.map((n, i) => (
+                      <span key={i} className="up-sumsub">
+                        {n.kind === "split"
+                          ? t("upload.albumSplit", {
+                              album: n.album,
+                              part: n.part,
+                              moved: n.moved,
+                            })
+                          : tn("upload.albumFailed", n.count, { album: n.album })}
+                      </span>
+                    ))}
+                  {importing && sourceShown !== "myfiles" && totals.total > 0 && <span className="up-sumsub">{importLine}</span>}
+                  {moved && !running && (
+                    <span className="up-sumsub">
+                      {t("upload.myFilesMoved", {
+                        moved: moved.moved,
+                        kept: moved.kept,
+                      })}
+                    </span>
+                  )}
+                  {sourceShown !== "myfiles" && !!status.saved && status.saved > 0 && (
+                    <span className="up-sumsub">
+                      {t("upload.compressSaved", {
+                        size: formatBytes(status.saved),
+                      })}
+                    </span>
+                  )}
                 </span>
-                {status.albumStep && (
-                  <span className="up-sumsub">
-                    {t(settled < status.total ? "upload.progressRunning" : "upload.progressFinished", {
-                      settled,
-                      total: status.total,
-                    })}
-                  </span>
+                <span className="up-spacer" />
+                {myFilesFailed && !anyRunning && (
+                  <button className="up-btn ghost small" onClick={retryMyFiles}>
+                    {t("upload.retryFailed")}
+                  </button>
                 )}
-                {status.albumNotes?.map((n, i) => (
-                  <span key={i} className="up-sumsub">
-                    {n.kind === "split"
-                      ? t("upload.albumSplit", { album: n.album, part: n.part, moved: n.moved })
-                      : t("upload.albumFailed", { album: n.album, count: n.count })}
-                  </span>
-                ))}
-                {importing && status.total > 0 && <span className="up-sumsub">{importLine}</span>}
-                {moved && !running && (
-                  <span className="up-sumsub">
-                    {t("upload.myFilesMoved", { moved: moved.moved, kept: moved.kept })}
-                  </span>
+                <button className="up-btn ghost small" onClick={anyRunning || importing ? cancelShown : clearShown}>
+                  {t(anyRunning || importing ? "common.cancel" : "upload.clear")}
+                </button>
+              </div>
+              <div className="up-bar">
+                {importUncounted ? (
+                  <div className="up-barfill up-barfill-moving" />
+                ) : (
+                  <div className="up-barfill" style={{ width: `${progress * 100}%` }} />
                 )}
-                {!!status.saved && status.saved > 0 && (
-                  <span className="up-sumsub">{t("upload.compressSaved", { size: formatBytes(status.saved) })}</span>
-                )}
-              </span>
-              <span className="up-spacer" />
-              <button className="up-btn ghost small" onClick={running || importing ? cancel : clear}>
-                {t(running || importing ? "common.cancel" : "upload.clear")}
-              </button>
-            </div>
-            <div className="up-bar">
-              {importUncounted ? (
-                <div className="up-barfill up-barfill-moving" />
-              ) : (
-                <div className="up-barfill" style={{ width: `${progress * 100}%` }} />
-              )}
-            </div>
-            {status.total > 0 && (
-              <div className="up-chips">
-                {chips
-                  .filter(([key]) => counts[key] > 0)
-                  .map(([key, label]) => (
+              </div>
+              {photosBusy && (myFiles || into) && (
+                <div className="up-sources" role="group">
+                  {UPLOAD_FILTERS.map((f) => (
                     <button
-                      key={key}
-                      className={`up-chip ${key} ${showing === key ? "on" : ""}`}
-                      aria-pressed={showing === key}
-                      onClick={() => setShow(showing === key ? "all" : key)}
+                      key={f}
+                      className={`g-chip ${sourceShown === f ? "sel" : ""}`}
+                      aria-pressed={sourceShown === f}
+                      onClick={() => setSource(f)}
                     >
-                      <span className="up-chipdot" />
-                      {label}
+                      {t(f === "all" ? "filter.mediaAll" : f === "photos" ? "nav.photos" : "myFilesView.title")}
                     </button>
                   ))}
-              </div>
-            )}
-          </div>
+                </div>
+              )}
+              {totals.total > 0 && (
+                <div className="up-chips">
+                  {chips
+                    .filter(([key]) => counts[key] > 0)
+                    .map(([key, label]) => (
+                      <button
+                        key={key}
+                        className={`up-chip ${key} ${showing === key ? "on" : ""}`}
+                        aria-pressed={showing === key}
+                        onClick={() => setShow(showing === key ? "all" : key)}
+                      >
+                        <span className="up-chipdot" />
+                        {label}
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Above the list and never inside its height: a long message scrolls in its
               own box, so it can never squeeze the files out of view. */}
@@ -431,9 +661,12 @@ export function Upload({ status, running, error, nothingFound, start, startImpor
                   {t("upload.showAll")}
                 </button>
               ) : (
-                (status.itemsTotal ?? 0) > status.items.length && (
+                allRows > shownRows && (
                   <span className="up-rows">
-                    {t("upload.showingRows", { shown: status.items.length, total: status.itemsTotal ?? 0 })}
+                    {tn("upload.showingRows", shownRows, {
+                      shown: shownRows,
+                      total: allRows,
+                    })}
                   </span>
                 )
               )}
@@ -442,25 +675,23 @@ export function Upload({ status, running, error, nothingFound, start, startImpor
               <p className="up-empty">{t("upload.queueEmpty")}</p>
             ) : (
               <ul className="up-list">
-                {rows.map(({ it, i }) => {
+                {rows.map(({ it }) => {
                   const p = itemProgress(it);
                   return (
-                    <li className={`up-item ${it.status}`} key={`${it.name}-${i}`}>
+                    <li className={`up-item ${it.status}`} key={it.key}>
                       <StateMark item={it} />
                       <span className="up-itemmain">
                         <span className="up-name" title={it.name}>
                           {it.name}
                         </span>
-                        {it.status === "failed" && it.error ? (
-                          <span className="up-reason">{it.error}</span>
-                        ) : it.album ? (
-                          <span className="up-album">{it.album}</span>
-                        ) : null}
+                        {it.status === "failed" && it.error ? <span className="up-reason">{it.error}</span> : destinationOf(it)}
                       </span>
                       <span className="up-state">
                         {it.status === "uploading"
                           ? it.compressing !== undefined
-                            ? t("upload.statusCompressing", { n: Math.floor(it.compressing * 100) })
+                            ? t("upload.statusCompressing", {
+                                n: Math.floor(it.compressing * 100),
+                              })
                             : p !== null
                               ? `${Math.floor(p * 100)}%`
                               : t("upload.statusUploading")
@@ -487,8 +718,16 @@ export function Upload({ status, running, error, nothingFound, start, startImpor
           y={importMenu.y}
           onClose={() => setImportMenu(null)}
           actions={[
-            { key: "zip", label: t("upload.importZip"), onSelect: () => void pickExport(false) },
-            { key: "folder", label: t("upload.importFolder"), onSelect: () => void pickExport(true) },
+            {
+              key: "zip",
+              label: t("upload.importZip"),
+              onSelect: () => void pickExport(false),
+            },
+            {
+              key: "folder",
+              label: t("upload.importFolder"),
+              onSelect: () => void pickExport(true),
+            },
           ]}
         />
       )}

@@ -20,23 +20,40 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { rpc } from "../lib/rpc";
-import { afterStreamFailed, videoStreamUrl } from "../lib/thumbStore";
+import { afterStreamFailed, videoConvertUrl, videoStreamUrl } from "../lib/thumbStore";
+import { cachedDuration } from "../lib/durations";
+import { isWindows } from "../lib/platform";
+import {
+  NATIVE,
+  afterPlaying,
+  afterTrouble,
+  convertedUrl,
+  isConverted,
+  isFormatError,
+  nativeMayPlay,
+  playsHevc,
+  seekTo,
+  type Playing,
+} from "../lib/videoPlayback";
 import { knownName, learnNames, rememberName } from "../lib/photoNames";
 import { downloadPhotos, explorerMode } from "../lib/download";
 import { pinOffline, unpinOffline } from "../lib/offline";
 import { cachedPreview, dropPreview, loadPreview } from "../lib/previewStore";
-import { fetchOriginal, releaseOriginal } from "../lib/originalStore";
+import { fetchOriginal, originalUnavailable, releaseOriginal } from "../lib/originalStore";
 import { useCloudMedia, type CloudItem } from "../hooks/useCloudMedia";
 import { useProgressiveImage } from "../hooks/useProgressiveImage";
 import { formatBytes, formatDate, dimensionsOf } from "../lib/format";
 import { Confirm } from "./Confirm";
 import { ShareDialog } from "./ShareDialog";
 import { AlbumPicker } from "./AlbumDialogs";
+import { PhotoAlbums, useAlbumList } from "./PhotoAlbums";
+import type { Album } from "../views/Albums";
 import { ContextMenu, type MenuAction } from "./ContextMenu";
 import { ViewerShell, type ViewerStage } from "./ViewerShell";
+import { LightboxMyFiles, type MyFilesSource } from "./LightboxMyFiles";
 import {
   CalendarIcon,
   PlaceIcon,
@@ -46,6 +63,7 @@ import {
   DownloadIcon,
   FolderOpenIcon,
   HeartIcon,
+  InfoIcon,
   LibraryAddIcon,
   LibraryRemoveIcon,
   OfflinePinIcon,
@@ -56,20 +74,27 @@ import {
   TrashIcon,
   VisibilityIcon,
   VisibilityOffIcon,
+  PrivacyTipIcon,
 } from "./icons";
 import { PhotoEditor } from "./PhotoEditor";
 import { Slideshow } from "./Slideshow";
 import { MotionClip } from "./MotionClip";
-import { CameraSection, DetailsSection, PlaceSection } from "./DetailsSections";
+import { CameraSection, DetailsSection, PlaceSection, useFilePlace } from "./DetailsSections";
+import { AdvancedRows, SignatureBanner } from "./NodeDetailsParts";
+import { authorShown, signatureState, type AuthorCheck } from "../lib/nodeDetails";
+import { fileTypeLabel, mediaTypeShown } from "../lib/filePreview";
 import { motionKindOf, type ClipPayload } from "../lib/motion";
 import { nodeDevice, nodePlace } from "../lib/cameraFacts";
 import { VideoEditor } from "./VideoEditor";
 import { DateEditPanel } from "./DateEditPanel";
 import { PlaceEditPanel } from "./PlaceEditPanel";
 import { MetaEditPanel, PhotoDescription, type MetaKind } from "./MetaEditPanel";
-import { cloudEditorSource, isEditableImage, saveCloudEdit } from "../lib/cloudEditor";
+import { cloudEditorSource, isEditableImage, isRawPhoto, saveCloudEdit } from "../lib/cloudEditor";
+import { SAVE_WARN_MS, saveChoices, savedMessage, type SaveOutcome } from "../lib/editSave";
 import { TAG, withFavorite } from "../lib/tags";
-import { useT } from "../lib/i18n";
+import { offeredFor } from "../lib/hiddenActions";
+import { useClearAfter } from "../hooks/useClearAfter";
+import { useT, useTn } from "../lib/i18n";
 import "../styles/Lightbox.css";
 
 type Details = {
@@ -87,9 +112,16 @@ type Details = {
   extra: Record<string, unknown> | null;
   tags: number[];
   albumCount: number;
+  /** The albums the photo is in; absent while only the offline copies can be read. */
+  albumUids?: string[];
   isShared: boolean;
   isSharedPublicly: boolean;
   owner: string | null;
+  /** The photo's signers and Easy Switch flag; absent while only the offline copies can be read. */
+  keyAuthor?: AuthorCheck;
+  nameAuthor?: AuthorCheck;
+  contentAuthor?: AuthorCheck;
+  imported?: boolean;
 };
 
 type Props = {
@@ -142,6 +174,8 @@ type Props = {
   detailsExtra?: ReactNode;
   /** Moving the photo into Hidden or out of it; absent where neither applies. */
   hiding?: { hidden: boolean; toggle: () => void };
+  /** The photo is in Hidden: what would take it out of there is not offered (`offeredWhenHidden`). */
+  inHidden?: boolean;
   /** Opens with this side panel already out, as an album's "Contents" asks. */
   openWith?: "contents";
   /** Opens straight into the slideshow, as an album's "Play slideshow" asks. */
@@ -161,6 +195,8 @@ type Props = {
    * where the album is the reader's own, so a shared album never offers it.
    */
   onRemovedFromAlbum?: (uid: string) => void;
+  /** Shows the photo's albums in the details, a cover opening its album; absent for hidden or shared photos. */
+  onOpenAlbum?: (album: Album) => void;
 };
 
 /**
@@ -183,6 +219,8 @@ const SETTLE_MS = 250;
 /** How many times a stream that failed while playing is opened again before the whole file is tried. */
 const STREAM_RETRIES = 2;
 
+const canPlayType = (type: string) => document.createElement("video").canPlayType(type);
+
 /** Decode base64 video bytes (from the sidecar) into a playable Blob. */
 function b64ToBlob(b64: string, mime: string): Blob {
   const bin = atob(b64);
@@ -191,12 +229,20 @@ function b64ToBlob(b64: string, mime: string): Blob {
   return new Blob([bytes], { type: mime });
 }
 
+// The original's place in the viewer's progressive sources: thumbnail, preview, original.
+const ORIGINAL_RANK = 2;
+
+/** With `myFile` it shows a folder of My files, sharing only the shell, so no My files uid meets a Photos call. */
+export function Lightbox(props: Props | { myFile: MyFilesSource }) {
+  return "myFile" in props ? <LightboxMyFiles myFile={props.myFile} /> : <PhotoLightbox {...props} />;
+}
+
 /**
  * The viewer for a photo in Proton. The stage, the navigation, the keyboard and
  * the panel around the rows are the shared shell; what is left here is the
  * actions that need an account and the SDK lookup that fills the rows.
  */
-export function Lightbox({
+function PhotoLightbox({
   uid,
   fallbackUrl,
   hasPrev,
@@ -219,20 +265,24 @@ export function Lightbox({
   onJump,
   detailsExtra,
   hiding,
+  inHidden = false,
   openWith,
   startSlideshow = false,
   onDateEditStarted,
   onCompress,
   onMakeGif,
   onRemovedFromAlbum,
+  onOpenAlbum,
 }: Props) {
   const t = useT();
+  const tn = useTn();
   const neighbours = useCloudMedia(items, index, onJump);
   // Both carry the photo they belong to. A uid change re-renders before the effect
   // below can clear them, so an untagged value would spend that render paired with the
   // new photo — showing the one just stepped away from under the new photo's name.
   const [preview, setPreview] = useState<{ uid: string; url: string | null } | null>(null);
   const [original, setOriginal] = useState<{ uid: string; url: string | null } | null>(null);
+  const [undrawable, setUndrawable] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(true);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   // The video whose stream would not play, so it is fetched whole instead.
@@ -247,6 +297,10 @@ export function Lightbox({
   const [videoState, setVideoState] = useState<"idle" | "loading" | "ready" | "toolarge" | "error">(
     "idle",
   );
+  // On Windows, a video the webview cannot play is played as a copy made while it plays, from
+  // `startS` seconds in; its length is the one Drive keeps, which the copy cannot tell the player.
+  const [play, setPlay] = useState<Playing & { uid: string }>({ uid, ...NATIVE });
+  const [lengthS, setLengthS] = useState<{ uid: string; s: number } | null>(null);
   const [details, setDetails] = useState<Details | null>(null);
   // The names of the open photo and those around it, asked of the sidecar's cache as the
   // reader steps, so the title shows a photo's name the moment it opens rather than "…"
@@ -276,9 +330,15 @@ export function Lightbox({
   const [sharing, setSharing] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editingVideo, setEditingVideo] = useState(false);
-  // The last saved edit is a copy that did not get into `album`.
-  const missedAlbum = useRef(false);
   const [error, setError] = useState("");
+  // What a save that did not go as asked says (the original kept, an album missed); it outlasts the move to the edit.
+  const [saveWarn, setSaveWarn] = useState("");
+  const clearSaveWarn = useCallback((shown: string) => setSaveWarn((now) => (now === shown ? "" : now)), []);
+  useClearAfter(saveWarn, clearSaveWarn, SAVE_WARN_MS);
+  const warnAfterSave = (outcome: SaveOutcome, media: "photo" | "video") => {
+    const said = savedMessage(outcome, media);
+    if (said.warn) setSaveWarn(t(said.key));
+  };
   // Our own optimistic flip, which outranks both sources below until the uid
   // changes. Cleared on failure, so the heart falls back to the truth.
   const [favOverride, setFavOverride] = useState<boolean | null>(null);
@@ -321,13 +381,28 @@ export function Lightbox({
   const fav: boolean | null =
     favOverride ?? isFavorite ?? (details ? details.tags.includes(TAG.Favorite) : null);
 
-  // The cloud editor opens what sharp can decode; HEIC and RAW keep only the viewer, so
-  // the Edit control is hidden for those rather than offering an edit that would fail.
-  const canEditPhoto = editable && !isVideo && !!details && isEditableImage(details.mediaType, details.name);
+  // The cloud editor opens what sharp or the app's ffmpeg can decode; a camera raw file keeps
+  // the Edit control, which says it cannot be edited rather than opening an edit that would fail.
+  const isRaw = !!details && isRawPhoto(details.mediaType, details.name);
+  const canEditPhoto = editable && !isVideo && !!details && (isRaw || isEditableImage(details.mediaType, details.name));
   // A video opens the video editor, which downloads it to a temporary file of its own.
   const canEditVideo = editable && isVideo && !!details;
-  const canEdit = canEditPhoto || canEditVideo;
-  const startEdit = () => (isVideo ? setEditingVideo(true) : setEditing(true));
+  const canEdit = (canEditPhoto || canEditVideo) && offeredFor(inHidden, "edit");
+  const canAddToAlbum = offeredFor(inHidden, "album");
+  const canShare = offeredFor(inHidden, "share");
+  const makeGif = offeredFor(inHidden, "makeGif") ? onMakeGif : undefined;
+  const compress = offeredFor(inHidden, "compress") ? onCompress : undefined;
+  const rawNotice = t("editor.rawUnsupported");
+  const clearRawNotice = useCallback(
+    (shown: string) => setError((now) => (now === shown ? "" : now)),
+    [],
+  );
+  useClearAfter(error === rawNotice ? error : "", clearRawNotice);
+  const startEdit = () => {
+    if (isRaw && !isVideo) setError(rawNotice);
+    else if (isVideo) setEditingVideo(true);
+    else setEditing(true);
+  };
 
   useEffect(() => {
     setError("");
@@ -343,6 +418,7 @@ export function Lightbox({
     setFavOverride(null);
     setVideoUrl(null);
     setVideoState("idle");
+    setPlay((p) => (p.uid === uid ? p : { uid, ...NATIVE }));
 
     let cancelled = false;
     // Resolves true once this photo has been the one on screen for long enough to be
@@ -479,6 +555,50 @@ export function Lightbox({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uid, isVideo, openKind, streamFailed]);
 
+  const convertBase = isWindows && isVideo ? videoConvertUrl(uid) : null;
+  const playNow = play.uid === uid ? play : { uid, ...NATIVE };
+  const converting = !!convertBase && isConverted(playNow.step);
+
+  // A type the webview says it cannot play goes to the copy as soon as the details name it.
+  const mediaType = details?.mediaType ?? "";
+  useEffect(() => {
+    if (!convertBase || !mediaType.startsWith("video/") || nativeMayPlay(mediaType, canPlayType)) return;
+    setPlay((p) => (p.uid === uid && p.step === "native" ? { uid, step: "converted", startS: 0, playedS: null } : p));
+  }, [uid, convertBase, mediaType]);
+
+  useEffect(() => {
+    if (!converting || lengthS?.uid === uid) return;
+    const known = cachedDuration(uid);
+    if (typeof known === "number") {
+      setLengthS({ uid, s: known / 1000 });
+      return;
+    }
+    let cancelled = false;
+    void rpc<{ uid: string; durationMs: number }[]>("getDurations", { uids: [uid] })
+      .then((found) => {
+        if (!cancelled) setLengthS({ uid, s: (found.find((d) => d.uid === uid)?.durationMs ?? 0) / 1000 });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [uid, converting, lengthS?.uid]);
+
+  /** The next step down the ladder for the video on screen; the message once none is left. */
+  function playDown(atS = 0) {
+    const next = afterTrouble(playNow, atS, !!convertBase);
+    // A type the webview plays whose copies failed too is fetched whole once, as a stream that
+    // would not play always was, before the message: the trouble may have been the download.
+    if (next.step === "failed" && streamFailed !== uid && nativeMayPlay(mediaType, canPlayType)) {
+      setPlay({ uid, ...NATIVE });
+      setVideoUrl(null);
+      setVideoState("loading");
+      setStreamFailed(uid);
+      return;
+    }
+    setPlay({ uid, ...next });
+  }
+
   async function trash() {
     if (busy) return;
     setBusy(true);
@@ -512,6 +632,28 @@ export function Lightbox({
       const failure = results.find((r) => !r.ok);
       if (failure) setError(failure.error ?? t("albums.removePartial", { ok: 0, failed: 1 }));
       else onRemovedFromAlbum(uid);
+    } catch (e) {
+      setError(String(e));
+    }
+    setBusy(false);
+  }
+
+  /** Takes the photo out of one of its albums from the details, without a confirm, as the phone does. */
+  async function leaveAlbum(albumUid: string) {
+    if (albumUid === album && onRemovedFromAlbum) return removeFromAlbum();
+    if (busy) return;
+    const at = uid;
+    setBusy(true);
+    setError("");
+    try {
+      const results = await rpc<{ uid: string; ok: boolean; error?: string }[]>(
+        "removePhotosFromAlbum",
+        { albumUid, uids: [at] },
+      );
+      const failure = results.find((r) => !r.ok);
+      if (failure) setError(failure.error ?? t("albums.removePartial", { ok: 0, failed: 1 }));
+      else if (shownUid.current === at)
+        setDetails((d) => (d?.albumUids ? { ...d, albumUids: d.albumUids.filter((u) => u !== albumUid) } : d));
     } catch (e) {
       setError(String(e));
     }
@@ -619,10 +761,24 @@ export function Lightbox({
 
   // Add this photo to an album, from the right-click menu's picker.
   async function addToAlbum(albumUid: string) {
+    const at = uid;
+    if (details?.uid === at && details.albumUids?.includes(albumUid)) {
+      setPickingAlbum(false);
+      return;
+    }
     setBusy(true);
     setError("");
     try {
-      await rpc("addPhotosToAlbum", { albumUid, uids: [uid] });
+      const results = await rpc<{ uid: string; ok: boolean; already?: boolean; error?: string }[]>("addPhotosToAlbum", {
+        albumUid,
+        uids: [at],
+      });
+      const failure = results.find((r) => !r.ok && !r.already);
+      if (failure) setError(failure.error ?? t("albums.addPartial", { ok: 0, failed: 1 }));
+      else if (shownUid.current === at)
+        setDetails((d) =>
+          d?.albumUids && !d.albumUids.includes(albumUid) ? { ...d, albumUids: [...d.albumUids, albumUid] } : d,
+        );
       setPickingAlbum(false);
     } catch (e) {
       setError(String(e));
@@ -632,31 +788,54 @@ export function Lightbox({
     }
   }
 
+  const albumUids =
+    onOpenAlbum && details?.uid === uid && Array.isArray(details.albumUids) ? details.albumUids : null;
+  const albumList = useAlbumList(albumUids);
+
   const dims = dimensionsOf(details?.extra ?? null);
+  const claimedPlace = details?.uid === uid ? nodePlace(details.extra) : null;
+  const filePlace = useFilePlace(uid, details?.uid === uid && !claimedPlace);
   const motionKind = isVideo ? null : motionKindOf(details?.tags);
 
   // The photo, at the best quality that has arrived: the grid thumbnail the caller
   // already had, then the preview, then the full-resolution file. Each step waits until
   // it can be painted, so the picture only ever gets sharper and never blinks. Anything
   // still tagged with the previous photo counts as not yet arrived.
-  const stillSrc = useProgressiveImage(uid, [
-    fallbackUrl,
-    preview?.uid === uid ? preview.url : null,
-    original?.uid === uid ? original.url : null,
-  ]);
+  const stillSrc = useProgressiveImage(
+    uid,
+    [fallbackUrl, preview?.uid === uid ? preview.url : null, original?.uid === uid ? original.url : null],
+    (rank) => {
+      if (rank === ORIGINAL_RANK) setUndrawable(uid);
+    },
+  );
+
+  const fullSizeUnavailable = !isVideo && originalUnavailable(uid, original, undrawable);
 
   const stage: ViewerStage = isVideo
     ? {
         kind: "video",
         // The editor shows the video itself, so the viewer's copy stops playing under it.
-        url: videoState === "ready" && !editingVideo ? videoUrl : null,
+        url: editingVideo
+          ? null
+          : converting && convertBase
+            ? convertedUrl(convertBase, playNow.step, playNow.startS, playsHevc(canPlayType))
+            : playNow.step !== "failed" && videoState === "ready"
+              ? videoUrl
+              : null,
         poster: stillSrc,
-        startAt: resumeAt?.uid === uid ? resumeAt.at : undefined,
+        startAt: !converting && resumeAt?.uid === uid ? resumeAt.at : undefined,
+        timeline: converting
+          ? {
+              offsetS: playNow.startS,
+              durationS: lengthS?.uid === uid ? lengthS.s : 0,
+              seek: (s: number) => setPlay((p) => (p.uid === uid ? seekTo(p, s, lengthS?.uid === uid ? lengthS.s : 0) : p)),
+            }
+          : undefined,
         note: editingVideo
           ? null
           : videoState === "toolarge"
             ? t("viewer.videoTooLarge")
-            : videoState === "error"
+            : videoState === "error" || playNow.step === "failed"
               ? t("viewer.videoError")
               : t("viewer.videoLoading"),
       }
@@ -668,7 +847,7 @@ export function Lightbox({
     {
       key: "favorite",
       label: t(fav ? "selection.unfavorite" : "selection.favorite"),
-      icon: <HeartIcon size={14} filled={!!fav} />,
+      icon: <HeartIcon filled={!!fav} />,
       disabled: fav === null || busy,
       onSelect: () => void toggleFavorite(),
     },
@@ -677,22 +856,26 @@ export function Lightbox({
           {
             key: "edit",
             label: t("editor.edit"),
-            icon: <PencilIcon size={14} />,
+            icon: <PencilIcon />,
             disabled: busy,
             onSelect: startEdit,
           },
         ]
       : []),
-    {
-      key: "album",
-      label: t("selection.addToAlbum"),
-      icon: <LibraryAddIcon size={14} />,
-      onSelect: () => setPickingAlbum(true),
-    },
+    ...(canAddToAlbum
+      ? [
+          {
+            key: "album",
+            label: t("selection.addToAlbum"),
+            icon: <LibraryAddIcon />,
+            onSelect: () => setPickingAlbum(true),
+          },
+        ]
+      : []),
     {
       key: "offline",
       label: t(isOffline ? "selection.offlineRemove" : "selection.offlineAdd"),
-      icon: <OfflinePinIcon size={14} />,
+      icon: <OfflinePinIcon />,
       disabled: busy,
       onSelect: () => void toggleOffline(),
     },
@@ -703,7 +886,7 @@ export function Lightbox({
         : explorer
           ? t("viewer.download")
           : t("viewer.saveToFolder"),
-      icon: isLocal ? <CloudIcon size={14} /> : <DownloadIcon size={14} />,
+      icon: isLocal ? <CloudIcon /> : <DownloadIcon />,
       disabled: busy,
       onSelect: () => void (isLocal ? freeUp() : download()),
     },
@@ -712,23 +895,27 @@ export function Lightbox({
           {
             key: "reveal",
             label: t("selection.showInFolder"),
-            icon: <FolderOpenIcon size={14} />,
+            icon: <FolderOpenIcon />,
             onSelect: () => void invoke("reveal_photo", { uid }).catch(() => {}),
           },
         ]
       : []),
-    {
-      key: "share",
-      label: t("selection.share"),
-      icon: <ShareIcon size={14} />,
-      onSelect: () => setSharing(true),
-    },
+    ...(canShare
+      ? [
+          {
+            key: "share",
+            label: t("selection.share"),
+            icon: <ShareIcon />,
+            onSelect: () => setSharing(true),
+          },
+        ]
+      : []),
     ...(hiding
       ? [
           {
             key: "hide",
             label: t(hiding.hidden ? "selection.unhide" : "selection.hide"),
-            icon: hiding.hidden ? <VisibilityIcon size={14} /> : <VisibilityOffIcon size={14} />,
+            icon: hiding.hidden ? <VisibilityIcon /> : <VisibilityOffIcon />,
             onSelect: hiding.toggle,
           },
         ]
@@ -736,7 +923,7 @@ export function Lightbox({
     {
       key: "trash",
       label: t("selection.trash"),
-      icon: <TrashIcon size={14} />,
+      icon: <TrashIcon />,
       separator: true,
       danger: true,
       onSelect: () => setConfirming(true),
@@ -796,7 +983,7 @@ export function Lightbox({
       }
       name={details?.name ?? knownName(uid) ?? (items?.[index]?.uid === uid ? items[index].name : undefined) ?? ""}
       stage={stage}
-      error={error}
+      error={error || saveWarn}
       busy={busy}
       hasPrev={hasPrev}
       hasNext={hasNext}
@@ -809,9 +996,25 @@ export function Lightbox({
         onClose();
       }}
       onRename={rename}
-      onVideoError={(at) => {
+      onVideoError={(at, code) => {
+        // A copy that would not play goes on down the ladder, never to the stream's retries.
+        if (converting) return playDown(at);
         const stream = videoStreamUrl(uid);
         const streaming = !!videoUrl && !!stream && videoUrl.startsWith(stream) && streamFailed !== uid;
+        if (convertBase && streaming && isFormatError(code)) {
+          const failed = uid;
+          // One the sidecar can never stream cannot be converted either: it goes the older way.
+          void rpc<boolean>("videoNotStreamable", { uid })
+            .catch(() => false)
+            .then((refused) => {
+              if (shownUid.current !== failed) return;
+              if (refused !== true) return playDown(at);
+              setVideoUrl(null);
+              setVideoState("loading");
+              setStreamFailed(failed);
+            });
+          return;
+        }
         if (!streaming) {
           setVideoState("error");
           return;
@@ -838,7 +1041,9 @@ export function Lightbox({
           setStreamFailed(failed);
         });
       }}
+      onVideoNoPicture={convertBase ? () => playDown() : undefined}
       onVideoPlaying={() => {
+        setPlay((p) => (p.uid === uid ? afterPlaying(p) : p));
         // Playing again from the place kept: it is used up, so nothing later seeks back to it.
         setResumeAt(null);
       }}
@@ -846,7 +1051,7 @@ export function Lightbox({
       onKey={(e) => {
         if (e.key === "Delete") setConfirming(true);
         else if (e.key.toLowerCase() === "f") void toggleFavorite();
-        else if (e.key.toLowerCase() === "s") setSharing(true);
+        else if (e.key.toLowerCase() === "s" && canShare) setSharing(true);
         else if (e.key === "F5" && canSlideshow) {
           e.preventDefault();
           setSlideshowAt(Math.max(index, 0));
@@ -877,14 +1082,16 @@ export function Lightbox({
           >
             <HeartIcon size={17} filled={!!fav} />
           </button>
-          <button
-            className="lbx-ibtn"
-            onClick={() => setPickingAlbum(true)}
-            title={t("selection.addToAlbum")}
-            aria-label={t("selection.addToAlbum")}
-          >
-            <LibraryAddIcon size={17} />
-          </button>
+          {canAddToAlbum && (
+            <button
+              className="lbx-ibtn"
+              onClick={() => setPickingAlbum(true)}
+              title={t("selection.addToAlbum")}
+              aria-label={t("selection.addToAlbum")}
+            >
+              <LibraryAddIcon size={17} />
+            </button>
+          )}
           <button
             className="lbx-ibtn"
             disabled={busy}
@@ -894,14 +1101,16 @@ export function Lightbox({
           >
             {isLocal ? <CloudIcon size={17} /> : <DownloadIcon size={17} />}
           </button>
-          <button
-            className="lbx-ibtn"
-            onClick={() => setSharing(true)}
-            title={`${t("selection.share")} (S)`}
-            aria-label={t("selection.share")}
-          >
-            <ShareIcon size={17} />
-          </button>
+          {canShare && (
+            <button
+              className="lbx-ibtn"
+              onClick={() => setSharing(true)}
+              title={`${t("selection.share")} (S)`}
+              aria-label={t("selection.share")}
+            >
+              <ShareIcon size={17} />
+            </button>
+          )}
           {canSlideshow && (
             <button
               className="lbx-ibtn"
@@ -929,7 +1138,7 @@ export function Lightbox({
               {
                 key: "editDate",
                 label: t("selection.editDate"),
-                icon: <CalendarIcon size={14} />,
+                icon: <CalendarIcon />,
                 disabled: busy,
                 onSelect: () => {
                   setPlaceFor(null);
@@ -940,7 +1149,7 @@ export function Lightbox({
               {
                 key: "editPlace",
                 label: t("selection.editPlace"),
-                icon: <PlaceIcon size={14} />,
+                icon: <PlaceIcon />,
                 disabled: busy,
                 onSelect: () => {
                   setDateFor(null);
@@ -951,7 +1160,7 @@ export function Lightbox({
               ...(["text", "strip"] as const).map((kind) => ({
                 key: kind === "text" ? "editText" : "stripMeta",
                 label: t(kind === "text" ? "metaEdit.menuText" : "metaEdit.menuStrip"),
-                icon: kind === "text" ? <TextIcon size={14} /> : <VisibilityOffIcon size={14} />,
+                icon: kind === "text" ? <TextIcon /> : <PrivacyTipIcon />,
                 disabled: busy,
                 onSelect: () => {
                   setDateFor(null);
@@ -961,41 +1170,41 @@ export function Lightbox({
               })),
             ]
           : []),
-        ...(onMakeGif && isVideo
+        ...(makeGif && isVideo
           ? [
               {
                 key: "makeGif",
                 label: t("selection.makeGif"),
-                icon: <GifIcon size={14} />,
+                icon: <GifIcon />,
                 disabled: busy,
-                onSelect: () => onMakeGif(uid),
+                onSelect: () => makeGif(uid),
               },
             ]
           : []),
-        ...(onCompress
+        ...(compress
           ? [
               {
                 key: "compress",
                 label: t("selection.compress"),
-                icon: <CompressIcon size={14} />,
+                icon: <CompressIcon />,
                 disabled: busy,
-                onSelect: () => onCompress(uid),
+                onSelect: () => compress(uid),
               },
             ]
           : []),
         {
           key: "offline",
           label: isOffline ? t("selection.offlineRemove") : t("selection.offlineAdd"),
-          icon: <OfflinePinIcon size={14} />,
+          icon: <OfflinePinIcon />,
           disabled: busy,
           onSelect: () => void toggleOffline(),
         },
-        ...(album && onRemovedFromAlbum
+        ...(album && onRemovedFromAlbum && offeredFor(inHidden, "removeFromAlbum")
           ? [
               {
                 key: "removeFromAlbum",
                 label: t("selection.removeFromAlbum"),
-                icon: <LibraryRemoveIcon size={14} />,
+                icon: <LibraryRemoveIcon />,
                 disabled: busy,
                 onSelect: () => setConfirmingRemove(true),
               },
@@ -1007,6 +1216,7 @@ export function Lightbox({
           <p className="lbx-dim">{t("common.loading")}</p>
         ) : (
           <>
+            <SignatureBanner t={t} state={signatureState(details, false)} folder={false} />
             <DetailsSection id="file" title={t("details.file")}>
             <dl>
               <dt>{t("viewer.name")}</dt>
@@ -1014,9 +1224,11 @@ export function Lightbox({
               <PhotoDescription uid={uid} mediaType={isVideo ? null : details.mediaType} size={details.size} />
               <dt>{t("viewer.type")}</dt>
               <dd>
-              {details.mediaType ?? details.type}
+              {fileTypeLabel({ name: details.name, mediaType: details.mediaType, isVideo }, t)}
               {motionKind && `, ${t(motionKind === "live" ? "details.typeLive" : "details.typeMotion")}`}
             </dd>
+              <dt>{t("nodeDetails.mediaType")}</dt>
+              <dd>{mediaTypeShown({ name: details.name, mediaType: details.mediaType, isVideo }) ?? t("nodeDetails.mediaTypeUnknown")}</dd>
               {dims && (
                 <>
                   <dt>{t("viewer.dimensions")}</dt>
@@ -1033,8 +1245,18 @@ export function Lightbox({
               <dd>{formatBytes(details.size)}</dd>
               <dt>{t("viewer.onServer")}</dt>
               <dd>{formatBytes(details.storageSize)}</dd>
-              <dt>{t("viewer.albums")}</dt>
-              <dd>{details.albumCount}</dd>
+              {details.keyAuthor && authorShown(details.keyAuthor) && (
+                <>
+                  <dt>{t("nodeDetails.createdBy")}</dt>
+                  <dd>{authorShown(details.keyAuthor)}</dd>
+                </>
+              )}
+              {!albumUids && (
+                <>
+                  <dt>{t("viewer.albums")}</dt>
+                  <dd>{details.albumCount}</dd>
+                </>
+              )}
               <dt>{t("viewer.shared")}</dt>
               <dd>
                 {details.isSharedPublicly
@@ -1043,7 +1265,7 @@ export function Lightbox({
                     ? t("viewer.sharedPeople")
                     : t("viewer.sharedNo")}
               </dd>
-              {details.sha1 && (
+              {details.sha1 && !details.keyAuthor && (
                 <>
                   <dt>SHA-1</dt>
                   <dd className="lbx-mono">{details.sha1}</dd>
@@ -1051,13 +1273,25 @@ export function Lightbox({
               )}
             </dl>
             </DetailsSection>
+            {details.keyAuthor && (
+              <DetailsSection id="advanced" title={t("nodeDetails.advanced")} folds>
+                <dl>
+                  <AdvancedRows
+                    t={t}
+                    item={{ name: details.name, folder: false }}
+                    facts={details}
+                    save={(path, sensitive) => rpc("photoDetailsSave", { uid: details.uid, path, sensitive })}
+                  />
+                </dl>
+              </DetailsSection>
+            )}
             <CameraSection
               uid={uid}
               nodeDevice={nodeDevice(details.extra)}
               ready={!isVideo && original?.uid === uid}
             />
             <PlaceSection
-              place={nodePlace(details.extra)}
+              place={claimedPlace ?? filePlace}
               onChange={
                 onDateEditStarted
                   ? () => {
@@ -1067,6 +1301,16 @@ export function Lightbox({
                   : undefined
               }
             />
+            {albumUids && onOpenAlbum && (
+              <PhotoAlbums
+                albumUids={albumUids}
+                albums={albumList}
+                busy={busy}
+                onOpen={onOpenAlbum}
+                onRemove={(a) => void leaveAlbum(a.uid)}
+                onAdd={() => setPickingAlbum(true)}
+              />
+            )}
           </>
         )
       }
@@ -1115,8 +1359,9 @@ export function Lightbox({
 
       {sharing && (
         <ShareDialog
-          uid={uid}
-          title={details?.name ?? ""}
+          nodeUid={uid}
+          name={details?.name ?? ""}
+          kind="photo"
           onClose={() => setSharing(false)}
           // The toolbar's share button lights up once something is shared, and the
           // details panel says so in words, so both follow the dialog.
@@ -1145,7 +1390,7 @@ export function Lightbox({
       {confirmingRemove && (
         <Confirm
           title={t("confirm.removeTitle")}
-          message={t("confirm.removeCount.one", { count: 1 })}
+          message={tn("confirm.removeCount", 1)}
           confirmLabel={t("confirm.removeConfirm")}
           onCancel={() => setConfirmingRemove(false)}
           onConfirm={() => {
@@ -1155,15 +1400,15 @@ export function Lightbox({
         />
       )}
 
-      {/* Saving writes a NEW timeline photo carrying this one's date, place and camera;
-          the original is left untouched. The caller reloads so the copy appears. */}
+      {/* Saving writes a NEW timeline photo that takes over this one's albums, favourite, labels,
+          date and place, as a copy or in this one's place. The caller reloads so it appears. */}
       {editingVideo && details && (
         <VideoEditor
           source={{ kind: "drive", uid, name: details.name, album }}
           onClose={() => setEditingVideo(false)}
-          onSaved={(saved, missedAlbum) => {
+          onSaved={(saved, outcome) => {
             setEditingVideo(false);
-            if (missedAlbum) setError(t("editor.albumAddFailed"));
+            warnAfterSave(outcome, "video");
             onEdited?.(saved[0]);
           }}
         />
@@ -1172,9 +1417,9 @@ export function Lightbox({
       {editing && details && (
         <PhotoEditor
           sourceKey={uid}
-          loadSource={() => cloudEditorSource(uid)}
-          saveTo="drive"
-          saveEdit={(jpeg, src) =>
+          loadSource={() => cloudEditorSource(uid, {}, true)}
+          choices={saveChoices(true)}
+          saveEdit={(jpeg, src, _options, mode) =>
             saveCloudEdit(
               jpeg,
               {
@@ -1185,19 +1430,26 @@ export function Lightbox({
                 longitude: src.longitude,
               },
               album,
-            ).then((r) => {
-              missedAlbum.current = r.albumFailed === true;
-              return r.uid;
-            })
+              { uid, mode },
+            ).then((r) => ({
+              result: r.uid,
+              outcome: { mode: r.mode ?? "copy", ...(r.kept ? { kept: r.kept } : {}), ...(r.albumFailed ? { albumFailed: true } : {}) },
+            }))
           }
           onClose={() => setEditing(false)}
-          onSaved={(copy) => {
+          onSaved={(copy, outcome) => {
             setEditing(false);
-            if (missedAlbum.current) setError(t("editor.albumAddFailed"));
-            missedAlbum.current = false;
+            warnAfterSave(outcome, "photo");
             onEdited?.(copy ?? undefined);
           }}
         />
+      )}
+
+      {fullSizeUnavailable && !error && (
+        <div className="lbx-fullsize" role="status" onClick={(e) => e.stopPropagation()}>
+          <span className="lbx-fullsize-icon"><InfoIcon size={16} /></span>
+          <span className="lbx-fullsize-text">{t("viewer.fullSizeUnavailable")}</span>
+        </div>
       )}
     </ViewerShell>
   );

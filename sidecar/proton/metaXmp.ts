@@ -204,7 +204,7 @@ export function setXmpText(xml: string, change: XmpTextChange): string | null {
 
 const ALWAYS = ["xmpMM:History", "xmpMM:DerivedFrom", "xmpMM:Pantry", "photoshop:History", "xmp:Thumbnails"];
 const LOCATION = [
-  "exif:GPS\\w+",
+  "(?!xmlns:)[\\w.-]+:G[Pp][Ss]\\w*",
   "photoshop:(?:City|State|Country|Location)",
   "Iptc4xmpCore:(?:Location|CountryCode)",
   "Iptc4xmpExt:(?:LocationShown|LocationCreated|Sublocation)",

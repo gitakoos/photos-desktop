@@ -25,8 +25,8 @@
 //
 // Drive keeps a photo's date and place in the revision it was uploaded with and allows no
 // second revision, so they are changed by a corrected copy: the original is downloaded, the
-// new date is written into the file's own metadata (`embedDate.ts`) and a new place into a
-// JPEG's EXIF (`embedGps.ts`), never touching the picture, the copy is uploaded with that
+// new date is written into the file's own metadata (`embedDate.ts`) and a new place into it or
+// the old one taken out (`placeInFile.ts`), never touching the picture, the copy is uploaded with that
 // date and place, its tags and the original's other metadata, and it
 // joins every album the original was in. What this computer keeps by the photo (hidden,
 // labels, faces, the search index, kept offline, an album cover) moves to the copy. The
@@ -49,13 +49,15 @@ import { ThumbnailType } from "@protontech/drive-sdk";
 
 import { downloadToBuffer } from "./editor.ts";
 import { embedCaptureDate } from "./embedDate.ts";
-import { embedGps, validPlace, type GpsPlace } from "./embedGps.ts";
+import { hostNotice } from "./hostCall.ts";
+import { validPlace, type GpsPlace } from "./embedGps.ts";
+import { placeInFile } from "./placeInFile.ts";
 import { applyMeta, canEditMeta, parseMetaChange, readTextMeta, type MetaChange, type TextMeta } from "./metaEdit.ts";
 import { downloadWhole } from "./viewerMeta.ts";
 import { dateFromName } from "./nameDate.ts";
 import { activeRevisionOf, nodeLocation, nodeName, toMillis } from "./nodes.ts";
 import { isStall, SDK_STALL_MS, untilIdle, withStallGuard } from "./stallGuard.ts";
-import { readSealedOrSetAside, StoreLockedError, storeDir, writeSealedAtomic } from "./store.ts";
+import { placeGet, placePut, readSealedOrSetAside, StoreLockedError, storeDir, writeSealedAtomic } from "./store.ts";
 
 /**
  * One photo and what it should have: a capture time (0 keeps its own), a place (left out keeps
@@ -104,7 +106,7 @@ export type Replacement = {
 type QueueEntry = Omit<DateEditItem, "meta"> & Replacement & { meta?: MetaChange[] };
 
 /** Why a photo was not taken in, for the window to word: `busy` is one already being replaced. */
-export type DateEditErrorCode = "busy" | "paused";
+export type DateEditErrorCode = "busy" | "type" | "paused" | "notHidden";
 
 export type DateEditStatus = {
   running: boolean;
@@ -139,9 +141,40 @@ export type DateEditDeps = {
   trash: (uids: string[]) => Promise<{ uid: string; ok: boolean; error?: string }[]>;
   /** Moves what this computer keeps by `oldUid` (hidden, labels, faces, search, offline, covers) to `newUid`. */
   carry: (oldUid: string, newUid: string) => Promise<void>;
+  /**
+   * Hides `newUid` as `oldUid` is hidden, as soon as the copy is up: a copy left on Drive by a step
+   * that failed later must not show what was hidden. Throws CopyNotHidden when it cannot.
+   */
+  keepHidden: (oldUid: string, newUid: string) => Promise<void>;
   /** How long a step may show no sign of life before it is given up on; the SDK's stall time unless a test says. */
   stallMs?: number;
 };
+
+export const COPY_NOT_HIDDEN = "The new copy could not be kept hidden; the original is kept";
+
+/** A copy that stayed unhidden after every try: its job is given up at once and the copy goes to the trash. */
+export class CopyNotHidden extends Error {
+  constructor() {
+    super(COPY_NOT_HIDDEN);
+  }
+}
+
+/** A replacement stopped because its copy did not get into every album the original is in. */
+export class AlbumMissed extends Error {}
+
+/** Tries `mark` up to `tries` times, `waitMs` longer between each; throws CopyNotHidden when the last try fails. */
+export async function markHiddenWithRetry(mark: () => unknown, tries = 3, waitMs = 500): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await mark();
+      return;
+    } catch (e) {
+      process.stderr.write(`[dateedit] keeping a copy hidden failed (try ${attempt} of ${tries}): ${(e as Error)?.message ?? e}\n`);
+      if (attempt >= tries) throw new CopyNotHidden();
+      await new Promise((r) => setTimeout(r, waitMs * attempt));
+    }
+  }
+}
 
 /**
  * Every Drive step of a replacement is given up on once it shows no sign of life for a stall time: a run
@@ -175,6 +208,14 @@ const META_REFUSED = {
 } as const;
 const META_UNREADABLE = "The photo's metadata could not be read, so nothing was changed";
 const BUSY = "This photo is still being changed. Try again when it is done.";
+const TYPE_REFUSED = "This file type cannot be changed";
+
+/** A file whose own place cannot be taken out or written, so the edit is refused. */
+export class TypeRefused extends Error {
+  constructor() {
+    super(TYPE_REFUSED);
+  }
+}
 
 /** The largest photo whose file is read for the text panels and the viewer's details. */
 export const META_READ_MAX_BYTES = 200 * 1024 * 1024;
@@ -240,6 +281,8 @@ export async function liveOriginal(photos: any, e: { uid: string }, idleMs = SDK
  * the same way when it is there. A copy whose original is no longer there is kept. Answers the
  * error to report.
  */
+export const COPY_TRASHED = "The copy was moved to the trash and the original kept";
+
 export async function abandonCopy(deps: DateEditDeps, e: Replacement, why: string): Promise<string> {
   let copy = e.stage === "queued" ? undefined : e.newUid;
   if (e.stage === "queued" && e.sent) {
@@ -260,7 +303,7 @@ export async function abandonCopy(deps: DateEditDeps, e: Replacement, why: strin
   try {
     if (e.stage === "carried") await mutation(deps, "carry back", () => deps.carry(copy, e.uid));
     const [trashed] = await mutation(deps, "trash copy", () => deps.trash([copy]));
-    if (trashed?.ok) return `${why}. The copy was moved to the trash and the original kept`;
+    if (trashed?.ok) return `${why}. ${COPY_TRASHED}`;
   } catch {
     /* reported below */
   }
@@ -330,7 +373,7 @@ export function guardedDeps<T extends DateEditDeps>(deps: T, live: () => boolean
       check();
       return out;
     };
-  return { ...deps, addToAlbum: wrap(deps.addToAlbum), trash: wrap(deps.trash), carry: wrap(deps.carry) };
+  return { ...deps, addToAlbum: wrap(deps.addToAlbum), trash: wrap(deps.trash), carry: wrap(deps.carry), keepHidden: wrap(deps.keepHidden) };
 }
 
 /**
@@ -532,7 +575,7 @@ function infoOf(uid: string, node: any): DateEditInfo {
     name,
     captureMs: toMillis(node?.photo?.captureTime),
     nameMs: name ? dateFromName(name) : null,
-    place: nodeLocation(node),
+    place: placeOf(node, uid),
     blocked: isLivePhoto(node) ? "live" : canCarryDate(node?.mediaType) ? null : "type",
   };
 }
@@ -631,7 +674,7 @@ export async function replaceOne(deps: DateEditDeps, e: QueueEntry, save: () => 
     if (isLivePhoto(node)) throw new Error("A Live Photo's picture and video are dated together, so neither is changed alone");
     const heldMs = toMillis(node?.photo?.captureTime);
     const newDate = e.captureMs > 0 && !sameCapture(heldMs, e.captureMs);
-    const newPlace = e.place !== undefined && !samePlace(nodeLocation(node), e.place);
+    const newPlace = e.place !== undefined && !samePlace(placeOf(node, e.uid), e.place);
     const metas = metaChanges(e.meta);
     const strip = metas.find((m) => m.kind === "strip") as Extract<MetaChange, { kind: "strip" }> | undefined;
     if (!newDate && !newPlace && metas.length === 0) return "unchanged";
@@ -644,9 +687,10 @@ export async function replaceOne(deps: DateEditDeps, e: QueueEntry, save: () => 
 
     const revision = activeRevisionOf(node);
     const original = await downloadToBuffer(photos, e.uid, idleMs);
+    const place = newPlace ? (e.place ?? null) : undefined;
     let embedded: { bytes: Buffer; how: string } | null =
-      newDate || newPlace ? correctedBytes(original, newDate, captureMs, newPlace ? (e.place ?? null) : undefined) : { bytes: original, how: "meta" };
-    if (!embedded) throw new Error("This file type cannot carry a new date");
+      newDate || newPlace ? correctedBytes(original, newDate, captureMs, place) : { bytes: original, how: "meta" };
+    if (!embedded) throw place !== undefined && !placeInFile(original, place) ? new TypeRefused() : new Error("This file type cannot carry a new date");
     if (metas.length > 0) {
       let edited = embedded.bytes;
       for (const meta of metas) {
@@ -704,6 +748,8 @@ export async function replaceOne(deps: DateEditDeps, e: QueueEntry, save: () => 
     save();
     process.stderr.write(`[dateedit] uploaded a corrected copy (${embedded.how})\n`);
   }
+  // The copy's file holds no place any more, so it is never read for one.
+  if (e.newUid && removesPlace(e)) placePut(e.newUid, null);
 
   await finishReplacement(deps, e, save);
   return "changed";
@@ -719,6 +765,7 @@ export async function finishReplacement(deps: DateEditDeps, e: Replacement & { c
   const idleMs = stallOf(deps);
   const newUid = e.newUid!;
   if (e.stage === "uploaded") {
+    await deps.keepHidden(e.uid, newUid);
     const copy = await freshNode(photos, newUid, idleMs);
     const expectMs = e.expectMs ?? e.captureMs ?? 0;
     if (expectMs > 0 && !sameCapture(toMillis(copy?.photo?.captureTime), expectMs)) {
@@ -738,12 +785,12 @@ export async function finishReplacement(deps: DateEditDeps, e: Replacement & { c
       if (!results.some((r) => r.ok)) {
         const why = (results.find((r) => !r.ok) as { error?: string } | undefined)?.error ?? "no answer";
         process.stderr.write(`[dateedit] album add refused: ${why}\n`);
-        throw new Error("The new copy could not be added to one of its albums; the original is kept");
+        throw new AlbumMissed("The new copy could not be added to one of its albums; the original is kept");
       }
     }
     if (albums.length > 0) {
       const check = albumUidsOf(await freshNode(photos, newUid, idleMs));
-      if (!albums.every((a) => check.includes(a))) throw new Error("The new copy is not in every album yet; the original is kept");
+      if (!albums.every((a) => check.includes(a))) throw new AlbumMissed("The new copy is not in every album yet; the original is kept");
     }
     e.stage = "joined";
     save();
@@ -770,6 +817,17 @@ export async function finishReplacement(deps: DateEditDeps, e: Replacement & { c
     if (!original?.trashTime) throw new Error("The original could not be moved to the trash; both are kept");
   }
   noteReplaced(e.uid, newUid);
+  hostNotice("photoReplaced", { oldUid: e.uid, newUid });
+}
+
+/** Where a photo was taken: Drive's record of it, or failing that what its own file was read to say. */
+export function placeOf(node: any, uid: string): [number, number] | null {
+  return nodeLocation(node) ?? placeGet(uid)?.geo ?? null;
+}
+
+/** Whether a job takes the photo's place away, by the place editor or a strip. */
+export function removesPlace(e: { place?: GpsPlace | null; meta?: unknown }): boolean {
+  return e.place === null || metaChanges(e.meta).some((m) => m.kind === "strip" && m.location);
 }
 
 /** An item as the window sent it, with only the fields that ask for something. */
@@ -788,22 +846,22 @@ export function claimChangedByStrip(claimed: any, strip: { location: boolean; ca
   return JSON.stringify(withClaimedStrip(base, strip)) !== JSON.stringify(base);
 }
 
-/**
- * The bytes of the corrected copy: a new place written into a JPEG's EXIF (`place` undefined keeps
- * the file's own), and the date written in as well when it changes or when the file could not take
- * the place, which keeps its bytes from being taken for the original's. Null when the file cannot
- * carry what is asked.
- */
+/** The copy's bytes: its place set or taken out (undefined keeps it), the date written in when it changes or nothing else did. */
 export function correctedBytes(
   original: Buffer,
   newDate: boolean,
   captureMs: number,
   place: GpsPlace | null | undefined,
 ): { bytes: Buffer; how: string } | null {
-  const placed = place !== undefined ? embedGps(original, place) : null;
-  if (!newDate && placed) return { bytes: placed, how: "gps" };
+  let bytes = original;
+  if (place !== undefined) {
+    const placed = placeInFile(original, place);
+    if (!placed) return null;
+    if (!newDate && !placed.bytes.equals(original)) return placed;
+    bytes = placed.bytes;
+  }
   if (!(captureMs > 0)) return null;
-  return embedCaptureDate(placed ?? original, captureMs);
+  return embedCaptureDate(bytes, captureMs);
 }
 
 /** The claimed metadata the corrected copy goes up with: the new date's claim and the new place. */
@@ -989,7 +1047,7 @@ export class DateEditor {
           return;
         }
         // A job whose copy is up, or may be, is tried again rather than given up, so no second copy is sent.
-        if (entry.stage !== "queued" || entry.sent) {
+        if ((entry.stage !== "queued" || entry.sent) && !(e instanceof CopyNotHidden)) {
           entry.attempts = (entry.attempts ?? 0) + 1;
           if (entry.attempts < FINISH_ATTEMPTS) {
             process.stderr.write(`[dateedit] finishing a replacement failed, tried again later: ${message}\n`);
@@ -1002,7 +1060,7 @@ export class DateEditor {
         }
         const error = await abandonCopy(deps, entry, message);
         this.status.failed++;
-        this.status.errors.push({ uid: claimed, error });
+        this.status.errors.push({ uid: claimed, error, ...errorCode(e, message, error) });
         process.stderr.write(`[dateedit] a photo was not changed: ${error}\n`);
       } finally {
         replacing.delete(claimed);
@@ -1034,3 +1092,10 @@ export class DateEditor {
 }
 
 export const dateEditor = new DateEditor();
+
+/** The code the window words a failure by, when the sidecar's reason is all there is to say. */
+export function errorCode(e: unknown, message: string, error: string): { code?: DateEditErrorCode } {
+  if (e instanceof TypeRefused && error === message) return { code: "type" };
+  if (e instanceof CopyNotHidden && error === `${message}. ${COPY_TRASHED}`) return { code: "notHidden" };
+  return {};
+}

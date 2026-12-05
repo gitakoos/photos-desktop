@@ -918,3 +918,35 @@ label.st-row:hover,
   font-size: 13px;
   color: var(--fg-mute);
 }
+
+/* A file the scan could not read: the part that opens it in the viewer, then its two buttons. */
+.st-miss-open {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.st-miss-open:disabled {
+  cursor: default;
+}
+.st-miss-open .st-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.st-miss-open:hover:not(:disabled) .st-label {
+  text-decoration: underline;
+}
+.st-miss-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 8px;
+}

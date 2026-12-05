@@ -25,24 +25,24 @@
 export type WhatsNewPlatform = "windows" | "mac" | "linux";
 
 export type WhatsNewIcon =
-  | "video"
-  | "collage"
-  | "slideshow"
-  | "details"
-  | "label"
-  | "sort"
-  | "place"
-  | "compress"
-  | "hide"
-  | "themes"
-  | "backup"
-  | "import"
   | "folder"
   | "computer"
-  | "signOut"
-  | "trash"
+  | "share"
+  | "edit"
+  | "collage"
+  | "albums"
+  | "search"
+  | "calendar"
+  | "raw"
+  | "zoom"
+  | "place"
+  | "preview"
+  | "import"
+  | "hide"
+  | "check"
+  | "face"
   | "speed"
-  | "check";
+  | "language";
 
 export type WhatsNewCard = { icon: WhatsNewIcon; title: string; body: string };
 export type WhatsNewSection = { heading: string; cards: WhatsNewCard[] };
@@ -56,31 +56,31 @@ const card = (icon: WhatsNewIcon, key: string, bodyVariant = ""): WhatsNewCard =
 /** The New and Fixed and improved cards for `platform`, in the order they show. */
 export function whatsNewSections(platform: WhatsNewPlatform): WhatsNewSection[] {
   const windows = platform === "windows";
-  const mac = platform === "mac";
+  const variant = windows ? "" : platform === "mac" ? "Mac" : "Linux";
   const added: WhatsNewCard[] = [
-    card("video", "videoEditor"),
-    card("collage", "collage", mac ? "Mac" : ""),
-    card("slideshow", "slideshow"),
-    card("details", "details"),
-    card("label", "labelSearch"),
-    card("sort", "albumOrder"),
-    card("place", "placeInfo"),
-    card("compress", "compress"),
-    card("hide", "hidePerson"),
-    card("themes", "themes"),
-    card("backup", "backup"),
-    card("import", "import"),
-    // Moving the folder and File Explorer's keep and free up are Windows only.
-    ...(windows ? [card("folder", "folder")] : []),
-    ...(mac ? [] : [card("computer", "macos")]),
+    card("folder", "myFiles"),
+    card("computer", "computers", windows ? "" : "Trash"),
+    card("share", "share"),
+    card("edit", "editSave"),
+    card("collage", "collage"),
+    card("albums", "albumSelect"),
+    card("search", "textSearch"),
+    card("calendar", "calendar"),
+    card("raw", "fileTypes", windows ? "" : "Other"),
+    card("zoom", "fullSize"),
+    card("place", "placeFromFile"),
+    card("preview", "previews"),
+    // Deleting from the Photos folder in File Explorer is Windows only.
+    ...(windows ? [card("folder", "explorerDelete")] : []),
   ];
   const improved: WhatsNewCard[] = [
-    card("signOut", "signOut"),
-    card("trash", "trash"),
-    card("video", "videos", windows ? "" : mac ? "Mac" : "Linux"),
-    ...(windows ? [card("folder", "explorer")] : mac ? [] : [card("folder", "fileManager")]),
+    card("import", "imports"),
+    card("hide", "hidden"),
+    card("check", "dateChanges"),
+    card("face", "people"),
     card("speed", "speed"),
-    card("check", "smallFixes"),
+    card("language", "languages"),
+    card("check", "smallFixes", variant),
   ];
   return [
     { heading: "whatsNew.newHeading", cards: added },

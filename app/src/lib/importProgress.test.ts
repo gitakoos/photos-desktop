@@ -21,7 +21,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { importFraction, importOwnsBar } from "./importProgress";
+import { importFraction, importOwnsBar, reviewShown } from "./importProgress";
 
 const state = (phase: "downloading" | "unpacking" | "ready" | "planning" | "review", done = 0, total = 0) => ({
   phase,
@@ -54,6 +54,25 @@ describe("how far an import has got", () => {
 
   it.each(["ready", "planning", "review"] as const)("has no number to show while %s", (phase) => {
     expect(importFraction(state(phase))).toBeNull();
+  });
+
+  it("follows the library check of an import that uploads without a review", () => {
+    expect(importFraction({ ...state("review"), direct: true, items: 8, checked: 2 })).toBe(0.25);
+  });
+});
+
+describe("whether an import waits on the review", () => {
+  it("does once it is read and checking", () => {
+    expect(reviewShown({ ...state("review"), items: 3, checked: 1 })).toBe(true);
+  });
+
+  it("never does when its choices were made in the dialog before it started", () => {
+    expect(reviewShown({ ...state("review"), direct: true, items: 3, checked: 1 })).toBe(false);
+  });
+
+  it("does not before it is read, nor with no import", () => {
+    expect(reviewShown(state("ready"))).toBe(false);
+    expect(reviewShown(undefined)).toBe(false);
   });
 });
 

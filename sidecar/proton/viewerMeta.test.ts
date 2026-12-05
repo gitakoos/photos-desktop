@@ -35,7 +35,28 @@ const MP4 = Buffer.concat([
   Buffer.from("clip-bytes", "latin1"),
 ]);
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xda, 0, 8, 1, 2, 3, 4, 5, 6, 0xff, 0xd9]);
-const MOTION = Buffer.concat([JPEG, MP4]);
+/** An APP1 segment holding XMP that flags a motion photo whose clip is `length` bytes from the end. */
+function motionApp1(length: number): Buffer {
+  const xmp = `<x:xmpmeta><rdf:Description GCamera:MicroVideo="1" GCamera:MicroVideoOffset="${length}"/></x:xmpmeta>`;
+  const body = Buffer.from(`http://ns.adobe.com/xap/1.0/\0${xmp}`, "latin1");
+  const head = Buffer.from([0xff, 0xe1, 0, 0]);
+  head.writeUInt16BE(body.length + 2, 2);
+  return Buffer.concat([head, body]);
+}
+const MOTION = Buffer.concat([JPEG.subarray(0, 2), motionApp1(MP4.length), JPEG.subarray(2), MP4]);
+
+/** An ISO box of `type` around `body`. */
+function box(type: string, body: Buffer): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(body.length + 8, 0);
+  head.write(type, 4, "latin1");
+  return Buffer.concat([head, body]);
+}
+const HEIC_MOTION = Buffer.concat([
+  box("ftyp", Buffer.from("heic\0\0\0\0mif1heic", "latin1")),
+  box("mdat", Buffer.from("hevc-tiles", "latin1")),
+  box("mpvd", MP4),
+]);
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -76,6 +97,12 @@ describe("motionClipOf", () => {
     expect(Buffer.from(clip!.base64, "base64").equals(MP4)).toBe(true);
   });
 
+  it("cuts the clip out of a HEIC motion photo", async () => {
+    const photos = { getNode: async () => ({ mediaType: "image/heic", photo: { relatedPhotoNodeUids: [] } }) };
+    const clip = await motionClipOf(photos, "m", { original: async () => HEIC_MOTION, video });
+    expect(Buffer.from(clip!.base64, "base64").equals(MP4)).toBe(true);
+  });
+
   it("has no clip for a plain photo or another format", async () => {
     const jpeg = { getNode: async () => ({ mediaType: "image/jpeg" }) };
     expect(await motionClipOf(jpeg, "p", { original: async () => JPEG, video })).toBeNull();
@@ -89,6 +116,14 @@ describe("localMotionClip", () => {
     const dir = scratch();
     writeFileSync(join(dir, "PXL_1.MP.jpg"), MOTION);
     const clip = await localMotionClip(join(dir, "PXL_1.MP.jpg"));
+    expect(Buffer.from(clip!.base64, "base64").equals(MP4)).toBe(true);
+  });
+
+  it("reads the clip inside a HEIC motion photo file", async () => {
+    const dir = scratch();
+    writeFileSync(join(dir, "PXL_2.MP.heic"), HEIC_MOTION);
+    const clip = await localMotionClip(join(dir, "PXL_2.MP.heic"));
+    expect(clip?.mime).toBe("video/mp4");
     expect(Buffer.from(clip!.base64, "base64").equals(MP4)).toBe(true);
   });
 

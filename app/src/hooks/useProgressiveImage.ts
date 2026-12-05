@@ -36,9 +36,9 @@ import { useEffect, useRef, useState } from "react";
  *    as a flash on every step up. So an upgrade is decoded off-screen first and only
  *    becomes the displayed source once it is ready to paint — the swap is then a single
  *    frame with no gap.
- *  - A candidate that cannot be decoded is dropped and whatever is on screen stays. That
- *    is also the honest answer for a format the engine cannot draw: no broken image, no
- *    message, the photo simply stays at the quality that did work.
+ *  - A candidate that cannot be decoded is dropped and whatever is on screen stays, so a
+ *    format the engine cannot draw never shows as a broken image. `onDropped` hears which
+ *    rank was dropped, so the caller can say the photo stays at the lower quality.
  *
  * The FIRST source for a photo is shown straight away without waiting for a decode.
  * There is nothing to flash away from at that point, and the whole value of the cached
@@ -50,6 +50,7 @@ import { useEffect, useRef, useState } from "react";
 export function useProgressiveImage(
   key: string,
   sources: (string | null | undefined)[],
+  onDropped?: (rank: number) => void,
 ): string | undefined {
   const [shown, setShown] = useState<{ key: string; url: string; rank: number } | null>(null);
 
@@ -57,6 +58,8 @@ export function useProgressiveImage(
   // it in the dependency list would re-run the effect on its own result.
   const shownRef = useRef(shown);
   shownRef.current = shown;
+  const onDroppedRef = useRef(onDropped);
+  onDroppedRef.current = onDropped;
 
   // The best candidate that has actually arrived. Later entries outrank earlier ones.
   let best: string | null = null;
@@ -91,11 +94,11 @@ export function useProgressiveImage(
       settled = true;
       setShown({ key, url, rank: bestRank });
     };
-    // The engine cannot draw this one. Nothing is said and nothing changes: the view
-    // that did work stays, which is how an upgrade to a format the webview has no
-    // decoder for (HEIC, RAW, most TIFF) ends up invisible rather than broken.
+    // The engine cannot draw this one: the view that did work stays.
     const abandon = () => {
+      if (settled || cancelled) return;
       settled = true;
+      onDroppedRef.current?.(bestRank);
     };
 
     probe.addEventListener("load", promote, { once: true });

@@ -21,7 +21,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { activeRevisionOf, nodeLocation } from "./nodes.ts";
+import { activeRevisionOf, nodeLocation, validGeo } from "./nodes.ts";
 
 const withExtra = (extra: unknown) => ({ activeRevision: { uid: "rev-1", claimedAdditionalMetadata: extra } });
 
@@ -51,5 +51,21 @@ describe("the active revision", () => {
   it("is nothing for a node without one", () => {
     expect(activeRevisionOf({})).toBeNull();
     expect(activeRevisionOf(null)).toBeNull();
+  });
+});
+
+describe("validGeo", () => {
+  it("takes a place on Earth, a zero on one axis included", () => {
+    expect(validGeo(-33.86, 151.21)).toEqual([-33.86, 151.21]);
+    expect(validGeo(0, 32.5)).toEqual([0, 32.5]);
+  });
+
+  it("refuses 0,0, one off the globe, and anything not a number", () => {
+    expect(validGeo(0, 0)).toBeNull();
+    expect(validGeo(91, 10)).toBeNull();
+    expect(validGeo(10, -181)).toBeNull();
+    expect(validGeo(Number.NaN, 10)).toBeNull();
+    expect(validGeo("47.5", 19)).toBeNull();
+    expect(validGeo(undefined, undefined)).toBeNull();
   });
 });

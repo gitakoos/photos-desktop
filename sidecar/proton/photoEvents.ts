@@ -77,9 +77,9 @@ export class NotReadyError extends Error {
 
 const CHANGES = new Set(["node_created", "node_updated", "node_deleted", "tree_refresh"]);
 
-/** The sealed file in the store that holds the anchor. */
-export function sealedAnchorStore(): AnchorStore {
-  const path = () => join(storeDir(), PHOTO_EVENTS_FILE);
+/** The sealed file in the store that holds the anchor: the photos volume's, or `file` for another feed. */
+export function sealedAnchorStore(file: string = PHOTO_EVENTS_FILE): AnchorStore {
+  const path = () => join(storeDir(), file);
   return {
     read() {
       try {

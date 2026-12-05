@@ -33,7 +33,7 @@ import type { BackupKind } from "./sharedBackup.ts";
 
 export const SIGN_OUT_HOLD_FILE = "signout-hold.json";
 
-const KINDS: readonly BackupKind[] = ["labels", "hidden", "settings", "albumOrder", "faces"];
+const KINDS: readonly BackupKind[] = ["labels", "hidden", "settings", "albumOrder", "faces", "offlineEdits"];
 
 function path(): string {
   return join(storeDir(), SIGN_OUT_HOLD_FILE);

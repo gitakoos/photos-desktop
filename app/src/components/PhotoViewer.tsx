@@ -24,41 +24,25 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import { useT } from "../lib/i18n";
 import { fittedRect, type TextRead } from "../lib/textLayout";
 import { TextLayer } from "./ViewerText";
+import {
+  clamp,
+  FIT,
+  MIN_SCALE,
+  wheelZoomFactor,
+  zoomAbout,
+  zoomTo,
+  type View,
+  type ZoomApi,
+  type ZoomState,
+} from "../lib/viewZoom";
 import "../styles/PhotoViewer.css";
 
-export const MIN_SCALE = 1; // scale 1 is "fit the whole photo on screen"
+export { MIN_SCALE, type ZoomApi, type ZoomState };
 /** The least the zoom reaches over the fit, and the photo's own pixels it reaches at least. */
 const MAX_OVER_FIT = 8;
 const MAX_ACTUAL = 4;
 /** One step of the bar's zoom buttons. */
 export const ZOOM_STEP = 1.25;
-/** How far one notch of a mouse wheel zooms, and the most one event may. */
-const WHEEL_RATE = 0.0022;
-const WHEEL_MAX = 1.6;
-
-const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
-
-type View = { scale: number; x: number; y: number };
-const FIT: View = { scale: 1, x: 0, y: 0 };
-
-/** Where the photo stands: its zoom over the fit, the photo's pixels, and how big the fit draws them. */
-export type ZoomState = {
-  scale: number;
-  /** The furthest this photo zooms in: eight times the fit, or 400 % of its pixels if more. */
-  maxScale: number;
-  natural: { w: number; h: number } | null;
-  /** Screen pixels per photo pixel at the fit, so the shown percent is the photo's own. */
-  fitRatio: number;
-};
-
-/** The zoom controls the viewer's status bar drives. */
-export type ZoomApi = {
-  zoomBy: (factor: number) => void;
-  setScale: (scale: number) => void;
-  fit: () => void;
-  /** One photo pixel to one screen pixel, or the fit when that is larger. */
-  actual: () => void;
-};
 
 /**
  * Zoomable, pannable photo surface.
@@ -139,19 +123,12 @@ export function PhotoViewer({
 
   const zoomAt = useCallback((clientX: number | null, clientY: number | null, factor: number) => {
     setView((v) => {
-      const next = clamp(v.scale * factor, MIN_SCALE, maxRef.current);
-      if (next === v.scale) return v;
-      if (next === MIN_SCALE) return FIT; // snapping back to fit re-centres
-
-      const rect = wrapRef.current?.getBoundingClientRect();
-      if (!rect) return { ...v, scale: next };
-
       // Keep the point under the cursor pinned while the scale changes; the bar's
       // controls zoom about the middle.
-      const cx = clientX == null ? 0 : clientX - rect.left - rect.width / 2;
-      const cy = clientY == null ? 0 : clientY - rect.top - rect.height / 2;
-      const k = next / v.scale;
-      return { scale: next, x: cx - (cx - v.x) * k, y: cy - (cy - v.y) * k };
+      const rect = wrapRef.current?.getBoundingClientRect();
+      const cx = clientX == null || !rect ? 0 : clientX - rect.left - rect.width / 2;
+      const cy = clientY == null || !rect ? 0 : clientY - rect.top - rect.height / 2;
+      return zoomAbout(v, factor, cx, cy, maxRef.current);
     });
   }, []);
 
@@ -164,9 +141,9 @@ export function PhotoViewer({
   if (apiRef) {
     apiRef.current = {
       zoomBy: (f) => zoomAt(null, null, f),
-      setScale: (s) => setView((v) => zoomFrom(v, s, maxRef.current)),
+      setScale: (s) => setView((v) => zoomTo(v, s, maxRef.current)),
       fit: () => setView(FIT),
-      actual: () => setView((v) => zoomFrom(v, oneToOneScale(), maxRef.current)),
+      actual: () => setView((v) => zoomTo(v, oneToOneScale(), maxRef.current)),
     };
   }
 
@@ -196,8 +173,7 @@ export function PhotoViewer({
       e.preventDefault();
       // The wheel zooms where the photo is; over the ground around it it does nothing.
       if (!onPhoto(e.clientX, e.clientY)) return;
-      const factor = clamp(Math.exp(-e.deltaY * WHEEL_RATE), 1 / WHEEL_MAX, WHEEL_MAX);
-      zoomAt(e.clientX, e.clientY, factor);
+      zoomAt(e.clientX, e.clientY, wheelZoomFactor(e.deltaY));
     }
     wrap.addEventListener("wheel", onWheel, { passive: false });
     return () => wrap.removeEventListener("wheel", onWheel);
@@ -274,12 +250,4 @@ export function PhotoViewer({
       )}
     </div>
   );
-}
-
-/** `v` zoomed to `scale` about the middle, the fit when that is all the way out. */
-function zoomFrom(v: View, scale: number, max: number): View {
-  const next = clamp(scale, MIN_SCALE, max);
-  if (next === MIN_SCALE) return FIT;
-  const k = next / v.scale;
-  return { scale: next, x: v.x * k, y: v.y * k };
 }

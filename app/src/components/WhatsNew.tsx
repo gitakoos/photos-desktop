@@ -23,24 +23,24 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { useT } from "../lib/i18n";
 import {
-  BackupIcon,
+  CalendarIcon,
   CheckIcon,
   CollageIcon,
-  CollectionsIcon,
-  CompressIcon,
   ComputerIcon,
-  FilmstripIcon,
+  FaceIcon,
   FolderOpenIcon,
-  InfoIcon,
-  LabelIcon,
+  GlobeIcon,
+  ImageIcon,
+  NavAlbumsIcon,
+  PencilIcon,
   PlaceIcon,
+  RawIcon,
   ScheduleIcon,
-  SignOutIcon,
-  SlideshowIcon,
-  SortIcon,
-  TrashIcon,
+  SearchIcon,
+  ShareIcon,
   UploadArrowIcon,
   VisibilityOffIcon,
+  ZoomInIcon,
 } from "./icons";
 import { isMac, isWindows } from "../lib/platform";
 import { whatsNewSections, type WhatsNewIcon } from "../lib/whatsNewCards";
@@ -48,27 +48,27 @@ import { backdropClose } from "../lib/backdrop";
 import "../styles/WhatsNew.css";
 
 /** Which "what's new" a reader has seen; a new one gets a new id. */
-export const WHATS_NEW_ID = "2026-11-1.4.0";
+export const WHATS_NEW_ID = "2026-12-1.5.0";
 
 const ICONS: Record<WhatsNewIcon, ReactNode> = {
-  video: <FilmstripIcon size={20} />,
-  collage: <CollageIcon size={20} />,
-  slideshow: <SlideshowIcon size={20} />,
-  details: <InfoIcon size={20} />,
-  label: <LabelIcon size={20} />,
-  sort: <SortIcon size={20} />,
-  place: <PlaceIcon size={20} />,
-  compress: <CompressIcon size={20} />,
-  hide: <VisibilityOffIcon size={20} />,
-  themes: <CollectionsIcon size={20} />,
-  backup: <BackupIcon size={20} />,
-  import: <UploadArrowIcon size={20} />,
   folder: <FolderOpenIcon size={20} />,
   computer: <ComputerIcon size={20} />,
-  signOut: <SignOutIcon size={20} />,
-  trash: <TrashIcon size={20} />,
-  speed: <ScheduleIcon size={20} />,
+  share: <ShareIcon size={20} />,
+  edit: <PencilIcon size={20} />,
+  collage: <CollageIcon size={20} />,
+  albums: <NavAlbumsIcon size={20} />,
+  search: <SearchIcon size={20} />,
+  calendar: <CalendarIcon size={20} />,
+  raw: <RawIcon size={20} />,
+  zoom: <ZoomInIcon size={20} />,
+  place: <PlaceIcon size={20} />,
+  preview: <ImageIcon size={20} />,
+  import: <UploadArrowIcon size={20} />,
+  hide: <VisibilityOffIcon size={20} />,
   check: <CheckIcon size={20} />,
+  face: <FaceIcon size={20} />,
+  speed: <ScheduleIcon size={20} />,
+  language: <GlobeIcon size={20} />,
 };
 
 /** What this version brought, shown once, the first time the new version opens. */

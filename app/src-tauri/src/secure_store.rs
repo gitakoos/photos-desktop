@@ -430,6 +430,7 @@ mod tests {
     use super::{rand_key, seal, unseal};
     use aes_gcm::aead::Generate;
     use aes_gcm::{Aes256Gcm, Key};
+    use crate::test_path::TestPath;
 
     #[test]
     fn seal_unseal_round_trips() {
@@ -458,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_file_that_will_not_open_is_set_aside_not_deleted() {
-        let dir = std::env::temp_dir().join(format!("pfp-sealed-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-sealed-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings");
@@ -476,12 +477,11 @@ mod tests {
         assert_eq!(aside.len(), 1);
         assert_eq!(std::fs::read(&aside[0]).unwrap(), blob);
         assert_eq!(super::open_or_set_aside(&aside[0], &old).unwrap().as_deref(), Some("{\"theme\":\"dark\"}"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_sealed_write_replaces_the_file_whole_and_leaves_nothing_aside() {
-        let dir = std::env::temp_dir().join(format!("pfp-atomic-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-atomic-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.bin");
@@ -489,7 +489,6 @@ mod tests {
         super::write_atomic(&path, b"second").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

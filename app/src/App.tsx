@@ -29,7 +29,6 @@ import { flushSync } from "react-dom";
 import { setAppCover } from "./lib/appCover";
 import { Titlebar } from "./components/Titlebar";
 import { UpdateOverlay } from "./components/UpdateOverlay";
-import { ContextMenu, type MenuAction } from "./components/ContextMenu";
 import { Photos } from "./views/Photos";
 import { LoginCard } from "./components/LoginCard";
 import { Lock } from "./views/Lock";
@@ -39,12 +38,11 @@ import { Confirm } from "./components/Confirm";
 import { rpc } from "./lib/rpc";
 import { requestSignOut } from "./lib/signOut";
 import { applyTheme, type ThemeMode } from "./lib/theme";
-import { useT } from "./lib/i18n";
+import { useT, useTn } from "./lib/i18n";
 import "./styles/App.css";
 import { hasOsLock, isMac, isWindows } from "./lib/platform";
 
 type Phase = "credentials" | "browser" | "protect" | "offline";
-type MenuState = { x: number; y: number } | null;
 type LoginResult =
   | { status: "ok"; email: string }
   | { status: "protect"; email: string }
@@ -109,6 +107,7 @@ const IDLE_LOOK_MS = 5_000;
 
 function App() {
   const t = useT();
+  const tn = useTn();
   const [restoring, setRestoring] = useState(true);
   const [email, setEmail] = useState<string | null>(null);
   // Open on the photos kept offline: Proton could not be reached to resume the session, and
@@ -125,7 +124,6 @@ function App() {
   // saved language arrives a moment after the first screen, and a string translated
   // before it would stay in the language of Windows.
   const shownStatus = status === SESSION_ENDED ? t(SESSION_ENDED) : status;
-  const [menu, setMenu] = useState<MenuState>(null);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   // The sign-out under way: saving what it deletes to Drive, or asking what to do with what could
   // not be saved (`unsaved`, empty while a save still runs past the wait).
@@ -324,14 +322,11 @@ function App() {
     if (!restoring && !email && phase !== "offline") void invoke("page_settled").catch(() => {});
   }, [restoring, email, phase]);
 
-  // The native menu is off everywhere, and this is what stands in for it on a
-  // right-click nothing else claimed. A photo or an album has a menu of its own
-  // and stops the event before it reaches the document, so exactly one menu ever
-  // opens. The menu itself owns its dismissal, so there is no click handler here.
+  // The native menu is off everywhere. A photo, an album or a page's empty space opens a menu of
+  // its own and stops the event before it gets here; anything else gets no menu.
   useEffect(() => {
     function onContextMenu(e: MouseEvent) {
       e.preventDefault();
-      setMenu({ x: e.clientX, y: e.clientY });
     }
     document.addEventListener("contextmenu", onContextMenu);
     return () => document.removeEventListener("contextmenu", onContextMenu);
@@ -510,7 +505,7 @@ function App() {
     }
     if (protection === "password") {
       if (appPassword.length < MIN_APP_PASSWORD) {
-        setStatus(t("protect.tooShort", { n: MIN_APP_PASSWORD }));
+        setStatus(tn("protect.tooShort", MIN_APP_PASSWORD));
         return;
       }
       if (appPassword !== appPassword2) {
@@ -535,7 +530,7 @@ function App() {
         setProtectStep("choose");
       }
       if (r.status === "error" && r.error === "too short") {
-        setStatus(t("protect.tooShort", { n: MIN_APP_PASSWORD }));
+        setStatus(tn("protect.tooShort", MIN_APP_PASSWORD));
       } else {
         await applyResult(r);
       }
@@ -565,7 +560,7 @@ function App() {
     }
     if (signOutRun.current !== run) return;
     if (!answer.done || answer.unsaved.length > 0) {
-      setSigningOut({ unsaved: answer.done ? answer.unsaved : [] });
+      setSigningOut({ unsaved: answer.done ? answer.unsaved : answer.unsaved.filter((k) => k === "offlineEdits") });
       return;
     }
     await signOut(false);
@@ -811,19 +806,6 @@ function App() {
     // Reads everything through refs and state setters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // What a right-click on the app itself offers, as opposed to on a photo or an
-  // album. Reloading is the whole of it for now, and the placeholder says so
-  // rather than leaving a menu of one.
-  const shellActions: MenuAction[] = [
-    {
-      key: "reload",
-      label: t("menu.reload"),
-      // Signed in, the page is read again where it is; before that there is nothing to keep.
-      onSelect: () => (emailRef.current ? window.dispatchEvent(new Event("pfp-refresh")) : window.location.reload()),
-    },
-    { key: "moreSoon", label: t("menu.moreSoon"), disabled: true, onSelect: () => {} },
-  ];
 
   // The screens before the library, noted in the log as the library's own are (see Photos):
   // a profile run then knows a slow start from a slow page.
@@ -1137,9 +1119,6 @@ function App() {
         />
       )}
 
-      {menu && (
-        <ContextMenu x={menu.x} y={menu.y} actions={shellActions} onClose={() => setMenu(null)} />
-      )}
     </div>
   );
 }

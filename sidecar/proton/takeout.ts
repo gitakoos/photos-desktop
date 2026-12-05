@@ -165,46 +165,52 @@ export function folderAlbum(folder: string): string | null {
   return name;
 }
 
-/**
- * The folder a sidecar describes photos in: its own, or for Ente's `metadata/` the album
- * folder above it. Paths use `/` and are relative to the export's top.
- */
-export function sidecarScope(relJsonPath: string): string {
-  const parts = relJsonPath.replace(/\\/g, "/").split("/");
-  parts.pop();
-  if (parts.length > 0 && parts[parts.length - 1].toLowerCase() === ENTE_METADATA_DIR) parts.pop();
-  return parts.join("/").toLowerCase();
+/** A path's folder, lowercased with `/` separators, and its file name. */
+function splitPath(relPath: string): [string, string] {
+  const parts = relPath.replace(/\\/g, "/").split("/");
+  const name = parts.pop() ?? "";
+  return [parts.join("/").toLowerCase(), name];
 }
 
 /**
  * Every sidecar of an export, looked up by the photo it belongs to. A photo's own folder
- * is searched first, so two albums holding an `IMG_0001.jpg` each keep their own dates;
- * the whole export after that, because Takeout can split a photo and its JSON across two
- * archives and two folders.
+ * is searched first, so two albums holding an `IMG_0001.jpg` each keep their own dates,
+ * then that folder's `metadata/`, where Ente keeps them. The whole export after that,
+ * because Takeout can split a photo and its JSON across two archives and two folders,
+ * but only for a name whose sidecars all say the same: copies of one photo carry one
+ * record, while two different photos that share a name must not lend each other theirs.
  */
 export class SidecarIndex {
   private readonly scoped = new Map<string, SidecarMeta>();
   private readonly anywhere = new Map<string, SidecarMeta>();
+  private readonly ambiguous = new Set<string>();
 
   get size(): number {
     return this.scoped.size;
   }
 
   add(relJsonPath: string, meta: SidecarMeta): void {
-    const name = relJsonPath.replace(/\\/g, "/").split("/").pop() ?? "";
+    const [folder, name] = splitPath(relJsonPath);
     const key = sidecarKey(name);
-    this.scoped.set(`${sidecarScope(relJsonPath)}|${key}`, meta);
-    if (!this.anywhere.has(key)) this.anywhere.set(key, meta);
+    this.scoped.set(`${folder}|${key}`, meta);
+    if (this.ambiguous.has(key)) return;
+    const seen = this.anywhere.get(key);
+    if (!seen) {
+      this.anywhere.set(key, meta);
+    } else if (!sameMeta(seen, meta)) {
+      this.anywhere.delete(key);
+      this.ambiguous.add(key);
+    }
   }
 
   find(relMediaPath: string): SidecarMeta | undefined {
-    const parts = relMediaPath.replace(/\\/g, "/").split("/");
-    const name = parts.pop() ?? "";
-    const scope = parts.join("/").toLowerCase();
+    const [folder, name] = splitPath(relMediaPath);
     const keys = candidateMediaKeys(name);
-    for (const key of keys) {
-      const hit = this.scoped.get(`${scope}|${key}`);
-      if (hit) return hit;
+    for (const scope of [folder, folder ? `${folder}/${ENTE_METADATA_DIR}` : ENTE_METADATA_DIR]) {
+      for (const key of keys) {
+        const hit = this.scoped.get(`${scope}|${key}`);
+        if (hit) return hit;
+      }
     }
     for (const key of keys) {
       const hit = this.anywhere.get(key);
@@ -212,6 +218,17 @@ export class SidecarIndex {
     }
     return undefined;
   }
+}
+
+function sameMeta(a: SidecarMeta, b: SidecarMeta): boolean {
+  return (
+    a.takenMs === b.takenMs &&
+    a.latitude === b.latitude &&
+    a.longitude === b.longitude &&
+    a.description === b.description &&
+    a.title === b.title &&
+    a.favorited === b.favorited
+  );
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {

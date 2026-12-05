@@ -136,11 +136,11 @@ pub(crate) fn summary(removed: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::test_path::TestPath;
     use std::process::Command;
 
-    fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("pfp-empty-{name}-{}", std::process::id()));
+    fn scratch(name: &str) -> TestPath {
+        let root = TestPath::new(std::env::temp_dir().join(format!("pfp-empty-{name}-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -179,7 +179,6 @@ mod tests {
         assert_eq!(removed.len(), 8, "{removed:?}");
         assert!(root.is_dir());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -191,7 +190,6 @@ mod tests {
         let removed = remove_empty_app_folders(&root);
         assert_eq!(removed, vec!["Albums\\Empty".to_string()]);
         assert!(root.join("Albums\\Trip\\mine.jpg").is_file());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -205,7 +203,6 @@ mod tests {
         assert!(removed.is_empty(), "{removed:?}");
         assert!(ini.exists());
         assert!(Command::new("attrib").args(["-h", "-s"]).arg(&ini).status().unwrap().success());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -228,8 +225,6 @@ mod tests {
         // Links go first, with rmdir on the link itself, so nothing behind them is touched.
         std::fs::remove_dir(root.join("Albums\\Linked")).unwrap();
         std::fs::remove_dir(root.join("Shared")).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -241,7 +236,6 @@ mod tests {
         assert!(remove_empty_app_folders(&base.join("Proton Photos")).is_empty());
         assert!(real.join("Albums\\Trip").is_dir());
         std::fs::remove_dir(base.join("Proton Photos")).unwrap();
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -255,7 +249,6 @@ mod tests {
         assert!(root.join("Mine").is_dir());
         assert!(root.join("Photos\\2024").is_dir());
         assert!(root.join("Albums\\Trip\\Inner").is_dir());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

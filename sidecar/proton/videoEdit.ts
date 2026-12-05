@@ -106,12 +106,18 @@ export type VideoEditSource = {
   longitude: number | null;
 };
 
-/** What the editor needs of a Drive video besides its bytes. The download itself is `startHydrate`'s. */
-export async function videoEditSourceInfo(photos: any, uid: string): Promise<Omit<VideoEditSource, "path">> {
+/** What the editor needs of a Drive video besides its bytes. The download itself is `startHydrate`'s.
+ *  `typeOfName` names the type of a file Drive keeps as plain bytes, as My files may. */
+export async function videoEditSourceInfo(
+  photos: any,
+  uid: string,
+  typeOfName?: (name: string) => string | null,
+): Promise<Omit<VideoEditSource, "path">> {
   const node = await photos.getNode(uid);
-  const mediaType = String(node?.mediaType ?? "");
-  if (!mediaType.toLowerCase().startsWith("video/")) throw new Error("NOT_A_VIDEO");
   const name = nodeName(node) || "video";
+  const claimed = String(node?.mediaType ?? "");
+  const mediaType = claimed.toLowerCase().startsWith("video/") ? claimed : (typeOfName?.(name) ?? "");
+  if (!mediaType.toLowerCase().startsWith("video/")) throw new Error("NOT_A_VIDEO");
   const extra = activeRevisionOf(node)?.claimedAdditionalMetadata ?? null;
   const { latitude, longitude } = locationOf(extra);
   return {
@@ -139,6 +145,8 @@ export function isHydratedDownload(path: string): boolean {
  */
 export class EditorDownloads {
   private paths = new Set<string>();
+  /** Copies written here from this computer rather than downloaded, by path. */
+  private local = new Map<string, { done: boolean; error: string | null; cancelled: boolean }>();
 
   constructor(
     private readonly io: {
@@ -151,21 +159,47 @@ export class EditorDownloads {
     this.paths.add(path);
   }
 
+  /** A copy `write` makes at `path` from this computer, followed as a download is. */
+  addLocal(path: string, write: (cancelled: () => boolean) => Promise<unknown>): void {
+    const state = { done: false, error: null as string | null, cancelled: false };
+    this.local.set(path, state);
+    this.paths.add(path);
+    write(() => state.cancelled).then(
+      () => {
+        state.done = !state.cancelled;
+      },
+      (e) => {
+        state.error = String((e as Error)?.message ?? e) || "error";
+      },
+    );
+  }
+
+  private state(path: string): { done: boolean; error: string | null } {
+    const local = this.local.get(path);
+    return local ? { done: local.done, error: local.error } : this.io.progress(path);
+  }
+
   private known(path: string): string {
     if (!this.paths.has(path)) throw new Error("not a download of the editor");
     return path;
   }
 
   progress(path: string): { done: boolean; error: string | null } {
-    const state = this.io.progress(this.known(path));
-    if (state.error) this.paths.delete(path);
+    const state = this.state(this.known(path));
+    if (state.error) {
+      this.paths.delete(path);
+      this.local.delete(path);
+    }
     return state;
   }
 
   /** Stops the download and deletes what of it arrived. */
   cancel(path: string): { cancelled: true } {
-    this.io.cancel(this.known(path));
+    const local = this.local.get(this.known(path));
+    if (local) local.cancelled = true;
+    else this.io.cancel(path);
     this.paths.delete(path);
+    this.local.delete(path);
     rmSync(path, { force: true });
     return { cancelled: true };
   }
@@ -173,9 +207,10 @@ export class EditorDownloads {
   /** Moves a finished download into the staging folder; see `stageSource`. */
   stage(path: string, ext: string): { path: string } {
     this.known(path);
-    if (!this.io.progress(path).done) throw new Error("the download is not finished");
+    if (!this.state(path).done) throw new Error("the download is not finished");
     const staged = stageSource(path, ext);
     this.paths.delete(path);
+    this.local.delete(path);
     return staged;
   }
 }
@@ -273,15 +308,27 @@ function sha1Of(path: string): Promise<string> {
   });
 }
 
-/** Uploads the editor's output as a new photo or video with the original's capture time. */
-export async function saveEditedMedia(photos: any, input: SaveEditInput): Promise<{ uid: string; size: number }> {
+/** An edit's file checked and ready to upload: its type, size, hash, name and thumbnails. */
+export type EditUpload = {
+  path: string;
+  ext: string;
+  type: { kind: EditKind; mediaType: string; tag: string };
+  size: number;
+  sha1: string;
+  name: string;
+  thumbnails: any[];
+  attributes: ReturnType<typeof mediaAttributes>;
+};
+
+/** The editor's output checked and made ready to send: see `EditUpload`. */
+export async function editUpload(input: SaveEditInput, now: Date): Promise<EditUpload> {
   const path = editOutputPath(input.path);
   if (!path) throw new Error("not a file of the editor");
   const ext = extname(path).slice(1);
   const type = EDIT_TYPES[ext];
   const size = statSync(path).size;
   if (size === 0) throw new Error("empty file");
-  const name = editedMediaName(input.name || "video", ext, new Date());
+  const name = editedMediaName(input.name || "video", ext, now);
 
   let thumbnails: any[] = [];
   const thumb = input.thumb ? editThumbPath(input.thumb, path) : null;
@@ -294,30 +341,104 @@ export async function saveEditedMedia(photos: any, input: SaveEditInput): Promis
       /* uploaded without one */
     }
   }
-  const sha1 = await sha1Of(path);
+  const attributes = mediaAttributes({
+    width: input.width,
+    height: input.height,
+    durationSec: input.durationMs ? input.durationMs / 1000 : null,
+    latitude: input.latitude,
+    longitude: input.longitude,
+    device: input.camera,
+  });
+  return { path, ext, type, size, sha1: await sha1Of(path), name, thumbnails, attributes };
+}
+
+async function sendEdit(uploader: any, edit: EditUpload): Promise<{ nodeUid: string; nodeRevisionUid?: string }> {
+  const stream = Readable.toWeb(createReadStream(edit.path)) as any;
+  const controller = await uploader.uploadFromStream(stream, edit.thumbnails);
+  return controller.completion();
+}
+
+/**
+ * Uploads the editor's output as a new photo or video with the original's capture time. With
+ * `carry.asOriginal` it goes up under the original's stem; `carry.tags` join the ones its kind gets.
+ */
+export async function saveEditedMedia(
+  photos: any,
+  input: SaveEditInput,
+  carry: { asOriginal?: boolean; tags?: number[] } = {},
+): Promise<{ uid: string; size: number }> {
+  const edit = await editUpload(input, new Date());
+  const name = carry.asOriginal ? sameStemName(input.name || "video", edit.ext) : edit.name;
+  const tags = [...new Set([...photoTagsFor(edit.type.mediaType, name), ...(carry.tags ?? [])])];
   const uploader = await photos.getFileUploader(
     name,
     {
-      mediaType: type.mediaType,
-      expectedSize: size,
-      expectedSha1: sha1,
+      mediaType: edit.type.mediaType,
+      expectedSize: edit.size,
+      expectedSha1: edit.sha1,
       modificationTime: new Date(),
       captureTime: new Date(input.captureTime && input.captureTime > 0 ? input.captureTime : Date.now()),
-      tags: photoTagsFor(type.mediaType, name),
-      additionalMetadata: mediaAttributes({
-        width: input.width,
-        height: input.height,
-        durationSec: input.durationMs ? input.durationMs / 1000 : null,
-        latitude: input.latitude,
-        longitude: input.longitude,
-        device: input.camera,
-      }),
+      tags,
+      additionalMetadata: edit.attributes,
     },
     new AbortController().signal,
   );
-  const stream = Readable.toWeb(createReadStream(path)) as any;
-  const controller = await uploader.uploadFromStream(stream, thumbnails);
-  const { nodeUid } = await controller.completion();
-  process.stderr.write(`[videoEdit] saved ${type.kind}: ${size} bytes\n`);
-  return { uid: nodeUid, size };
+  const { nodeUid } = await sendEdit(uploader, edit);
+  process.stderr.write(`[videoEdit] saved ${edit.type.kind}: ${edit.size} bytes\n`);
+  return { uid: nodeUid, size: edit.size };
+}
+
+/** `name`'s stem with `ext`: the name an edit that takes the original's place goes up under. */
+export function sameStemName(name: string, ext: string): string {
+  const dot = name.lastIndexOf(".");
+  const stem = (dot > 0 ? name.slice(0, dot) : name).trim() || "photo";
+  return `${stem}.${ext}`;
+}
+
+/** The containers an MP4 edit can stand in for under the file's own name and media type. */
+const REVISION_CONTAINERS = new Set(["mp4", "m4v", "mov"]);
+
+/** Whether an edit of a My files video can be kept as the file's next revision rather than beside it. */
+export function editFitsRevision(outputExt: string, fileName: string): boolean {
+  return outputExt === "mp4" && REVISION_CONTAINERS.has(extname(fileName).slice(1).toLowerCase());
+}
+
+export type MyFilesEditTarget = {
+  uid: string;
+  parentUid: string;
+  /** The file's media type, which a revision keeps. */
+  mediaType: string;
+  /** Set for the file's next revision; the revision the edit was made from. */
+  baseRevisionUid?: string;
+};
+
+export type MyFilesEditSaved = { uid: string; size: number; revisionUid?: string; modifiedMs: number };
+
+/**
+ * An edit of a My files video saved as the file's next revision, when `target` names the revision
+ * it was made from and the edit fits the file's container; else as a new file in the same folder.
+ */
+export async function saveEditedToMyFiles(
+  client: any,
+  input: SaveEditInput,
+  target: MyFilesEditTarget,
+  now = () => new Date(),
+): Promise<MyFilesEditSaved> {
+  const at = now();
+  const edit = await editUpload(input, at);
+  const metadata = {
+    expectedSize: edit.size,
+    expectedSha1: edit.sha1,
+    modificationTime: at,
+    additionalMetadata: edit.attributes,
+  };
+  if (target.baseRevisionUid) {
+    if (!editFitsRevision(edit.ext, input.name)) throw new Error("NOT_EDITABLE");
+    const uploader = await client.getFileRevisionUploader(target.uid, { ...metadata, mediaType: target.mediaType || edit.type.mediaType });
+    const done = await sendEdit(uploader, edit);
+    return { uid: target.uid, size: edit.size, revisionUid: String(done?.nodeRevisionUid ?? ""), modifiedMs: at.getTime() };
+  }
+  const uploader = await client.getFileUploader(target.parentUid, edit.name, { ...metadata, mediaType: edit.type.mediaType });
+  const done = await sendEdit(uploader, edit);
+  return { uid: String(done.nodeUid), size: edit.size, modifiedMs: at.getTime() };
 }

@@ -61,6 +61,11 @@ export function videoStreamUrl(uid: string): string | null {
   return serverBase ? serverBase + encodeURIComponent(uid) + "/v" : null;
 }
 
+/** Where a copy of a video the Windows webview cannot play is made while it plays, or null while there is no server. */
+export function videoConvertUrl(uid: string): string | null {
+  return serverBase ? serverBase + encodeURIComponent(uid) + "/c" : null;
+}
+
 /**
  * What follows a streamed video that failed: it is opened again, up to `retries` times, or
  * fetched whole at once. A video the sidecar refused for good (too large to stream, kept
@@ -75,7 +80,69 @@ export async function afterStreamFailed(uid: string, tries: number, retries: num
 
 /** A grid thumbnail's URL on the server, or null while there is no server to ask. */
 export function thumbUrl(uid: string): string | null {
-  return serverBase ? serverBase + encodeURIComponent(uid) : null;
+  return serverBase ? thumbUrlAt(serverBase, uid, 0, previewVersion(uid)) : null;
+}
+
+/** A grid thumbnail's URL on the server at `base`; `attempt` and `version` only make the webview load it again. */
+export function thumbUrlAt(base: string, uid: string, attempt: number, version: number): string {
+  const query = [attempt ? `a=${attempt}` : "", version ? `v=${version}` : ""].filter(Boolean).join("&");
+  return base + encodeURIComponent(uid) + (query ? `?${query}` : "");
+}
+
+// ---- Pictures the server had none of ----
+
+/** How long a picture the server answered with none is not asked for again. */
+export const THUMB_MISS_TTL_MS = 10 * 60_000;
+const missedAt = new Map<string, number>();
+
+/** A picture's URL without the retry count, which only makes the webview load it again. */
+const missKey = (url: string): string => url.replace(/([?&])a=\d+(&|$)/, (_, before: string, after: string) => (after ? before : "")).replace(/[?&]$/, "");
+
+/** The server had no picture at `url`: drawing it again soon would only ask again for nothing. */
+export function thumbMissed(url: string, now = Date.now()): void {
+  missedAt.set(missKey(url), now);
+}
+
+/** Whether `url` was answered with no picture within the last `THUMB_MISS_TTL_MS`. */
+export function thumbKnownMissing(url: string, now = Date.now()): boolean {
+  const key = missKey(url);
+  const at = missedAt.get(key);
+  if (at === undefined) return false;
+  if (now - at < THUMB_MISS_TTL_MS) return true;
+  missedAt.delete(key);
+  return false;
+}
+
+// ---- Pictures the sidecar made of photos Drive keeps no preview of ----
+
+const previewVersions = new Map<string, number>();
+const versionListeners = new Set<() => void>();
+
+/** The sidecar kept a new picture of each of `uids`: their tiles and circles ask again, and a remembered "none" goes. */
+export function previewsKept(uids: string[]): void {
+  for (const uid of uids) {
+    previewVersions.set(uid, (previewVersions.get(uid) ?? 0) + 1);
+    if (cache.get(uid) === null) cache.delete(uid);
+  }
+  const kept = uids.map((uid) => `/${encodeURIComponent(uid)}`);
+  for (const url of missedAt.keys()) if (kept.some((path) => url.split("?", 1)[0].endsWith(path))) missedAt.delete(url);
+  for (const listener of versionListeners) listener();
+}
+
+/** How many new pictures the sidecar has kept of `uid` this run, for its URLs; 0 for none. */
+export function previewVersion(uid: string): number {
+  return previewVersions.get(uid) ?? 0;
+}
+
+/** `previewVersion` for a component, which draws again when it changes. */
+export function usePreviewVersion(uid: string): number {
+  return useSyncExternalStore(
+    (listener) => {
+      versionListeners.add(listener);
+      return () => versionListeners.delete(listener);
+    },
+    () => previewVersion(uid),
+  );
 }
 
 /** The server's base for a component, which redraws when it arrives or goes. */

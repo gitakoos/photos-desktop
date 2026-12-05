@@ -123,19 +123,19 @@ export function ProfileMenu({
       <div className="pm-sep" />
 
       <button className="pm-item" onClick={onSettings}>
-        <GearIcon size={15} />
+        <GearIcon size={16} />
         {t("settings.title")}
       </button>
       {/* Linux has no tray, and closing the window can leave the app running for the
           file-manager drive, so quitting for real lives here. */}
       {!isWindows && (
         <button className="pm-item" onClick={() => void invoke("request_quit")}>
-          <PowerIcon size={15} />
+          <PowerIcon size={16} />
           {t("menu.quit")}
         </button>
       )}
       <button className="pm-item danger" onClick={onSignOut}>
-        <SignOutIcon size={15} />
+        <SignOutIcon size={16} />
         {t("profile.signOut")}
       </button>
     </div>

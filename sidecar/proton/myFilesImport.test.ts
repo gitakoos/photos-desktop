@@ -20,7 +20,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -28,8 +28,10 @@ import { describe, expect, it } from "vitest";
 import {
   checkMyFolders,
   downloadMyFiles,
+  headCheck,
   listMyFolder,
   planMyFiles,
+  readDriveHead,
   uniqueRel,
   safeName,
   sourcesToTrash,
@@ -282,11 +284,32 @@ describe("My files", () => {
     expect(existsSync(join(root, "Trip", "a.jpg"))).toBe(false);
   });
 
+  it("never writes over nor removes a file that turned up at its place since the plan", async () => {
+    const client = drive();
+    const root = mkdtempSync(join(tmpdir(), "pfp-myfiles-"));
+    mkdirSync(join(root, "Trip"));
+    writeFileSync(join(root, "Trip", "a.jpg"), "mine");
+    const items = [{ nodeUid: "a", rel: "Trip/a.jpg", album: "Trip", size: 1, modifiedMs: null }];
+    await expect(downloadMyFiles(client, items, root, () => {})).rejects.toThrow(/EEXIST/);
+    expect(readFileSync(join(root, "Trip", "a.jpg"), "utf8")).toBe("mine");
+  });
+
   it("makes names Windows can hold", () => {
     expect(safeName('a<b>:"c"|?*.jpg')).toBe("a_b___c____.jpg");
     expect(safeName("trailing. ")).toBe("trailing");
     expect(safeName("..")).toBe("_");
     expect(safeName("CON.jpg")).toBe("_CON.jpg");
+    expect(safeName("CONIN$")).toBe("_CONIN$");
+    expect(safeName("conout$.txt")).toBe("_conout$.txt");
+    expect(safeName("COM¹.log")).toBe("_COM¹.log");
+    expect(safeName("console.txt")).toBe("console.txt");
+  });
+
+  it("cuts a long name to 200 units, keeping its extension and never splitting a character", () => {
+    expect(safeName(`${"a".repeat(300)}.jpeg`)).toBe(`${"a".repeat(195)}.jpeg`);
+    expect(safeName("b".repeat(250))).toBe("b".repeat(200));
+    expect(safeName(`${"x".repeat(195)}\u{1F600}${"y".repeat(20)}.png`)).toBe(`${"x".repeat(195)}.png`);
+    expect(safeName(`${"z".repeat(194)}   .${"e".repeat(30)}`)).toHaveLength(200);
   });
 });
 
@@ -301,5 +324,108 @@ describe("moving the originals", () => {
       { source: "left-out", settled: false, photo: "p4" },
     ];
     expect(sourcesToTrash(outcomes, new Set(["p1", "p2", "p4"]))).toEqual(["uploaded", "already"]);
+  });
+});
+
+describe("My files' .ts, .mts and .raw files, told by their first bytes before any download", () => {
+  const mediaOrShared = (name: string) => /\.(jpe?g|ts|mts|raw)$/i.test(name);
+  const stream = (): Uint8Array => {
+    const head = new Uint8Array(392);
+    head[0] = 0x47;
+    head[188] = 0x47;
+    return head;
+  };
+  const source = (): Uint8Array => new TextEncoder().encode("export const a = 1;\n".repeat(30));
+  const panasonic = (): Uint8Array => Uint8Array.from([0x49, 0x49, 0x55, 0x00, 8, 0, 0, 0]);
+  const heads: Record<string, () => Uint8Array> = { clip: stream, code: source, lumix: panasonic, dump: () => new Uint8Array(64) };
+
+  const tree = () =>
+    fakeDrive([
+      {
+        uid: "mixed",
+        name: "Mixed",
+        type: "folder",
+        children: [
+          { uid: "photo", name: "a.jpg", type: "file" },
+          { uid: "clip", name: "00001.MTS", type: "file" },
+          { uid: "code", name: "index.ts", type: "file" },
+          { uid: "lumix", name: "P1000001.RAW", type: "file" },
+          { uid: "dump", name: "sensor.raw", type: "file" },
+        ],
+      },
+      { uid: "src", name: "Source", type: "folder", children: [{ uid: "code2", name: "main.ts", type: "file" }] },
+      { uid: "rec", name: "Recordings", type: "folder", children: [{ uid: "clip2", name: "b.ts", type: "file" }] },
+    ]);
+
+  const reading = () => {
+    const asked: string[] = [];
+    const read = async (_client: unknown, uid: string) => {
+      asked.push(uid);
+      return (heads[uid] ?? heads[uid.replace(/2$/, "")])!();
+    };
+    return { asked, read };
+  };
+
+  it("plans only the files whose first bytes match their name", async () => {
+    const client = tree();
+    const { read } = reading();
+    const items = await planMyFiles(client, [{ uid: "mixed", name: "Mixed" }], mediaOrShared, undefined, [], headCheck(client, new Map(), read));
+    expect(items.map((i) => i.nodeUid)).toEqual(["photo", "clip", "lumix"]);
+  });
+
+  it("leaves a chosen file out whose first bytes do not match", async () => {
+    const client = tree();
+    const { read } = reading();
+    const items = await planMyFiles(client, [], mediaOrShared, undefined, [{ uid: "code", folder: "Mixed" }, { uid: "clip", folder: "Mixed" }], headCheck(client, new Map(), read));
+    expect(items.map((i) => i.nodeUid)).toEqual(["clip"]);
+  });
+
+  it("reads the first bytes of a file once, and never of a name no other file shares", async () => {
+    const client = tree();
+    const { asked, read } = reading();
+    const check = headCheck(client, new Map(), read);
+    expect(await check("code", "index.ts")).toBe(false);
+    expect(await check("code", "index.ts")).toBe(false);
+    expect(await check("photo", "a.jpg")).toBe(true);
+    expect(asked).toEqual(["code"]);
+  });
+
+  it("takes a file whose first bytes cannot be read in ranges, to be told after its download, and asks again later", async () => {
+    const client = tree();
+    const kept = new Map<string, boolean>();
+    const check = headCheck(client, kept, async () => null);
+    expect(await check("code", "index.ts")).toBe(true);
+    const failing = headCheck(client, kept, async () => {
+      throw new Error("offline");
+    });
+    expect(await failing("code", "index.ts")).toBe(true);
+    expect(kept.size).toBe(0);
+  });
+
+  it("reads the first bytes in a range, over as many reads as the stream gives, and lets the file go", async () => {
+    const bytes = stream();
+    let closed = false;
+    let position = -1;
+    const client = {
+      getFileDownloader: async (_uid: string, signal: AbortSignal) => {
+        signal.addEventListener("abort", () => (closed = true));
+        return {
+          getClaimedSizeInBytes: () => 10_000,
+          getSeekableStream: () => ({
+            seek: async (at: number) => {
+              position = at;
+            },
+            read: async (count: number) => {
+              const value = bytes.subarray(position, position + Math.min(count, 100));
+              position += value.byteLength;
+              return { value, done: false };
+            },
+          }),
+        };
+      },
+    };
+    const head = await readDriveHead(client, "clip");
+    expect(head && [...head]).toEqual([...bytes]);
+    expect(closed).toBe(true);
   });
 });

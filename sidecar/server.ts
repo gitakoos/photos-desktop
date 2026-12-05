@@ -33,7 +33,12 @@ import "@protontech/crypto/polyfill";
 import { VERSION } from "@protontech/drive-sdk";
 import { session } from "./proton/session.ts";
 import { initStore } from "./proton/store.ts";
-import { modelStatus as semanticModelStatus, removeModel, startModelDownload } from "./proton/semantic.ts";
+import {
+  modelStatus as semanticModelStatus,
+  removeModel,
+  startModelDownload,
+  startModelDownloadWhenUnmetered,
+} from "./proton/semantic.ts";
 import { detectFaces, faceModelStatus, startFaceModelDownload } from "./proton/faces.ts";
 import { ocrModelStatus, removeOcrModels, startOcrModelDownload } from "./proton/ocr.ts";
 import { faceHandlers } from "./proton/faceApi.ts";
@@ -51,6 +56,11 @@ import { resourceLog } from "./proton/resourceLog.ts";
 import { sessionLockHeld } from "./proton/sessionLock.ts";
 import { diagnosticsReport, saveDiagnostics, watchJobs, withoutNames } from "./proton/diagReport.ts";
 import { checkUpdate, downloadUpdate, startUpdateDownload, updateStatus } from "./update.ts";
+import { localTiffJpeg } from "./proton/localTiff.ts";
+import { inspectFolder, listLocal } from "./proton/computerSync.ts";
+import { DOCUMENT_MAX, EDIT_MAX, TEXT_MAX, TOO_LARGE } from "./proton/myFilesContent.ts";
+import type { SaveEditInput } from "./proton/videoEdit.ts";
+import { saveModeOf } from "./proton/editSave.ts";
 
 // Two hard rules for the sidecar's output. (1) stdout carries ONLY JSON-RPC
 // responses; a stray write corrupts the channel and knocks the sidecar offline.
@@ -141,9 +151,58 @@ function uidList(v: unknown, max = 5000): string[] {
 }
 
 /** The album an editor was opened from, which its saved copy joins; null outside an album. */
+/** Local file paths from the window: strings only, each at most once. */
+function pathList(v: unknown, max = 10_000): string[] {
+  if (!Array.isArray(v)) return [];
+  return [...new Set(v.filter((u): u is string => typeof u === "string" && u.length > 0 && u.length < 32_768))].slice(0, max);
+}
+
+/** The host's staged frames as the window passed them; which entries are kept is `ownFrames`'s call. */
+function frameMap(v: unknown): Record<string, string> {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : {};
+}
+
+/** A node uid the window gave, or undefined for none. */
+/** A saved text's bytes; anything past the cap of a text is refused before it is decoded. */
+function textBytes(v: unknown): Buffer {
+  if (typeof v !== "string" || v.length > Math.ceil(TEXT_MAX / 3) * 4) throw new Error(TOO_LARGE);
+  return Buffer.from(v, "base64");
+}
+
+function editedPhotoBytes(v: unknown): Buffer {
+  if (typeof v !== "string" || v.length > Math.ceil(EDIT_MAX / 3) * 4) throw new Error(TOO_LARGE);
+  return Buffer.from(v, "base64");
+}
+
+function optionalUid(v: unknown): string | undefined {
+  return typeof v === "string" && v ? v : undefined;
+}
+
 function albumUidOf(p: any): string | null {
   const v = p?.albumUid;
   return typeof v === "string" && v.length > 0 && v.length < 512 ? v : null;
+}
+
+/** The Drive photo or video an edit was made of, as the window names it. */
+function sourceUidOf(p: any): string | null {
+  const v = p?.sourceUid;
+  return typeof v === "string" && v.length > 0 && v.length < 512 ? v : null;
+}
+
+/** An edit the video editor made, as the window names it; the sidecar checks the path itself. */
+function editSaveInput(p: any): SaveEditInput {
+  return {
+    path: String(p?.path ?? ""),
+    thumb: typeof p?.thumb === "string" ? p.thumb : null,
+    name: String(p?.name ?? ""),
+    captureTime: Number.isFinite(p?.captureTime) ? p.captureTime : null,
+    camera: typeof p?.camera === "string" ? p.camera : null,
+    latitude: Number.isFinite(p?.latitude) ? p.latitude : null,
+    longitude: Number.isFinite(p?.longitude) ? p.longitude : null,
+    width: Number.isFinite(p?.width) ? p.width : null,
+    height: Number.isFinite(p?.height) ? p.height : null,
+    durationMs: Number.isFinite(p?.durationMs) ? p.durationMs : null,
+  };
 }
 
 /** What a read of the copies on Drive takes, as the window asks for it. */
@@ -217,8 +276,9 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
   getThumbnails: (p, signal) => session.getThumbnails(p.uids, undefined, signal),
   warmThumbnails: (p, signal) => session.warmThumbnails(p.uids, signal),
   getPreview: (p, signal) => session.getPreview(p.uid, signal),
-  getOriginal: (p) => session.getOriginal(p.uid),
+  getOriginal: (p) => session.getOriginal(p.uid, p.noCodec),
   releaseOriginal: (p) => session.releaseOriginal(p?.uid),
+  originalDecoded: (p) => session.originalDecoded(String(p?.uid ?? ""), typeof p?.name === "string" ? p.name : null),
   readOriginalBytes: (p) => session.readOriginalBytes(p.token),
   pinOffline: (p) => session.pinOffline(p.uids ?? []),
   unpinOffline: (p) => session.unpinOffline(p.uids ?? []),
@@ -230,7 +290,11 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
   videoNotStreamable: (p) => session.videoNotStreamable(String(p?.uid ?? "")),
   getMotionClip: (p) => session.getMotionClip(String(p?.uid ?? "")),
   localMotionClip: (p) => session.localMotionClip(String(p?.path ?? "")),
+  // A local TIFF the host could not decode itself, with the path it vetted and the view file it named.
+  __localTiffJpeg: (p) =>
+    localTiffJpeg(String(p?.path ?? ""), String(p?.dest ?? ""), typeof p?.maxEdge === "number" ? p.maxEdge : null),
   cameraFacts: (p) => session.cameraFacts(String(p?.uid ?? "")),
+  filePlace: (p) => session.filePlace(String(p?.uid ?? "")),
   startSaveOriginals: (p) => session.startSaveOriginals(p.uids, p.destDir),
   saveStatus: () => session.saveStatus(),
   listForMount: (p) => session.listForMount(p.offset ?? 0, p.limit ?? 50),
@@ -265,14 +329,17 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
   listInvitations: () => session.listInvitations(),
   acceptInvitation: (p) => session.acceptInvitation(String(p.uid)),
   declineInvitation: (p) => session.declineInvitation(String(p.uid)),
-  getSharingInfo: (p) => session.getSharingInfo(p.uid),
-  // An absent password or expiry keeps whatever the link has; null takes it off.
+  getSharingInfo: (p) => session.getSharingInfo(String(p.uid)),
+  // An absent password, expiry or role keeps whatever the link has; null takes a password or an expiry off.
   setPublicLink: (p) =>
-    session.setPublicLink(p.uid, { customPassword: p.customPassword, expiration: p.expiration }),
-  removePublicLink: (p) => session.removePublicLink(p.uid),
-  invitePeople: (p) => session.invitePeople(p.uid, p.emails ?? [], String(p.role ?? "viewer")),
-  removePerson: (p) => session.removePerson(p.uid, p.email),
-  stopSharing: (p) => session.stopSharing(p.uid),
+    session.setPublicLink(String(p.uid), { customPassword: p.customPassword, expiration: p.expiration, role: p.role }),
+  removePublicLink: (p) => session.removePublicLink(String(p.uid)),
+  invitePeople: (p) => session.invitePeople(String(p.uid), p.emails, p.role ?? "viewer", p.message),
+  setPersonRole: (p) => session.setPersonRole(String(p.uid), p.email, p.role),
+  resendInvitation: (p) => session.resendInvitation(String(p.uid), p.invitationUid),
+  setEditorsCanShare: (p) => session.setEditorsCanShare(String(p.uid), p.on),
+  removePerson: (p) => session.removePerson(String(p.uid), p.email),
+  stopSharing: (p) => session.stopSharing(String(p.uid)),
   getMetadata: (p) => session.getMetadata(p.uids),
   getDurations: (p) => session.getDurations(p.uids),
   getLocations: (p) => session.getLocations(Array.isArray(p?.uids) ? p.uids : []),
@@ -303,9 +370,137 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
         .slice(0, 200),
       (Array.isArray(p?.files) ? p.files : [])
         .filter((f: any) => typeof f?.uid === "string" && typeof f?.folder === "string")
-        .slice(0, 20_000),
+        .slice(0, 20_000)
+        .map((f: any) => ({
+          uid: f.uid,
+          folder: f.folder,
+          ...(typeof f.album === "string" || f.album === null ? { album: f.album } : {}),
+          ...(typeof f.albumUid === "string" && f.albumUid && f.albumUid.length < 512 ? { albumUid: f.albumUid } : {}),
+        })),
       p?.move === true,
+      p?.direct === true,
     ),
+  myFilesKept: (p) => session.myFilesKept(optionalUid(p?.folderUid)),
+  myFilesBrowse: (p, signal) => session.myFilesBrowse(optionalUid(p?.folderUid), signal, p?.fresh === true),
+  myFilesOfflinePin: (p) => session.myFilesOfflinePin(uidList(p?.uids, 1000)),
+  myFilesOfflineUnpin: (p) => session.myFilesOfflineUnpin(uidList(p?.uids, 1000)),
+  myFilesOfflineStatus: () => session.myFilesOfflineStatus(),
+  myFilesOfflineCancel: () => session.myFilesOfflineCancel(),
+  myFilesRename: (p) => session.myFilesBrowser().rename(String(p?.uid ?? ""), p?.name),
+  myFilesCreateFolder: (p) => session.myFilesBrowser().createFolder(optionalUid(p?.parentUid), p?.name),
+  myFilesTrash: (p) => session.myFilesTrash(uidList(p?.uids, 1000)),
+  // What was trashed out of My files, for the Trash view; restoring and deleting go through the photos trash's calls.
+  myFilesTrashed: () => session.myFilesTrashed(),
+  myFilesInvitations: () => session.myFilesInvitations(),
+  myFilesDevices: (_p, signal) => session.myFilesDevices(signal),
+  // This computer as one of the account's computers, and its folders kept in sync with Drive.
+  computerSyncOverview: (_p, signal) => session.computerSyncOverview(signal),
+  computerSyncStatus: () => session.computerSyncStatus(),
+  computerSyncAddDevice: () => session.computerSync().addThisPc(),
+  computerSyncAddOwn: (p) =>
+    session.computerSync().addOwnAgain(String(p?.driveFolderUid ?? ""), String(p?.path ?? ""), typeof p?.hostPath === "string" ? p.hostPath : undefined),
+  computerSyncUseDevice: (p) => session.computerSync().useAsThisPc(String(p?.uid ?? "")),
+  computerSyncRenameDevice: (p) => session.computerSync().renameDevice(String(p?.uid ?? ""), String(p?.name ?? "")),
+  computerSyncRemoveDevice: (p) => session.computerSync().removeDevice(String(p?.uid ?? ""), p?.copyFirst === true),
+  computerCopyToMyFiles: (p) => session.computerCopyToMyFiles(String(p?.uid ?? ""), typeof p?.targetUid === "string" && p.targetUid ? p.targetUid : undefined),
+  computerSyncAddFolder: (p) =>
+    session.computerSync().addFolder(String(p?.path ?? ""), typeof p?.rules === "string" ? p.rules : null, typeof p?.hostPath === "string" ? p.hostPath : undefined),
+  computerSyncSetHostPath: (p) => session.computerSync().setHostPath(String(p?.id ?? ""), String(p?.hostPath ?? "")),
+  computerSyncSetRules: (p) => session.computerSync().setRules(String(p?.id ?? ""), String(p?.rules ?? "")),
+  computerSyncInspect: (p) => inspectFolder(String(p?.path ?? "")),
+  computerSyncList: (p) => listLocal(String(p?.path ?? ""), String(p?.rel ?? ""), typeof p?.rules === "string" ? p.rules : null),
+  computerSyncPause: (p) => session.computerSync().pause(String(p?.id ?? "")),
+  computerSyncResume: (p) => session.computerSync().resume(String(p?.id ?? "")),
+  computerSyncRemove: (p) => session.computerSync().remove(String(p?.id ?? "")),
+  computerSyncAddForeign: (p) =>
+    session.computerSync().addForeign(
+      String(p?.deviceUid ?? ""),
+      String(p?.driveFolderUid ?? ""),
+      String(p?.path ?? ""),
+      typeof p?.hostPath === "string" ? p.hostPath : undefined,
+    ),
+  computerSyncResolve: (p) => {
+    const keep = p?.keep === "drive" || p?.keep === "local" || p?.keep === "both" ? p.keep : null;
+    if (!keep) throw new Error("bad choice");
+    return session.computerSync().resolveConflict(String(p?.id ?? ""), String(p?.rel ?? ""), keep);
+  },
+  computerSyncHeld: (p) =>
+    p?.apply === true ? session.computerSync().applyHeld(String(p?.id ?? "")) : session.computerSync().restoreHeld(String(p?.id ?? "")),
+  myFilesInvitationAnswer: (p) => session.myFilesInvitationAnswer(String(p?.uid ?? ""), p?.accept === true),
+  myFilesUpload: (p) =>
+    session.myFilesBrowser().startUpload(optionalUid(p?.parentUid), pathList(p?.paths), frameMap(p?.frames)),
+  myFilesUploadStatus: () => session.myFilesBrowser().uploadStatus(),
+  myFilesUploadCancel: () => session.myFilesBrowser().cancelUpload(),
+  myFilesUploadRetry: () => session.myFilesBrowser().retryUpload(),
+  myFilesUploadClear: () => session.myFilesBrowser().clearUpload(),
+  myFilesMove: (p) => session.myFilesMover().moveItems({ uids: uidList(p?.uids, 10_000), targetUid: optionalUid(p?.targetUid) }),
+  myFilesCopy: (p) => session.myFilesMover().copyItems({ uids: uidList(p?.uids, 10_000), targetUid: optionalUid(p?.targetUid) }),
+  myFilesMoveStatus: () => session.myFilesMover().moveStatus(),
+  myFilesMoveCancel: () => session.myFilesMover().cancelMove(),
+  myFilesFolderTree: (p, signal) => session.myFilesMover().folderTree({ parentUid: optionalUid(p?.parentUid) }, signal),
+  myFilesDownload: (p) => session.myFilesBrowser().startDownload(uidList(p?.uids, 10_000), String(p?.destDir ?? "")),
+  myFilesDownloadStatus: () => session.myFilesBrowser().downloadStatus(),
+  myFilesDownloadCancel: () => session.myFilesBrowser().cancelDownload(),
+  myFilesSearch: (p, signal) =>
+    session
+      .myFilesBrowser()
+      .search(String(p?.query ?? ""), Math.max(1, Math.min(1000, Math.floor(Number(p?.limit)) || 200)), signal),
+  myFilesPlan: (p, signal) => session.myFilesBrowser().plan(uidList(p?.uids, 20_000), signal),
+  myFilesPreview: (p) => session.myFilesPreview(String(p?.uid ?? "")),
+  myFilesVideo: (p) => session.myFilesVideo(String(p?.uid ?? "")),
+  myFilesZip: (p, signal) => session.myFilesZip(String(p?.uid ?? ""), signal),
+  myFilesContent: (p) =>
+    session.myFilesContent(String(p?.uid ?? ""), p?.kind === "text" ? "text" : "document", optionalUid(p?.known)),
+  myFilesRevision: (p) => session.myFilesBrowser().revision(String(p?.uid ?? "")),
+  myFilesSaveText: (p) => session.myFilesSaveText(String(p?.uid ?? ""), textBytes(p?.base64), String(p?.baseRevisionUid ?? "")),
+  myFilesPendingList: () => session.myFilesPendingList(),
+  myFilesPendingDiscard: (p) => session.myFilesPendingDiscard(String(p?.uid ?? "")),
+  myFilesPendingRetry: (p) => session.myFilesPendingRetry(optionalUid(p?.uid)),
+  myFilesOfflineExport: (p) => session.myFilesOfflineExport(uidList(p?.uids, 10_000), String(p?.destDir ?? "")),
+  myFilesContentCancel: (p) => {
+    session
+      .myFilesBrowser()
+      .cancelContent(String(p?.uid ?? ""), p?.kind === "text" ? "text" : "document", optionalUid(p?.revisionUid), optionalUid(p?.known));
+    return { cancelled: true };
+  },
+  myFilesOpened: (p) => {
+    session.myFilesBrowser().noteOpened(p?.kind === "text" ? "text" : "document", Math.max(0, Number(p?.ms) || 0));
+    return { noted: true };
+  },
+  myFilesDetails: (p) => session.myFilesBrowser().details(String(p?.uid ?? "")),
+  myFilesDetailsSave: (p) => session.myFilesBrowser().saveDetails(String(p?.uid ?? ""), String(p?.path ?? ""), p?.sensitive === true),
+  myFilesVersions: (p, signal) => session.myFilesBrowser().versions(String(p?.uid ?? ""), signal),
+  myFilesVersionContent: (p) =>
+    session
+      .myFilesBrowser()
+      .versionContent(
+        String(p?.uid ?? ""),
+        String(p?.revisionUid ?? ""),
+        p?.kind === "image" ? EDIT_MAX : p?.kind === "text" ? TEXT_MAX : DOCUMENT_MAX,
+      ),
+  myFilesRestoreVersion: (p) => session.myFilesRestoreVersion(String(p?.uid ?? ""), String(p?.revisionUid ?? "")),
+  myFilesCopyVersion: (p) => session.myFilesBrowser().copyVersion(String(p?.uid ?? ""), String(p?.revisionUid ?? "")),
+  myFilesDownloadVersion: (p) =>
+    session.myFilesBrowser().downloadVersion(String(p?.uid ?? ""), String(p?.revisionUid ?? ""), String(p?.destDir ?? "")),
+  myFilesEditorSource: (p) =>
+    session.myFilesEditorSource(
+      String(p?.uid ?? ""),
+      Number(p?.maxEdge) >= 1 ? Math.floor(Number(p.maxEdge)) : undefined,
+      Number(p?.maxPixels) >= 1 ? Math.floor(Number(p.maxPixels)) : undefined,
+    ),
+  myFilesVideoEditSource: (p) => session.myFilesVideoEditSource(String(p?.uid ?? "")),
+  myFilesSaveEditedVideo: (p) =>
+    session.myFilesSaveEditedVideo(
+      String(p?.uid ?? ""),
+      editSaveInput(p),
+      typeof p?.baseRevisionUid === "string" && p.baseRevisionUid ? p.baseRevisionUid : undefined,
+    ),
+  myFilesSaveEditedPhoto: (p) =>
+    session.myFilesSaveEditedPhoto(String(p?.uid ?? ""), editedPhotoBytes(p?.base64), String(p?.baseRevisionUid ?? "")),
+  myFilesSaveEditedPhotoCopy: (p) =>
+    session.myFilesSaveEditedPhotoCopy(String(p?.uid ?? ""), editedPhotoBytes(p?.base64), String(p?.baseRevisionUid ?? "")),
+  myFilesWebUrl: (p) => session.myFilesBrowser().webUrl(String(p?.uid ?? "")),
+  myFilesOriginal: (p) => session.myFilesOriginal(String(p?.uid ?? ""), p?.noCodec),
   getImportReview: () => session.getImportReview(),
   getImportChecks: () => session.getImportChecks(),
   importThumbnails: (p) =>
@@ -372,6 +567,11 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
     await session.clearFacesEverywhere();
     return { ok: true };
   },
+  scanMissList: (p) =>
+    session.scanMissList(
+      Math.max(0, Math.floor(Number(p?.offset) || 0)),
+      Math.min(500, Math.max(1, Math.floor(Number(p?.limit) || 100))),
+    ),
   semanticSearch: (p) =>
     session.semanticSearch(
       String(p?.query ?? "").slice(0, 500),
@@ -379,7 +579,7 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
     ),
   themes: () => session.themes(),
   semanticModelStatus: () => semanticModelStatus(),
-  semanticModelDownload: () => startModelDownload(),
+  semanticModelDownload: (p) => (p?.whenUnmetered === true ? startModelDownloadWhenUnmetered() : startModelDownload()),
   semanticModelRemove: () => removeModel(),
   faceModelStatus: () => faceModelStatus(),
   faceModelDownload: () => startFaceModelDownload(),
@@ -390,26 +590,25 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
   cancelUpload: () => session.cancelUpload(),
   clearUploads: () => session.clearUploads(),
   getNodeDetails: (p) => session.getNodeDetails(p.uid),
+  photoDetailsSave: (p) => session.photoDetailsSave(String(p?.uid ?? ""), String(p?.path ?? ""), p?.sensitive === true),
   cachedNames: (p) => session.cachedNames(uidList(p?.uids).slice(0, 200)),
-  cloudEditorSource: (p) => session.cloudEditorSource(p.uid),
-  saveCloudEdit: (p) => session.saveCloudEdit(p.jpegBase64, p.meta, albumUidOf(p)),
+  cloudEditorSource: (p) =>
+    session.cloudEditorSource(
+      p.uid,
+      Number(p?.maxEdge) >= 1 ? Math.floor(Number(p.maxEdge)) : undefined,
+      Number(p?.maxPixels) >= 1 ? Math.floor(Number(p.maxPixels)) : undefined,
+      p?.forEditor === true,
+    ),
+  saveCloudEdit: (p) => session.saveCloudEdit(p.jpegBase64, p.meta, albumUidOf(p), sourceUidOf(p), saveModeOf(p?.mode)),
   videoEditSource: (p) => session.videoEditSource(String(p?.uid ?? "")),
   videoEditProgress: (p) => session.videoEditProgress(String(p?.path ?? "")),
   videoEditCancel: (p) => session.videoEditCancel(String(p?.path ?? "")),
   videoEditStage: (p) => session.videoEditStage(String(p?.path ?? ""), String(p?.ext ?? "")),
-  saveEditedMedia: (p) =>
-    session.saveEditedMedia({
-      path: String(p?.path ?? ""),
-      thumb: typeof p?.thumb === "string" ? p.thumb : null,
-      name: String(p?.name ?? ""),
-      captureTime: Number.isFinite(p?.captureTime) ? p.captureTime : null,
-      camera: typeof p?.camera === "string" ? p.camera : null,
-      latitude: Number.isFinite(p?.latitude) ? p.latitude : null,
-      longitude: Number.isFinite(p?.longitude) ? p.longitude : null,
-      width: Number.isFinite(p?.width) ? p.width : null,
-      height: Number.isFinite(p?.height) ? p.height : null,
-      durationMs: Number.isFinite(p?.durationMs) ? p.durationMs : null,
-    }, albumUidOf(p)),
+  saveEditedMedia: (p) => {
+    const source = sourceUidOf(p);
+    if (!source) throw new Error("no source video");
+    return session.saveEditedMedia(editSaveInput(p), albumUidOf(p), source, saveModeOf(p?.mode));
+  },
   renamePhoto: (p) => session.renamePhoto(p.uid, p.name),
   trashPhotos: (p) => session.trashPhotos(p.uids),
   listTrashed: () => session.listTrashed(),
@@ -417,7 +616,7 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
   trashCount: (p) => session.trashCount(Array.isArray(p?.uids) ? uidList(p.uids, Infinity) : undefined),
   // The same listing, read ahead for a Trash view not yet open: its own name so the host
   // runs it in the background lane rather than in front of what the window is waiting on.
-  listTrashedAhead: () => session.listTrashed(true),
+  listTrashedAhead: (p) => session.listTrashed(true, p?.withFiles === true),
   hiddenState: () => session.hiddenState(),
   hiddenSet: (p) =>
     session.hiddenSet(p?.kind === "albums" ? "albums" : "photos", uidList(p?.uids), p?.hidden !== false),

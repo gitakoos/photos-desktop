@@ -54,6 +54,7 @@ import {
 import {
   abandonCopy,
   albumUidsOf,
+  CopyNotHidden,
   FINISH_ATTEMPTS,
   finishReplacement,
   FollowBusy,
@@ -445,7 +446,7 @@ export class CloudCompressor {
           this.status.cancelled = true;
         } else {
           // A job whose copy is up, or may be, is tried again rather than given up, so no second copy is sent.
-          if (entry.stage !== "queued" || entry.sent) {
+          if ((entry.stage !== "queued" || entry.sent) && !(e instanceof CopyNotHidden)) {
             entry.attempts = (entry.attempts ?? 0) + 1;
             if (entry.attempts < FINISH_ATTEMPTS) {
               process.stderr.write(`[cloudcompress] finishing a replacement failed, tried again later: ${message}\n`);

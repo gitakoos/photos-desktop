@@ -288,6 +288,17 @@ describe("the power state the scan follows", () => {
     expect(watch.current()).toEqual({ saving: false, metered: true });
     expect(asked).toBe(3);
   });
+
+  it("is known only once the host has answered", async () => {
+    const silent = new PowerWatch(async () => {
+      throw new Error("no host");
+    });
+    await silent.refresh();
+    expect(silent.known()).toBe(false);
+    const answering = new PowerWatch(async () => ({ saving: false, metered: false }));
+    await answering.refresh();
+    expect(answering.known()).toBe(true);
+  });
 });
 
 describe("the stage times", () => {

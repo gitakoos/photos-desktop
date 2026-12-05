@@ -90,9 +90,13 @@ describe("the camera name", () => {
 });
 
 describe("nodePlace", () => {
-  it("reads the coordinate, zero included", () => {
+  it("reads the coordinate, a zero on one axis included", () => {
     expect(nodePlace({ Location: { Latitude: 38.7, Longitude: -9.1 } })).toEqual({ lat: 38.7, lon: -9.1 });
-    expect(nodePlace({ location: { latitude: 0, longitude: 0 } })).toEqual({ lat: 0, lon: 0 });
+    expect(nodePlace({ location: { latitude: 0, longitude: 32.5 } })).toEqual({ lat: 0, lon: 32.5 });
+  });
+
+  it("refuses 0,0, which a camera without a fix writes", () => {
+    expect(nodePlace({ Location: { Latitude: 0, Longitude: 0 } })).toBeNull();
   });
 
   it("refuses a missing, half or impossible one", () => {

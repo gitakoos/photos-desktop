@@ -25,7 +25,7 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { CloseIcon, SearchIcon } from "./icons";
 import { rpc } from "../lib/rpc";
-import { useLang, useT } from "../lib/i18n";
+import { useLang, useT, useTn } from "../lib/i18n";
 import { loadCities, nearestCity, searchCities, type City, type CityIndex } from "../lib/geocoder";
 import citiesUrl from "../assets/geo/cities15000.tsv?url";
 import { errorText, type DateEditInfo, type DateEditStatus } from "../lib/dateEdit";
@@ -60,6 +60,7 @@ export function PlaceEditPanel({
   embedded?: boolean;
 }) {
   const t = useT();
+  const tn = useTn();
   const { lang } = useLang();
   const regions = useMemo(() => {
     try {
@@ -227,7 +228,7 @@ export function PlaceEditPanel({
           {status.errors.length > 0 && (
             <ul className="de-errors">
               {status.errors.slice(-20).map((e, i) => (
-                <li key={`${e.uid}-${i}`}>{errorText(e, t)}</li>
+                <li key={`${e.uid}-${i}`}>{errorText(e, t, tn)}</li>
               ))}
             </ul>
           )}

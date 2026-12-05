@@ -29,7 +29,7 @@ import { basename, dirname, extname, isAbsolute, join } from "node:path";
 import { WritableStream } from "node:stream/web";
 
 import { readCameraFacts, type CameraFacts } from "./cameraFacts.ts";
-import { findMotionClip } from "./motionPhoto.ts";
+import { findMotionClip, mayHoldMotionClip } from "./motionPhoto.ts";
 import { openDownloader } from "./downloadSlots.ts";
 
 /** A clip as the viewer plays it: base64 bytes and their media type. */
@@ -128,8 +128,8 @@ async function relatedVideoUid(photos: any, node: any): Promise<string | null> {
 
 /**
  * The clip of a photo in the library: a Live Photo's paired video, which is a related node
- * on Drive, or the MP4 appended to a motion photo's JPEG. `original` is the photo's own
- * bytes, from the copy the viewer already holds where there is one.
+ * on Drive, or the MP4 stored in a motion photo's JPEG, HEIC, HEIF or AVIF. `original` is the
+ * photo's own bytes, from the copy the viewer already holds where there is one.
  */
 export async function motionClipOf(
   photos: any,
@@ -143,7 +143,7 @@ export async function motionClipOf(
   const related = await relatedVideoUid(photos, node);
   if (related) return io.video(photos, related);
   const type = String(node?.mediaType ?? "").toLowerCase();
-  if (type && type !== "image/jpeg") return null;
+  if (type && !mayHoldMotionClip(type)) return null;
   const bytes = (await io.original(uid)) ?? (await downloadWhole(photos, uid));
   return bytes ? embeddedClip(bytes) : null;
 }
@@ -172,10 +172,8 @@ export async function localMotionClip(path: string): Promise<ClipBytes | null> {
   try {
     const info = await stat(path);
     if (!info.isFile() || info.size > READ_MAX_BYTES) return null;
-    if (/^\.jpe?g$/i.test(ext)) {
-      const clip = embeddedClip(await readFile(path));
-      if (clip) return clip;
-    }
+    const clip = embeddedClip(await readFile(path));
+    if (clip) return clip;
     const stem = basename(path, ext).toLowerCase();
     const folder = dirname(path);
     for (const name of await readdir(folder)) {

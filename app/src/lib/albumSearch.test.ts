@@ -21,7 +21,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { filterAlbums, foldName } from "./albumSearch";
+import { filterAlbums, foldName, shownAlbums } from "./albumSearch";
 
 const albums = [{ name: "Budapest" }, { name: "Prága" }, { name: "Erasmus- Póvoa de Varzim - 2023" }, { name: "" }];
 
@@ -43,5 +43,25 @@ describe("the album search", () => {
 
   it("finds nothing for a name that is not there", () => {
     expect(filterAlbums(albums, "wien")).toEqual([]);
+  });
+});
+
+describe("the albums the list shows", () => {
+  const albums = [
+    { uid: "a", name: "Summer" },
+    { uid: "b", name: "Winter" },
+    { uid: "c", name: "Summer camp" },
+  ];
+
+  it("leaves a hidden album out", () => {
+    expect(shownAlbums(albums, "", (uid) => uid === "b").map((a) => a.uid)).toEqual(["a", "c"]);
+  });
+
+  it("leaves out what the search does not match", () => {
+    expect(shownAlbums(albums, "summer", () => false).map((a) => a.uid)).toEqual(["a", "c"]);
+  });
+
+  it("shows none when every album is hidden", () => {
+    expect(shownAlbums(albums, "", () => true)).toEqual([]);
   });
 });

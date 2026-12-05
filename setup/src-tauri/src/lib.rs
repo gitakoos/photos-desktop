@@ -68,7 +68,17 @@ pub mod autostart;
 #[path = "../../../app/src-tauri/src/file_hold.rs"]
 mod file_hold;
 
-const VERSION: &str = "1.4.0";
+#[cfg(test)]
+#[path = "../../../app/src-tauri/src/test_path.rs"]
+mod test_path;
+
+// The associations' tests hold their list against the upload's type table.
+#[cfg(test)]
+#[path = "../../../app/src-tauri/src/file_types.rs"]
+#[allow(dead_code)]
+mod file_types;
+
+const VERSION: &str = "1.5.0";
 const PUBLISHER: &str = "Akoos";
 const DATA_DIR_NAME: &str = "eu.akoos.photos.desktop"; // where the app keeps its vault/caches
 
@@ -214,11 +224,12 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_path::TestPath;
 
     #[test]
     fn the_uninstaller_is_copied_whole_from_the_handle() {
         use std::io::Read;
-        let dir = std::env::temp_dir().join(format!("pfp-self-copy-test-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-self-copy-test-{}", std::process::id())));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src = dir.join("setup.exe");
@@ -232,12 +243,11 @@ mod tests {
         copy_from_handle(&handle, &dest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"the installer's own bytes");
         drop(handle);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_copy_cut_short_leaves_the_previous_uninstaller() {
-        let dir = std::env::temp_dir().join(format!("pfp-self-copy-fail-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-self-copy-fail-{}", std::process::id())));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src = dir.join("setup.exe");
@@ -251,7 +261,6 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"the uninstaller that works");
         let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 2);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The running test binary stands in for the running installer: its own exe can be
@@ -259,7 +268,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_running_exe_is_held_and_copied_from_its_hold() {
-        let dest = std::env::temp_dir().join(format!("pfp-self-hold-test-{}.bin", std::process::id()));
+        let dest = TestPath::new(std::env::temp_dir().join(format!("pfp-self-hold-test-{}.bin", std::process::id())));
         copy_self_to(&dest).unwrap();
         let exe = std::env::current_exe().unwrap();
         assert_eq!(fs::read(&dest).unwrap(), fs::read(&exe).unwrap());
@@ -268,7 +277,6 @@ mod tests {
             let _ = fs::rename(&moved, &exe);
             panic!("held, the exe cannot be renamed away");
         }
-        let _ = fs::remove_file(&dest);
     }
 
     #[test]
@@ -309,7 +317,7 @@ mod tests {
             w.write_all(b"escape").unwrap();
             w.finish().unwrap();
         }
-        let root = std::env::temp_dir().join(format!("pfp-setup-zip-{}", std::process::id()));
+        let root = TestPath::new(std::env::temp_dir().join(format!("pfp-setup-zip-{}", std::process::id())));
         let _ = fs::remove_dir_all(&root);
         let dest = root.join("install");
         fs::create_dir_all(&dest).unwrap();
@@ -317,7 +325,6 @@ mod tests {
         assert_eq!(fs::read(dest.join("resources/sidecar.mjs")).unwrap(), b"sidecar");
         assert_eq!(fs::read(dest.join("photosforproton.exe")).unwrap(), b"app");
         assert!(!root.join("outside.txt").exists());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -334,8 +341,8 @@ mod tests {
     ///
     /// `exe` is which name it was laid down under, so the same layout can stand in for
     /// an install made by this build or by one from before the executable was named.
-    fn fake_install_named(name: &str, exe: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pfp-setup-test-{}-{name}", std::process::id()));
+    fn fake_install_named(name: &str, exe: &str) -> TestPath {
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-setup-test-{}-{name}", std::process::id())));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("resources")).unwrap();
         fs::write(dir.join("resources").join("sidecar.exe"), "old runtime").unwrap();
@@ -349,7 +356,7 @@ mod tests {
     }
 
     /// An install made by this build.
-    fn fake_install(name: &str) -> PathBuf {
+    fn fake_install(name: &str) -> TestPath {
         fake_install_named(name, APP_EXE)
     }
 
@@ -390,7 +397,6 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("data").join("session.enc")).unwrap(), "the sign-in");
         assert!(leftovers(&dir).is_empty(), "nothing set aside or staged may be left: {:?}", leftovers(&dir));
         assert!(!dir.join(STAGE_DIR).exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -411,7 +417,6 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("resources").join("sidecar.exe")).unwrap(), "old runtime");
         assert!(!dir.join("resources").join("extra.bin").exists());
         assert!(leftovers(&dir).is_empty(), "nothing set aside or staged may be left: {:?}", leftovers(&dir));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -424,7 +429,6 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join(APP_EXE)).unwrap(), "new app");
         assert!(set_aside(&dir.join(APP_EXE)).is_dir(), "the held one is left alone");
         assert!(!set_aside_nth(&dir.join(APP_EXE), 1).exists(), "the one this run set aside is gone");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -434,7 +438,6 @@ mod tests {
         swap_in(&tiny_payload(), &dir, &|a: &Path, b: &Path| fs::rename(a, b)).unwrap();
         assert_eq!(fs::read_to_string(dir.join(APP_EXE)).unwrap(), "new app");
         assert!(leftovers(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The blocker this guard exists for. `--uninstall` is honoured on any executable
@@ -459,8 +462,6 @@ mod tests {
         fs::create_dir_all(&half).unwrap();
         fs::write(half.join(APP_EXE), "the name alone").unwrap();
         assert!(check_installation(&half, None).is_err());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// An install laid down before the executable was named is still an install, and
@@ -470,7 +471,6 @@ mod tests {
     fn an_install_under_the_old_executable_name_is_still_one() {
         let old = fake_install_named("legacy-guard", LEGACY_APP_EXE);
         assert!(check_installation(&old, None).is_ok());
-        let _ = fs::remove_dir_all(&old);
     }
 
     /// Upgrading over an install from before the rename leaves two executables in the
@@ -497,8 +497,6 @@ mod tests {
         // A folder that never carried the old name is untouched by any of this.
         drop_superseded_exe(&dir);
         assert!(dir.join(APP_EXE).is_file());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A folder carrying the layout while the app is installed elsewhere is a copy of
@@ -514,9 +512,6 @@ mod tests {
         // An entry naming a folder that is gone says nothing about this one: an
         // uninstall that failed after removing the entry has to stay repeatable.
         assert!(check_installation(&copy, Some(Path::new("Z:\\gone"))).is_ok());
-
-        let _ = fs::remove_dir_all(&real);
-        let _ = fs::remove_dir_all(&copy);
     }
 
     /// The case this whole path exists for. Every install made before stamping carries
@@ -536,7 +531,6 @@ mod tests {
         // Silently: it is now stamped, and nothing was said about it.
         assert_eq!(fs::read_to_string(data.join(FORMAT_STAMP)).unwrap(), DATA_FORMAT.to_string());
         assert!(!data.join("sidecar.log").exists(), "keeping the data is not worth a word");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -548,7 +542,6 @@ mod tests {
         assert!(!carry_data(&data));
 
         assert_eq!(fs::read_to_string(data.join("session.enc")).unwrap(), "the sign-in");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A stamp too damaged to read a number out of says nothing about the format, so
@@ -563,7 +556,6 @@ mod tests {
 
         assert_eq!(fs::read_to_string(data.join("session.enc")).unwrap(), "the sign-in");
         assert_eq!(fs::read_to_string(data.join(FORMAT_STAMP)).unwrap(), DATA_FORMAT.to_string());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The one case that may clear anything, and even then it is on the record.
@@ -583,7 +575,6 @@ mod tests {
         let log = fs::read_to_string(data.join("sidecar.log")).unwrap();
         assert!(log.contains("data reset"), "{log}");
         assert!(!log.contains(&dir.display().to_string()), "the log must not carry a path: {log}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// What an upgrade does to the folder, run against a real install layout with the
@@ -614,7 +605,6 @@ mod tests {
         assert_eq!(fs::read_to_string(data.join("key.bin")).unwrap(), "sealed data key");
         assert_eq!(fs::read_to_string(data.join("session.enc")).unwrap(), "the sign-in");
         assert_eq!(fs::read_to_string(data.join("thumbs").join("a.bin")).unwrap(), "a cached thumbnail");
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 

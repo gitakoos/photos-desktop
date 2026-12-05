@@ -21,10 +21,12 @@
  */
 
 import { useEffect, useState } from "react";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { rpc } from "../lib/rpc";
 import { CheckIcon, ChevronRightIcon, CloseIcon, FolderOpenIcon, ImageIcon, PlayArrowIcon } from "./icons";
 import { backdropClose } from "../lib/backdrop";
+import { isVideoExtension } from "../lib/fileTypes";
+import { extensionOf } from "../lib/localFile";
 import "../styles/Confirm.css";
 import "../styles/Settings.css";
 import "../styles/AlbumDialogs.css";
@@ -37,7 +39,6 @@ type Folder = { uid: string; name: string };
 /** A file chosen on its own, with the name of the folder it is in, which becomes its album. */
 export type ChosenFile = { uid: string; folder: string };
 
-const VIDEO = /\.(mp4|mov|m4v|3gp|webm|mkv|avi)$/i;
 /** Previews asked for at once: a few, so each call is short and the window's own calls get between them. */
 const THUMB_BATCH = 12;
 /** Sub-folders looked into per call, for whether they hold a photo. */
@@ -57,6 +58,7 @@ export function MyFilesPicker({
   onClose: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
   /** The way down from the top of My files to the folder shown. */
   const [path, setPath] = useState<Folder[]>([]);
   const [listing, setListing] = useState<Listing | null>(null);
@@ -214,7 +216,7 @@ export function MyFilesPicker({
           {listing && listing.files.length > 0 && (
             <>
               <div className="mf-fileshead">
-                <span>{t("myFiles.mediaCount", { count: listing.files.length })}</span>
+                <span>{tn("myFiles.mediaCount", listing.files.length)}</span>
                 {!underChosen && (
                   <button className="mf-all" onClick={toggleAll}>
                     {t(allHere ? "myFiles.selectNone" : "myFiles.selectAll")}
@@ -239,7 +241,7 @@ export function MyFilesPicker({
                         ) : (
                           <ImageIcon size={26} />
                         )}
-                        {VIDEO.test(f.name) && (
+                        {isVideoExtension(extensionOf(f.name)) && (
                           <span className="mf-video" aria-hidden>
                             <PlayArrowIcon size={14} />
                           </span>

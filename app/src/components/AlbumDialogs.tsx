@@ -31,7 +31,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { rpc } from "../lib/rpc";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { filterAlbums } from "../lib/albumSearch";
 import { useThumbnails } from "../hooks/useThumbnails";
 import { CloseIcon, ImageIcon, SearchIcon } from "./icons";
@@ -134,10 +134,12 @@ export function AlbumPicker({
   busy?: boolean;
   /** The album the photos are being added from, which is left off the list. */
   exclude?: string;
-  onPick: (albumUid: string) => void;
+  /** The album's uid, and its name for a caller that files by name. */
+  onPick: (albumUid: string, name: string) => void;
   onCancel: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const [albums, setAlbums] = useState<Album[] | null>(null);
   const [naming, setNaming] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -177,7 +179,7 @@ export function AlbumPicker({
         else onCancel();
       } else if (e.key === "Enter" && query.trim() && shown.length === 1 && !busy) {
         e.preventDefault();
-        onPick(shown[0].uid);
+        onPick(shown[0].uid, shown[0].name);
       }
     }
     window.addEventListener("keydown", onKey, true);
@@ -190,7 +192,7 @@ export function AlbumPicker({
     try {
       const album = await rpc<Album>("createAlbum", { name });
       setNaming(false);
-      onPick(album.uid);
+      onPick(album.uid, album.name || name);
     } catch (e) {
       setError(String(e));
       setNaming(false);
@@ -221,7 +223,7 @@ export function AlbumPicker({
           <div className="ad-picker-titles">
             <h3 className="cf-title">{t("albums.addTitle")}</h3>
             <p className="cf-msg">
-              {t(count === 1 ? "albums.addCount.one" : "albums.addCount.other", { count })}
+              {tn("albums.addCount", count)}
             </p>
           </div>
           <button className="ad-close" onClick={onCancel} title={t("common.cancel")} aria-label={t("common.cancel")}>
@@ -267,7 +269,7 @@ export function AlbumPicker({
               className="ad-card"
               key={a.uid}
               disabled={busy}
-              onClick={() => onPick(a.uid)}
+              onClick={() => onPick(a.uid, a.name)}
               title={a.name || t("albums.untitled")}
             >
               <span className="ad-cover">
@@ -281,9 +283,7 @@ export function AlbumPicker({
               </span>
               <span className="ad-card-name">{a.name || t("albums.untitled")}</span>
               <span className="ad-card-count">
-                {t(a.photoCount === 1 ? "common.photoCount.one" : "common.photoCount.other", {
-                  count: a.photoCount,
-                })}
+                {tn("common.photoCount", a.photoCount)}
               </span>
             </button>
           ))}
@@ -319,6 +319,7 @@ export function AlbumFreeUpDialog({
   onFreeUp: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -337,7 +338,7 @@ export function AlbumFreeUpDialog({
       <div className="cf-panel" role="dialog" onClick={(e) => e.stopPropagation()}>
         <h3 className="cf-title">{t("albums.freeUpTitle")}</h3>
         <p className="cf-msg">
-          {t(count === 1 ? "albums.freeUpCount.one" : "albums.freeUpCount.other", { count })}
+          {tn("albums.freeUpCount", count)}
         </p>
         <div className="ad-actions">
           <button className="cf-btn" autoFocus onClick={onKeep}>
@@ -361,18 +362,24 @@ export function AlbumFreeUpDialog({
  */
 export function AlbumPhotoLossDialog({
   count,
+  title,
+  message,
   busy,
   onSaveToTimeline,
   onDeletePhotos,
   onCancel,
 }: {
   count: number;
+  /** In place of the one-album wording, for several albums at once. */
+  title?: string;
+  message?: string;
   busy?: boolean;
   onSaveToTimeline: () => void;
   onDeletePhotos: () => void;
   onCancel: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -390,10 +397,10 @@ export function AlbumPhotoLossDialog({
     >
       <div className="cf-panel" role="alertdialog" onClick={(e) => e.stopPropagation()}>
         <h3 className="cf-title">
-          {t(count === 1 ? "albums.strandedTitle.one" : "albums.strandedTitle.other", { count })}
+          {title ?? tn("albums.strandedTitle", count)}
         </h3>
         <p className="cf-msg">
-          {t(count === 1 ? "albums.strandedMsg.one" : "albums.strandedMsg.other", { count })}
+          {message ?? tn("albums.strandedMsg", count)}
         </p>
         <div className="ad-actions">
           <button className="cf-btn" autoFocus onClick={onCancel}>

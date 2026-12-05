@@ -22,10 +22,11 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useFolderMedia } from "../hooks/useFolderMedia";
+import { forgetThumbnail, useFolderMedia } from "../hooks/useFolderMedia";
 import { useUploads } from "../hooks/useUploads";
 import { formatBytes, formatDate, dimensionsOf } from "../lib/format";
 import { rpc } from "../lib/rpc";
+import { isRawPhoto } from "../lib/cloudEditor";
 import type { ClipPayload } from "../lib/motion";
 import {
   baseName,
@@ -38,6 +39,7 @@ import {
   localEditorSource,
   localFileInfo,
   localFileUrl,
+  localVideoConvert,
   looksLikeVideo,
   needsDecode,
   renameLocalFile,
@@ -47,14 +49,28 @@ import {
   type LocalFileInfo,
   type OpenFailure,
 } from "../lib/localFile";
+import { SAVE_WARN_MS, localPhotoPlan, localReplaceable, saveChoices, saveLocal, savedMessage, type SaveOutcome } from "../lib/editSave";
 import { Confirm } from "./Confirm";
 import { MotionClip } from "./MotionClip";
 import { PhotoEditor } from "./PhotoEditor";
 import { VideoEditor } from "./VideoEditor";
 import { ViewerShell, type ViewerStage } from "./ViewerShell";
 import { PencilIcon, TrashIcon, UploadArrowIcon } from "./icons";
+import { useClearAfter } from "../hooks/useClearAfter";
 import { useT } from "../lib/i18n";
 import { isMac, isWindows } from "../lib/platform";
+import {
+  NATIVE,
+  afterPlaying,
+  afterTrouble,
+  convertedUrl,
+  firstStep,
+  isConverted,
+  nativeMayPlay,
+  playsHevc,
+  seekTo,
+  type Playing,
+} from "../lib/videoPlayback";
 
 const APP_TITLE = "Photos for Proton";
 
@@ -87,6 +103,8 @@ function engineCanDraw(url: string): Promise<boolean> {
 /** Something about the file itself the viewer has to say instead of drawing it. */
 type MediaProblem = "nocodec" | "failed" | "videoUnsupported";
 
+const canPlayType = (type: string) => document.createElement("video").canPlayType(type);
+
 /**
  * The viewer for a file on this machine.
  *
@@ -101,9 +119,13 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
   // to it, so the two never disagree about which file is on screen.
   const [current, setCurrent] = useState(path);
   const [info, setInfo] = useState<LocalFileInfo | null>(null);
+  const [infoFor, setInfoFor] = useState<string | null>(null);
   const [failure, setFailure] = useState<{ kind: OpenFailure; reason: string } | null>(null);
   const [src, setSrc] = useState<string | undefined>(undefined);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  // On Windows, a video the webview cannot play is played as a copy the app makes while it plays.
+  const [play, setPlay] = useState<Playing & { path: string }>({ path, ...NATIVE });
+  const [copy, setCopy] = useState<{ path: string; url: string; durationS: number } | null>(null);
   const [problem, setProblem] = useState<MediaProblem | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -111,6 +133,9 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
   const [editing, setEditing] = useState(false);
   const [editingVideo, setEditingVideo] = useState(false);
   const [error, setError] = useState("");
+  // What a save that did not go as asked says, and how many times an edit took this file's own place.
+  const [saveWarn, setSaveWarn] = useState("");
+  const [rewritten, setRewritten] = useState(0);
   // Whether an upload has been asked for at all, so a record left over from
   // earlier in the session is not reported as this file's own result.
   const [sent, setSent] = useState(false);
@@ -129,12 +154,50 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
   // A window opened over one file still has the rest of its folder to step through, and
   // this is where that list comes from. Stepping stays inside this component: the path
   // the caller opened is not disturbed, so a rename still reports back to it as before.
-  const folder = useFolderMedia(current, setCurrent);
+  const folder = useFolderMedia(current, setCurrent, rewritten);
 
   const name = info?.name ?? baseName(current);
   // The extension answers immediately, so the stage starts on the right branch
   // without waiting for the host; the real media type settles it once it lands.
   const isVideo = info ? info.mime.startsWith("video/") : looksLikeVideo(current);
+  const playNow = play.path === current ? play : { path: current, ...NATIVE };
+  const converting = isWindows && isVideo && isConverted(playNow.step);
+
+  // A type the webview says it cannot play goes to the copy as soon as the host names it; the
+  // details of the file stepped away from are not this one's.
+  const mime = infoFor === current ? (info?.mime ?? "") : "";
+  useEffect(() => {
+    if (!isWindows || !mime.startsWith("video/")) return;
+    if (firstStep(nativeMayPlay(mime, canPlayType), true) === "native") return;
+    setPlay((p) => (p.path !== current || p.step === "native" ? { path: current, step: "converted", startS: 0, playedS: null } : p));
+  }, [current, mime]);
+
+  useEffect(() => {
+    if (!converting || copy?.path === current) return;
+    let cancelled = false;
+    localVideoConvert(current)
+      .then((made) => {
+        if (!cancelled) setCopy({ path: current, ...made });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPlay({ path: current, step: "failed", startS: 0, playedS: null });
+        setProblem("videoUnsupported");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [current, converting, copy?.path]);
+
+  /** The next step down the ladder for the video on screen; the message once none is left. */
+  function playDown(atS = 0) {
+    const next = afterTrouble(playNow, atS, isWindows);
+    setPlay({ path: current, ...next });
+    if (next.step === "failed") {
+      setVideoUrl(null);
+      setProblem("videoUnsupported");
+    }
+  }
 
   // The taskbar and Alt+Tab name the file being viewed, so a window opened from
   // Explorer says what it holds before it is even focused.
@@ -159,7 +222,10 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
     (async () => {
       try {
         const meta = await localFileInfo(current);
-        if (!cancelled) setInfo(meta);
+        if (!cancelled) {
+          setInfo(meta);
+          setInfoFor(current);
+        }
       } catch (e) {
         if (!cancelled) setFailure({ kind: classifyFailure(e), reason: String(e) });
       }
@@ -167,7 +233,7 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
     return () => {
       cancelled = true;
     };
-  }, [current]);
+  }, [current, rewritten]);
 
   useEffect(() => {
     let cancelled = false;
@@ -175,11 +241,14 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
     setVideoUrl(null);
     setProblem(null);
     setLoading(true);
+    setPlay((p) => (p.path === current ? p : { path: current, ...NATIVE }));
 
     (async () => {
       let url: string;
       try {
-        url = await localFileUrl(current);
+        const at = await localFileUrl(current);
+        // The same path holds new bytes after an edit took its place, so the webview must not reuse what it drew.
+        url = rewritten > 0 ? `${at}?v=${rewritten}` : at;
       } catch (e) {
         if (!cancelled) {
           setFailure({ kind: classifyFailure(e), reason: String(e) });
@@ -224,7 +293,7 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
     return () => {
       cancelled = true;
     };
-  }, [current, isVideo]);
+  }, [current, isVideo, rewritten]);
 
   // The clip inside a motion photo, or the movie a Live Photo was exported beside. Asked for
   // up front, because a file with none must not offer a play control at all.
@@ -323,7 +392,7 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
 
   const problemText =
     problem === "nocodec"
-      ? t("local.noCodec")
+      ? t(isWindows ? "local.noCodec" : "local.noCodecLinux")
       : problem === "videoUnsupported"
         ? t("local.videoUnsupported")
         : problem === "failed"
@@ -337,7 +406,9 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
       ? t("local.notFound")
       : failure?.kind === "unreadable"
         ? t("local.unreadable")
-        : t("local.openFailed");
+        : failure?.kind === "notMedia"
+          ? t("local.notMedia")
+          : t("local.openFailed");
 
   const stage: ViewerStage = failure
     ? {
@@ -346,18 +417,72 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
         detail: failure.kind === "unknown" ? failure.reason : current,
       }
     : isVideo
-      ? { kind: "video", url: editingVideo ? null : videoUrl, note: editingVideo ? null : (problemText ?? t("viewer.videoLoading")) }
+      ? {
+          kind: "video",
+          url: editingVideo
+            ? null
+            : converting
+              ? copy?.path === current
+                ? convertedUrl(copy.url, playNow.step, playNow.startS, playsHevc(canPlayType))
+                : null
+              : playNow.step === "failed"
+                ? null
+                : videoUrl,
+          timeline:
+            converting && copy?.path === current
+              ? {
+                  offsetS: playNow.startS,
+                  durationS: copy.durationS,
+                  seek: (s: number) => setPlay((p) => (p.path === current ? seekTo(p, s, copy.durationS) : p)),
+                }
+              : undefined,
+          note: editingVideo ? null : (problemText ?? t("viewer.videoLoading")),
+        }
       : problemText && !src
         ? { kind: "message", text: problemText }
         : { kind: "image", src, loading };
 
   // A photo is edited only once it has actually drawn: not a file that would not open, or one
   // still resolving.
-  const canEditPhoto = !failure && !isVideo && stage.kind === "image" && !!src;
+  const isRaw = !isVideo && isRawPhoto(null, current);
+  const canEditPhoto = !failure && !isVideo && (isRaw || (stage.kind === "image" && !!src));
   // A video opens the video editor, which reads the file itself.
   const canEditVideo = !failure && isVideo && !!info;
   const canEdit = canEditPhoto || canEditVideo;
+  const rawNotice = t("editor.rawUnsupported");
+  const clearRawNotice = useCallback(
+    (shown: string) => setError((now) => (now === shown ? "" : now)),
+    [],
+  );
+  useClearAfter(error === rawNotice ? error : "", clearRawNotice);
+  const startEdit = () => {
+    if (isRaw) setError(rawNotice);
+    else if (isVideo) setEditingVideo(true);
+    else setEditing(true);
+  };
 
+  const clearSaveWarn = useCallback(
+    (shown: string) => setSaveWarn((now) => (now === shown ? "" : now)),
+    [],
+  );
+  useClearAfter(saveWarn, clearSaveWarn, SAVE_WARN_MS);
+  /** After a save: the viewer moves to the edit, or reloads a file the edit took the place of. */
+  const afterSave = (next: string | null, outcome: SaveOutcome, media: "photo" | "video") => {
+    const said = savedMessage(outcome, media);
+    if (said.warn) setSaveWarn(t(said.key));
+    if (!next) return;
+    if (next === current) {
+      forgetThumbnail(current);
+      setRewritten((n) => n + 1);
+      return;
+    }
+    setCurrent(next);
+    onRetarget(next);
+  };
+  const replaceable = localReplaceable(info);
+  const localSteps = { recycle: deleteLocalFile, rename: renameLocalFile };
+
+  const shownError = error || saveWarn || (needsSignIn ? "" : uploads.error);
   const notice =
     !sent || needsSignIn
       ? null
@@ -389,7 +514,7 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
       }
       name={name}
       stage={stage}
-      error={error || (needsSignIn ? "" : uploads.error)}
+      error={shownError}
       busy={busy}
       list={folder.list}
       onRange={folder.onRange}
@@ -402,10 +527,9 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
       // it by or close it with: its own bar has to be both.
       ownsWindow
       onRename={info?.canRename === false ? undefined : rename}
-      onVideoError={() => {
-        setVideoUrl(null);
-        setProblem("videoUnsupported");
-      }}
+      onVideoError={(at) => playDown(at)}
+      onVideoNoPicture={isWindows ? () => playDown() : undefined}
+      onVideoPlaying={() => setPlay((p) => (p.path === current ? afterPlaying(p) : p))}
       fileSize={info?.size ?? null}
       toolbar={
         // The reason this is unavailable is the whole point of the label, and the
@@ -417,7 +541,7 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
             <button
               className="lbx-tbtn"
               disabled={busy}
-              onClick={() => (isVideo ? setEditingVideo(true) : setEditing(true))}
+              onClick={startEdit}
               title={t("editor.edit")}
             >
               <PencilIcon size={15} />
@@ -484,7 +608,7 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
         )
       }
     >
-      {notice && (
+      {notice && !shownError && (
         <div className="lbx-notice" onClick={(e) => e.stopPropagation()}>
           {notice}
         </div>
@@ -529,19 +653,15 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
         />
       )}
 
-      {/* Over the whole viewer while it is up. Saving writes a new copy beside the
-          original, so the viewer is retargeted onto it, exactly as a rename does. */}
+      {/* Over the whole viewer while it is up. Saving writes a new file beside the original,
+          or puts it in the original's place, and the viewer follows it, exactly as a rename does. */}
       {editingVideo && (
         <VideoEditor
-          source={{ kind: "local", path: current, picksPlace: info?.savesBeside === false }}
+          source={{ kind: "local", path: current, picksPlace: info?.savesBeside === false, replace: replaceable }}
           onClose={() => setEditingVideo(false)}
-          onSaved={(paths) => {
+          onSaved={(paths, outcome) => {
             setEditingVideo(false);
-            const next = paths[0];
-            if (next) {
-              setCurrent(next);
-              onRetarget(next);
-            }
+            afterSave(paths[0] ?? null, outcome, "video");
           }}
         />
       )}
@@ -550,20 +670,17 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
         <PhotoEditor
           sourceKey={current}
           loadSource={() => localEditorSource(current)}
-          saveTo="computer"
+          choices={saveChoices(replaceable)}
           saveFormats={["jpeg", "png", "webp"]}
           defaultFormat={copyFormatFor(current)}
-          copyPicksPlace={info?.savesBeside === false}
-          saveEdit={(base64, _src, options) =>
-            saveLocalEdit(current, base64, options.format, t("editor.saveCopyWhereLinux"))
-          }
+          saveEdit={(base64, _src, options, mode) => {
+            const plan = localPhotoPlan(current, mode, options.format, clip?.path === current);
+            return saveLocal(localSteps, current, plan, () => saveLocalEdit(current, base64, plan.format, t("editor.saveCopyWhereLinux")));
+          }}
           onClose={() => setEditing(false)}
-          onSaved={(p) => {
+          onSaved={(p, outcome) => {
             setEditing(false);
-            if (p) {
-              setCurrent(p);
-              onRetarget(p);
-            }
+            afterSave(p, outcome, "photo");
           }}
         />
       )}

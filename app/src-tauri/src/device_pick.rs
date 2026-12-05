@@ -44,12 +44,6 @@ const STAGING: &str = "pfp-device";
 /// finished, or failed with the files kept for a retry that never came.
 const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// The extensions the upload takes (the sidecar's `IMAGE_TYPES` and `VIDEO_TYPES`), so a
-/// camera's sidecar files (.THM, .XML, .LRV) are not copied off the device for nothing.
-const MEDIA: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "avif", "tif", "tiff", "heic", "heif", "dng", "mp4", "mov", "m4v",
-    "webm", "mkv", "3gp",
-];
 
 #[derive(Clone, Serialize)]
 struct CopyProgress {
@@ -81,11 +75,13 @@ fn clear_stale() {
     }
 }
 
+/// Whether the upload takes a file of this name (file_types.rs), so a camera's sidecar files
+/// (.THM, .XML, .LRV) are not copied off the device for nothing.
 fn is_media(name: &str) -> bool {
     Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| MEDIA.contains(&e.to_ascii_lowercase().as_str()))
+        .is_some_and(|e| crate::file_types::is_upload_extension(&e.to_ascii_lowercase()))
 }
 
 /// A device's name for a file or folder, made safe as one path component here.
@@ -192,7 +188,9 @@ mod win {
             options |= if directory { FOS_PICKFOLDERS } else { FOS_ALLOWMULTISELECT };
             dialog.SetOptions(options).map_err(|e| e.to_string())?;
             let name = HSTRING::from(filter_name);
-            let spec = HSTRING::from(MEDIA.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";"));
+            let spec = HSTRING::from(
+                crate::file_types::FILE_TYPES.iter().map(|(e, _)| format!("*.{e}")).collect::<Vec<_>>().join(";"),
+            );
             if !directory {
                 let filters = [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }];
                 dialog.SetFileTypes(&filters).map_err(|e| e.to_string())?;
@@ -353,11 +351,15 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_path::TestPath;
 
     #[test]
     fn takes_only_what_the_upload_takes() {
         assert!(is_media("IMG_0001.JPG"));
         assert!(is_media("clip.MOV"));
+        assert!(is_media("IMG_0001.HIF"));
+        assert!(is_media("DSC_0001.ARW"));
+        assert!(is_media("00001.MTS"));
         assert!(!is_media("IMG_0001.THM"));
         assert!(!is_media("README"));
     }
@@ -372,7 +374,7 @@ mod tests {
 
     #[test]
     fn a_taken_name_gets_a_number() {
-        let dir = std::env::temp_dir().join(format!("pfp-device-test-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-device-test-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(free_name(&dir, "a.jpg"), dir.join("a.jpg"));
@@ -381,7 +383,6 @@ mod tests {
         std::fs::write(dir.join("a (2).jpg"), b"x").unwrap();
         assert_eq!(free_name(&dir, "a.jpg"), dir.join("a (3).jpg"));
         assert_eq!(free_name(&dir, "noext"), dir.join("noext"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Copies a folder off a real camera or phone: `PFP_MTP_TEST` names the folder under

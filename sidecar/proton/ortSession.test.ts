@@ -144,8 +144,9 @@ describe("a model on the model thread", () => {
       `[test] large model: open ${opened.ms.toFixed(0)} ms (calling thread late at most ${opened.lag.toFixed(0)} ms), ` +
         `run ${ran.ms.toFixed(0)} ms (late ${ran.lag.toFixed(0)} ms); opened on the calling thread: late ${here.lag.toFixed(0)} ms\n`,
     );
-    expect(opened.lag).toBeLessThan(50);
-    expect(ran.lag).toBeLessThan(50);
+    // A loaded test run alone makes the thread up to about 50 ms late; an open on it costs 200 ms or more.
+    expect(opened.lag).toBeLessThan(100);
+    expect(ran.lag).toBeLessThan(100);
     expect(here.lag).toBeGreaterThan(opened.lag * 2);
     await opened.value.release();
   });

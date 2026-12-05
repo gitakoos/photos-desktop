@@ -70,7 +70,16 @@ export type AlbumPhoto = { uid: string; captureTime: number };
 /** One album and its members, for the Explorer mount's `Albums\` subfolders. */
 export type AlbumMount = { uid: string; name: string; uids: string[] };
 
-export type AlbumResult = NodeOpResult;
+/** A photo the album already held is answered `already`, not failed: it is in the album as asked. */
+export type AlbumResult = NodeOpResult & { already?: boolean };
+
+const ALREADY_EXISTS = 2500;
+
+/** Whether the server refused a photo only because the album already holds it. */
+export function alreadyInAlbum(error: unknown): boolean {
+  const e = error as any;
+  return e?.code === ALREADY_EXISTS || e?.name === "PhotoAlreadyInTargetError";
+}
 
 /**
  * What a delete attempt did. `photosNotInTimeline` is the server refusing to
@@ -87,12 +96,22 @@ export type DeleteAlbumOutcome =
  * and leaves its `name` as the base `ValidationError`, so neither `instanceof`
  * nor the name can pick it out: this list is the only sound signal.
  */
-function photosOnlyInAlbum(e: unknown): string[] | null {
+export function photosOnlyInAlbum(e: unknown): string[] | null {
   const uids = (e as any)?.photosOnlyInAlbumNodeUids;
   return Array.isArray(uids) ? (uids as string[]) : null;
 }
 
 // ---- Reading ----
+
+/** The albums a photo node says it is in, each once. */
+export function photoAlbumUids(node: any): string[] {
+  const uids: string[] = [];
+  for (const album of node?.photo?.albums ?? []) {
+    const uid = album?.nodeUid;
+    if (typeof uid === "string" && uid !== "" && !uids.includes(uid)) uids.push(uid);
+  }
+  return uids;
+}
 
 /** Albums, most recently active first. The SDK carries them as nodes of type "album". */
 export async function listAlbums(photos: any): Promise<AlbumSummary[]> {
@@ -340,7 +359,13 @@ export async function addPhotosToAlbum(
   albumUid: string,
   uids: string[],
 ): Promise<AlbumResult[]> {
-  return collectResults(photos.addPhotosToAlbum(albumUid, uids));
+  const out: AlbumResult[] = [];
+  for await (const r of withStallGuard<any>(photos.addPhotosToAlbum(albumUid, uids), SDK_STALL_MS, "addPhotosToAlbum")) {
+    if (r.ok) out.push({ uid: r.uid, ok: true });
+    else if (alreadyInAlbum(r.error)) out.push({ uid: r.uid, ok: false, already: true });
+    else out.push({ uid: r.uid, ok: false, error: String(r.error?.message ?? r.error) });
+  }
+  return out;
 }
 
 /**

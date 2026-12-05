@@ -24,7 +24,8 @@
 // towns over 15,000 people the Android app ships: the nearest one to the photo's place. No
 // coordinate leaves the device.
 
-export type City = { name: string; lat: number; lon: number; country: string };
+/** A town of the shipped list; `id` is its line, which tells apart two towns of one name in one country. */
+export type City = { id: number; name: string; lat: number; lon: number; country: string };
 export type CityIndex = { cities: City[]; cells: Map<string, number[]> };
 
 /** One degree of latitude and longitude a cell. */
@@ -39,7 +40,8 @@ export function parseCities(text: string): CityIndex {
     const la = Number(lat);
     const lo = Number(lon);
     if (!name || !country || !Number.isFinite(la) || !Number.isFinite(lo)) continue;
-    const at = cities.push({ name, lat: la, lon: lo, country: country.trim() }) - 1;
+    const at = cities.length;
+    cities.push({ id: at, name, lat: la, lon: lo, country: country.trim() });
     const key = cellOf(la, lo);
     const cell = cells.get(key);
     if (cell) cell.push(at);
@@ -90,7 +92,7 @@ export function groupByCity<T>(
     const { lat, lon } = at(item);
     const city = nearestCity(index, lat, lon);
     if (!city) continue;
-    const key = `${city.name}|${city.country}`;
+    const key = String(city.id);
     let place = places.get(key);
     if (!place) places.set(key, (place = { key, city, items: [] }));
     place.items.push(item);

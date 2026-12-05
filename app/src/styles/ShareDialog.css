@@ -20,59 +20,67 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* The share dialog sits in the Confirm panel, so only what that has no
-   equivalent for lives here. It is the widest dialog in the app because a link
-   and a list of people do not fit a confirmation's column. */
 
-.sh-panel {
-  width: min(520px, 90vw);
-  padding: 22px 24px 24px;
+/* The Share dialog: the people card and the public link card stacked on a quiet
+   panel, with the encryption line under them. The panel scrolls as one. */
+
+.cf-panel.sh-panel {
+  width: min(560px, 92vw);
+  max-height: min(88vh, 820px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  background: var(--page-bg);
+  outline: none;
+  user-select: text;
+}
+
+.sh-card {
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.sh-main {
+  padding: 16px 18px 14px;
 }
 
 .sh-head {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-bottom: 4px;
+  margin-bottom: 14px;
 }
 .sh-headicon {
   flex: none;
-  width: 40px;
-  height: 40px;
+  width: 36px;
+  height: 36px;
   display: grid;
   place-items: center;
-  border-radius: 999px;
-  background: rgba(var(--accent-rgb), 0.16);
-  color: var(--accent);
-}
-.sh-headtext {
-  flex: 1 1 auto;
-  min-width: 0;
+  border-radius: 10px;
+  background: var(--line-06);
 }
 .sh-title {
-  margin: 0 0 2px;
-  font-size: 18px;
-}
-
-/* The name of what is being shared: needed for certainty, never wide enough to
-   push the dialog around. */
-.sh-subtitle {
+  flex: 1 1 auto;
+  min-width: 0;
   margin: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  color: var(--fg-mute);
-  font-size: 13px;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--fg-primary);
 }
-
 .sh-close {
   flex: none;
-  align-self: flex-start;
   display: grid;
   place-items: center;
   width: 32px;
   height: 32px;
-  margin: -4px -6px 0 0;
+  margin-right: -6px;
   border: 0;
   border-radius: 999px;
   background: transparent;
@@ -84,70 +92,383 @@
   color: var(--fg-primary);
 }
 
-/* Each part of the share is a card of its own. */
-.sh-section {
-  margin-top: 16px;
-  padding: 16px 16px 18px;
-  border: 0.5px solid var(--border);
-  border-radius: 14px;
-  background: var(--bg2);
+.sh-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--status-pending) 12%, transparent);
+  color: color-mix(in srgb, var(--status-pending) 72%, var(--fg-primary));
+  font-size: 12.5px;
+  line-height: 1.4;
 }
-.sh-skel {
-  height: 132px;
-  background-image: linear-gradient(90deg, var(--bg2) 25%, var(--line-06) 37%, var(--bg2) 63%);
-  background-size: 400% 100%;
-  animation: sh-shimmer 1.4s ease infinite;
+.sh-banner svg {
+  flex: none;
 }
-.sh-skel.short {
-  height: 118px;
+.sh-banner span {
+  flex: 1 1 auto;
 }
-@keyframes sh-shimmer {
-  from {
-    background-position: 100% 50%;
-  }
-  to {
-    background-position: 0 50%;
-  }
+.sh-banner .sh-textbtn {
+  flex: none;
+  color: inherit;
+  font-weight: 600;
+}
+
+/* The invite field: addresses as chips, the role for them at the field's right end. */
+.sh-field {
+  min-height: 42px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--page-bg);
+  cursor: text;
+}
+.sh-field:focus-within {
+  border-color: var(--accent);
+}
+.sh-field.off {
+  opacity: 0.6;
+  cursor: default;
+}
+.sh-fieldinput {
+  flex: 1 1 140px;
+  min-width: 120px;
+  height: 28px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: 13.5px;
+  outline: none;
+}
+.sh-fieldinput::placeholder {
+  color: var(--fg-mute);
+}
+.sh-rolebtn.sh-fieldrole {
+  margin-left: auto;
+}
+.sh-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 4px 0 10px;
+  border-radius: 999px;
+  background: var(--accent-wash);
+  color: var(--fg-primary);
+  font-size: 12.5px;
+}
+.sh-chiptext {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sh-chipx {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+.sh-chipx:hover:not(:disabled) {
+  background: var(--line-06);
+  color: var(--fg-primary);
+}
+
+/* A role picked from a menu: quiet text with its chevron. */
+.sh-rolebtn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 6px 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sh-rolebtn svg {
+  color: var(--fg-dim);
+}
+.sh-rolebtn:hover:not(:disabled) {
+  background: var(--line-soft);
+  color: var(--fg-primary);
+}
+.sh-rolebtn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.sh-rolestatic {
+  flex: none;
+  padding: 0 10px;
+  color: var(--fg-mute);
+  font-size: 12.5px;
+}
+
+.sh-compose {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+}
+.sh-message {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--page-bg);
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  resize: vertical;
+  outline: none;
+}
+.sh-message:focus {
+  border-color: var(--accent);
+}
+.cf-btn.sh-send,
+.cf-btn.sh-copy {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* A quiet text action; red where it undoes something. */
+.sh-textbtn {
+  padding: 4px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.sh-textbtn:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.sh-textbtn.danger {
+  color: var(--error);
+}
+.sh-textbtn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .sh-heading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 0 10px;
-  font-size: 14px;
+  margin: 18px 0 4px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--fg-primary);
 }
-.sh-heading svg {
+.sh-people {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sh-person {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  padding: 5px 0;
+}
+.sh-avatar {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--fg-primary);
+  font-size: 13px;
+  font-weight: 700;
+}
+.sh-avatar.own {
+  background: var(--accent-wash-strong);
   color: var(--accent);
 }
-
-.sh-note {
-  margin: 0 0 14px;
+.sh-persontext {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.sh-email {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--fg-primary);
+  font-size: 13.5px;
+}
+.sh-state {
   color: var(--fg-mute);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 12px;
 }
 
-.sh-dim {
+.sh-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+.sh-optiontext {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sh-optiontitle {
+  color: var(--fg-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.sh-optionsub {
   color: var(--fg-dim);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.sh-mainfoot {
+  display: flex;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
 }
 
+.sh-switch {
+  flex: none;
+  appearance: none;
+  position: relative;
+  width: 42px;
+  height: 24px;
+  margin: 0;
+  border-radius: 999px;
+  background: var(--surface-2);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.sh-switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--on-accent);
+  transition: transform 0.15s ease;
+}
+.sh-switch:checked {
+  background: var(--accent);
+}
+.sh-switch:checked::after {
+  transform: translateX(18px);
+}
+.sh-switch:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.sh-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* The public link card: its state, who it reaches, and the address with its copy button. */
+.sh-linkcard {
+  padding: 14px 18px 16px;
+}
+.sh-linkhead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sh-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--fg-mute);
+}
+.sh-dot.on {
+  background: var(--status-synced);
+}
+.sh-linktitle {
+  flex: 1 1 auto;
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+.sh-linkstate {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: 12.5px;
+}
+.sh-linkaccess {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  margin-top: 10px;
+}
+.sh-linkaccess.off {
+  opacity: 0.5;
+}
+.sh-globe {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--line-06);
+  color: var(--fg-dim);
+}
+.sh-linkwho {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--fg-primary);
+  font-size: 13.5px;
+}
 .sh-linkrow {
   display: flex;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-top: 8px;
 }
-
-/* The URL is long and its tail is the part that matters, so it scrolls rather
-   than wraps, and a click takes all of it. */
+/* The URL's tail is the part that matters, so it scrolls rather than wraps. */
 .sh-url {
   flex: 1;
   min-width: 0;
-  height: 38px;
+  height: 34px;
   padding: 0 12px;
   border-radius: 10px;
   border: 1px solid var(--border);
@@ -160,68 +481,68 @@
 .sh-url:focus {
   border-color: var(--accent);
 }
-
-/* What the link asks of whoever opens it. Each setting is one line: its name,
-   what it is set to now, and what may be done about it. The line becomes its
-   own editor in place, so the section keeps its height either way. */
-.sh-settings {
-  margin: 0 0 12px;
-  border-top: 0.5px solid var(--border);
+.sh-url:disabled {
+  opacity: 0.5;
 }
 
+.sh-settings {
+  display: flex;
+  flex-direction: column;
+  margin-top: 8px;
+}
 .sh-setting {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 42px;
-  border-bottom: 0.5px solid var(--border);
+  gap: 10px;
+  min-height: 44px;
   font-size: 13px;
 }
-
+.sh-setting + .sh-setting {
+  border-top: 1px solid var(--line-soft);
+}
+.sh-setting > svg {
+  flex: none;
+  color: var(--fg-dim);
+}
 .sh-setting-name {
   flex: none;
-  width: 90px;
-  color: var(--fg-mute);
+  min-width: 84px;
+  color: var(--fg-dim);
 }
-
 .sh-setting-value {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--fg-primary);
 }
-
-.sh-secret,
-.sh-date {
-  flex: 1;
+.sh-input {
+  flex: 1 1 auto;
   min-width: 0;
-  height: 32px;
+  height: 30px;
   padding: 0 10px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--page-bg);
   color: var(--fg-primary);
+  font: inherit;
   font-size: 13px;
   outline: none;
   color-scheme: dark light;
 }
-.sh-secret:focus,
-.sh-date:focus {
+.sh-input:focus {
   border-color: var(--accent);
 }
-
-/* Changes a setting rather than undoing one, so it stays neutral where the
-   button beside it turns red. */
 .sh-mini {
   flex: none;
-  height: 30px;
+  height: 28px;
   padding: 0 12px;
   border: 0.5px solid var(--border);
   border-radius: 999px;
-  background: var(--pill-bg);
+  background: var(--line-soft);
   color: var(--fg-primary);
+  font: inherit;
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
@@ -235,168 +556,115 @@
   cursor: default;
 }
 
-/* A quiet action that undoes something, kept away from the buttons that do. */
-.sh-linkbtn {
-  padding: 0;
-  border: 0;
-  background: transparent;
+.sh-notecard {
+  padding: 14px 18px;
+}
+.sh-note {
+  margin: 0;
   color: var(--fg-dim);
   font-size: 12.5px;
-  cursor: pointer;
+  line-height: 1.5;
 }
-.sh-linkbtn:hover:not(:disabled) {
-  color: var(--status-error);
-  text-decoration: underline;
+
+.sh-e2e {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 2px 0 4px;
+  color: var(--fg-dim);
+  font-size: 12px;
 }
-.sh-linkbtn:disabled {
+
+/* A state with nothing to work on yet: failed to load, offline, or not the user's to share. */
+.sh-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 20px 12px 14px;
+  color: var(--fg-dim);
+  text-align: center;
+}
+.sh-empty p {
+  margin: 0;
+  max-width: 380px;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.sh-error,
+.sh-notice {
+  flex: none;
+  margin: 0;
+  padding: 0 8px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.sh-error {
+  color: var(--error);
+}
+.sh-notice {
+  color: var(--status-synced);
+}
+
+.sh-panel .cf-btn:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
-.sh-invite {
+/* The loading shape: the invite field and the first people rows at their final size. */
+.sh-skeleton {
   display: flex;
-  gap: 8px;
+  flex-direction: column;
+  gap: 12px;
 }
-
-.sh-email {
-  flex: 1;
-  min-width: 0;
-  height: 38px;
-  padding: 0 12px;
+.sh-skel {
+  display: block;
+  border-radius: 8px;
+  background: linear-gradient(100deg, var(--skeleton-base) 30%, var(--skeleton-highlight) 50%, var(--skeleton-base) 70%);
+  background-size: 200% 100%;
+  animation: sh-shimmer 1.4s linear infinite;
+}
+.sh-skel-title {
+  width: 110px;
+  height: 11px;
+  margin-top: 6px;
+}
+.sh-skel-field {
+  height: 42px;
   border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--page-bg);
-  color: var(--fg-primary);
-  font-size: 13.5px;
-  outline: none;
 }
-.sh-email:focus {
-  border-color: var(--accent);
-}
-
-.sh-add {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 38px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 10px;
-  background: var(--accent);
-  color: var(--on-accent);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.sh-add:hover:not(:disabled) {
-  filter: brightness(1.08);
-}
-.sh-add:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-/* Viewer or editor, as two halves of one pill. */
-.sh-seg {
-  display: inline-grid;
-  grid-auto-flow: column;
-  gap: 2px;
-  margin-top: 10px;
-  padding: 3px;
-  border: 0.5px solid var(--border);
-  border-radius: 999px;
-  background: var(--page-bg);
-}
-.sh-seg button {
-  height: 28px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--fg-mute);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.sh-seg button:hover:not(.sel):not(:disabled) {
-  color: var(--fg-primary);
-}
-.sh-seg button.sel {
-  background: rgba(var(--accent-rgb), 0.22);
-  color: var(--accent);
-}
-
-.sh-nobody {
-  margin: 12px 0 0;
-}
-
-.sh-people {
-  max-height: 200px;
-  margin: 12px 0 0;
-  padding: 0;
-  overflow-y: auto;
-  list-style: none;
-  scrollbar-width: thin;
-}
-
-.sh-person {
+.sh-skel-row {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 0;
-  border-top: 0.5px solid var(--border);
-  font-size: 13px;
+  height: 40px;
 }
-.sh-avatar {
+.sh-skel-avatar {
   flex: none;
-  width: 32px;
-  height: 32px;
-  display: grid;
-  place-items: center;
-  border-radius: 999px;
-  background: rgba(var(--accent-rgb), 0.18);
-  color: var(--accent);
-  font-size: 13px;
-  font-weight: 700;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
 }
-.sh-persontext {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+.sh-skel-text {
+  width: 55%;
+  height: 12px;
 }
-
-.sh-email-text {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--fg-primary);
-  font-size: 13.5px;
+.sh-skel-text.short {
+  width: 38%;
 }
-
-.sh-state {
-  color: var(--fg-mute);
-  font-size: 12px;
+@keyframes sh-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
 }
-
-/* Ending every share is reachable but not shouting: an outline until it is pointed at. */
-.cf-btn.danger.sh-stop {
-  width: 100%;
-  margin-top: 16px;
-  border: 1px solid rgba(var(--error-rgb), 0.55);
-  background: transparent;
-  color: var(--status-error);
-}
-.cf-btn.danger.sh-stop:hover:not(:disabled) {
-  background: var(--status-error);
-  color: #fff;
-}
-
-.sh-error {
-  margin: 14px 0 0;
-  color: var(--status-error);
-  font-size: 13px;
-  line-height: 1.4;
+@media (prefers-reduced-motion: reduce) {
+  .sh-skel {
+    animation: none;
+  }
 }

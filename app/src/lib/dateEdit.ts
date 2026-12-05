@@ -46,16 +46,18 @@ export type DateEditStatus = {
  * A photo that was not changed: the sidecar's reason, and a code for one the window words itself.
  * `paused` is the run stopped for want of answers from Drive, with the photos `left` to carry on.
  */
-export type DateEditError = { uid: string; error: string; code?: "busy" | "paused"; left?: number };
+export type DateEditError = { uid: string; error: string; code?: "busy" | "type" | "paused" | "notHidden"; left?: number };
 
 /** What the panels show for an error: the window's own words for a known code, else the sidecar's. */
-export function errorText(e: DateEditError, t: (key: string, vars?: Record<string, string | number>) => string): string {
+export function errorText(
+  e: DateEditError,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+  tn: (key: string, n: number) => string,
+): string {
   if (e.code === "busy") return t("dateEdit.busy");
-  if (e.code === "paused") {
-    const left = e.left ?? 0;
-    return t("dateEdit.paused", { photos: t(left === 1 ? "common.photoCount.one" : "common.photoCount.other", { count: left }) });
-  }
-  return e.error;
+  if (e.code === "notHidden") return t("dateEdit.notHidden");
+  if (e.code === "paused") return t("dateEdit.paused", { photos: tn("common.photoCount", e.left ?? 0) });
+  return e.code === "type" ? t("placeEdit.type") : e.error;
 }
 
 /** One date for all, the same shift for each, or the date each file name records. */

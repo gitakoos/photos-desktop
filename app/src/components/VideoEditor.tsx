@@ -25,7 +25,8 @@ import { MIN_CROP_PX, pickHandle, resizeCrop, type CropBox, type CropHandle } fr
 import { GIF_MAX_SECONDS } from "../lib/gifFrame";
 import { formatBytes } from "../lib/format";
 import { useT } from "../lib/i18n";
-import { isCancelled, untilNameFree } from "../lib/localFile";
+import { deleteLocalFile, isCancelled, renameLocalFile, untilNameFree } from "../lib/localFile";
+import { localVideoPlan, myFilesChoices, saveChoices, saveLocal, savedMessage, videoSaveMode, type SaveMode, type SaveOutcome } from "../lib/editSave";
 import {
   FILTERS,
   GIF_RATES,
@@ -73,19 +74,20 @@ import {
   pickAudio,
   runEdit,
   saveEditedMedia,
+  saveEditedMyFilesVideo,
   saveLocalCopy,
   videoStrip,
   type EditResult,
+  type MyFilesEditSaved,
+  type MyFilesVideoSource,
   type VideoInfo,
 } from "../lib/videoEditApi";
 import { Confirm } from "./Confirm";
-import { CropOverlay, RulerSlider, SideSection } from "./PhotoEditor";
+import { CropOverlay, RulerSlider, SaveChoiceButton, SideSection } from "./PhotoEditor";
 import {
   ArrowBackIcon,
   CheckIcon,
   CloseIcon,
-  CloudUploadIcon,
-  ContentCopyIcon,
   ContentCutIcon,
   CropRotateIcon,
   FilmstripIcon,
@@ -109,20 +111,25 @@ import "../styles/VideoEditor.css";
 
 /**
  * `picksPlace`: a local file whose copy cannot go beside it, so the save dialog asks where.
+ * `replace`: the edit may take the file's place (local: renamed and trashed where it is; My files: its next version).
  * `album`: the album a Drive video was opened in, which its copies join.
+ * `myFiles`: a video of My files, whose edit becomes its next version or a new file beside it.
  */
 export type VideoEditSource =
-  | { kind: "local"; path: string; picksPlace?: boolean }
-  | { kind: "drive"; uid: string; name: string; album?: string };
+  | { kind: "local"; path: string; picksPlace?: boolean; replace?: boolean }
+  | { kind: "drive"; uid: string; name: string; album?: string }
+  | { kind: "myFiles"; uid: string; name: string; replace?: boolean };
 
 type Props = {
   source: VideoEditSource;
   onClose: () => void;
   /**
-   * A copy was written: the new files' paths (local) or uids (Drive). `missedAlbum` is set when
-   * a copy is saved but did not get into the source's album.
+   * The edit was saved: the files' paths (local) or uids (Drive), and what the save came to, which
+   * says when the original was kept or an album would not take the edit.
    */
-  onSaved: (results: string[], missedAlbum?: boolean) => void;
+  onSaved: (results: string[], outcome: SaveOutcome) => void;
+  /** A My files video's edit became its next version. */
+  onRevision?: (saved: MyFilesEditSaved) => void;
 };
 
 type Tab = "trim" | "crop" | "look" | "speed" | "audio" | "gif";
@@ -147,7 +154,7 @@ type Job = { id: string; stage: "making" | "uploading"; value: number; label: st
 const signed = (n: number) => (n > 0 ? `+${n}` : String(n));
 const seconds1 = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
-export function VideoEditor({ source, onClose, onSaved }: Props) {
+export function VideoEditor({ source, onClose, onSaved, onRevision }: Props) {
   const t = useT();
   const sourceKey = source.kind === "local" ? source.path : source.uid;
   const [phase, setPhase] = useState<"loading" | "ready" | "failed">("loading");
@@ -183,7 +190,13 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
   const closed = useRef(false);
   const savedResults = useRef<string[]>([]);
   const savedFrames = useRef<string[]>([]);
-  const missedAlbum = useRef(false);
+  const outcome = useRef<SaveOutcome>({ mode: "copy" });
+  /** Whether a Drive video's edit may take its place, as the sidecar read it. */
+  const [driveReplaceable, setDriveReplaceable] = useState(false);
+  /** The My files revision an edit replaces, when an MP4 can stand in for the file. */
+  const replaces = useRef<string | null>(null);
+  /** Opened from this computer with no network: only the file's next revision can be saved, into the queue. */
+  const [queuedOnly, setQueuedOnly] = useState(false);
   const savedTimer = useRef<number | null>(null);
   const cropDrag = useRef<{ handle: CropHandle; offX: number; offY: number } | null>(null);
   const live = useRef<{ edit: EditState; playing: boolean }>({ edit, playing });
@@ -203,7 +216,7 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
   useEffect(() => {
     let alive = true;
     setPhase("loading");
-    setLoadNote(source.kind === "drive" ? t("videoEditor.downloading") : t("videoEditor.loading"));
+    setLoadNote(source.kind !== "local" ? t("videoEditor.downloading") : t("videoEditor.loading"));
     void (async () => {
       try {
         let path: string;
@@ -212,8 +225,17 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
         if (source.kind === "local") {
           path = source.path;
         } else {
-          const got = await downloadDriveVideo(source.uid, () => !alive);
+          const got =
+            source.kind === "myFiles"
+              ? await downloadDriveVideo<MyFilesVideoSource>(source.uid, () => !alive, "myFilesVideoEditSource")
+              : await downloadDriveVideo(source.uid, () => !alive);
           if (!got) return;
+          if (source.kind === "drive") setDriveReplaceable(got.source.replaceable !== false);
+          if (source.kind === "myFiles") {
+            const own = got.source as MyFilesVideoSource;
+            replaces.current = own.fitsRevision ? own.revisionUid : null;
+            setQueuedOnly(!!own.offline);
+          }
           if (!alive) {
             void discardStaged(got.path);
             return;
@@ -461,31 +483,75 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
     }
   }
 
-  /** Puts a made file where the copy goes: beside the original, or into the library. */
-  async function deliver(result: EditResult): Promise<string> {
+  /** What a save came to, kept across the parts and frames saved in one sitting. */
+  function noteOutcome(next: SaveOutcome) {
+    const was = outcome.current;
+    outcome.current = {
+      mode: next.mode === "replace" || was.mode === "replace" ? "replace" : "copy",
+      ...(next.kept || was.kept ? { kept: next.kept ?? was.kept } : {}),
+      ...(next.albumFailed || was.albumFailed ? { albumFailed: true } : {}),
+    };
+  }
+
+  /** Puts a made file where `mode` says: beside the original or into the library, or in the original's place. */
+  async function deliver(result: EditResult, parts: number, mode: SaveMode): Promise<string> {
     let where: string;
-    if (source.kind === "local") {
-      const path = source.path;
-      where = await untilNameFree(
-        () => saveLocalCopy(path, result.path, meta.captureMs, t("editor.saveCopyWhereLinux")),
-        () => setBanner({ kind: "error", text: t("editor.nameTakenLinux") }),
+    const replace = videoSaveMode(mode, result.kind, parts) === "replace";
+    if (source.kind === "myFiles") {
+      setJob((j) => (j ? { ...j, stage: "uploading", value: -1, label: t("videoEditor.uploading") } : j));
+      const base = replace ? replaces.current : null;
+      const done = await saveEditedMyFilesVideo(
+        source.uid,
+        {
+          path: result.path,
+          thumb: result.thumb,
+          name: source.name,
+          captureTime: meta.captureMs,
+          camera: meta.camera,
+          latitude: meta.latitude,
+          longitude: meta.longitude,
+          width: result.width,
+          height: result.height,
+          durationMs: result.durationMs,
+        },
+        base ?? undefined,
       );
+      if (done.revisionUid) {
+        replaces.current = done.revisionUid;
+        onRevision?.(done);
+      }
+      noteOutcome({ mode: done.revisionUid ? "replace" : "copy" });
+      where = done.uid;
+    } else if (source.kind === "local") {
+      const path = source.path;
+      const done = await saveLocal({ recycle: deleteLocalFile, rename: renameLocalFile }, path, localVideoPlan(path, replace ? "replace" : "copy"), () =>
+        untilNameFree(
+          () => saveLocalCopy(path, result.path, meta.captureMs, t("editor.saveCopyWhereLinux")),
+          () => setBanner({ kind: "error", text: t("editor.nameTakenLinux") }),
+        ),
+      );
+      noteOutcome(done.outcome);
+      where = done.result ?? path;
     } else {
       setJob((j) => (j ? { ...j, stage: "uploading", value: -1, label: t("videoEditor.uploading") } : j));
-      const done = await saveEditedMedia({
-        path: result.path,
-        thumb: result.thumb,
-        name: source.name,
-        captureTime: meta.captureMs,
-        camera: meta.camera,
-        latitude: meta.latitude,
-        longitude: meta.longitude,
-        width: result.width,
-        height: result.height,
-        durationMs: result.durationMs,
-        albumUid: source.album,
-      });
-      if (done.albumFailed) missedAlbum.current = true;
+      const done = await saveEditedMedia(
+        {
+          path: result.path,
+          thumb: result.thumb,
+          name: source.name,
+          captureTime: meta.captureMs,
+          camera: meta.camera,
+          latitude: meta.latitude,
+          longitude: meta.longitude,
+          width: result.width,
+          height: result.height,
+          durationMs: result.durationMs,
+          albumUid: source.album,
+        },
+        source.uid,
+        replace ? "replace" : "copy",
+      );
+      noteOutcome({ mode: done.mode ?? "copy", ...(done.kept ? { kept: done.kept } : {}), ...(done.albumFailed ? { albumFailed: true } : {}) });
       where = done.uid;
     }
     outputs.current = outputs.current.filter((p) => p !== result.path);
@@ -496,26 +562,28 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
 
   function finish() {
     setSaved(true);
-    setBanner({ kind: "ok", text: t("editor.saved") });
+    const said = savedMessage(outcome.current, "video");
+    setBanner({ kind: said.warn ? "error" : "ok", text: t(said.key) });
     savedTimer.current = window.setTimeout(
-      () => onSaved([...savedResults.current, ...savedFrames.current], missedAlbum.current),
+      () => onSaved([...savedResults.current, ...savedFrames.current], outcome.current),
       SAVED_BEAT_MS,
     );
   }
 
-  async function saveParts(kind: "video" | "gif") {
+  async function saveParts(kind: "video" | "gif", mode: SaveMode = "copy") {
     if (busy || !info) return;
     pause();
     setBanner(null);
     setSaveOpen(false);
     try {
-      for (const range of rangesToSave(edit)) {
+      const parts = rangesToSave(edit);
+      for (const range of parts) {
         const made = await produce(kind, range, 0);
         if (!made) {
           setJob(null);
           return;
         }
-        await deliver(made);
+        await deliver(made, parts.length, mode);
       }
       setJob(null);
       finish();
@@ -533,7 +601,7 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
     try {
       const made = await produce("frame", { startMs: 0, endMs: durationMs }, playMs);
       if (made) {
-        await deliver(made);
+        await deliver(made, 1, "copy");
         setBanner({ kind: "ok", text: t("videoEditor.grabbed") });
       }
     } catch (e) {
@@ -549,7 +617,7 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
 
   const leave = useCallback(() => {
     const all = [...savedResults.current, ...savedFrames.current];
-    if (all.length > 0) onSaved(all, missedAlbum.current);
+    if (all.length > 0) onSaved(all, outcome.current);
     else onClose();
   }, [onClose, onSaved]);
 
@@ -631,7 +699,6 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
   // ---- Panels -----------------------------------------------------------------
 
   const ranges = rangesToSave(edit);
-  const keptOutMs = ranges.reduce((sum, r) => sum + outputMs(r, edit.speed), 0);
   const gifRange = { startMs: edit.startMs, endMs: edit.endMs };
   const cut = cutSize(edit.crop, turned.w, turned.h);
   const gifSize = gifFrameSize(cut.w, cut.h, edit.gifWidth);
@@ -951,18 +1018,33 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
               })
             : t("videoEditor.gifTooLong", { seconds: GIF_MAX_SECONDS })}
         </p>
-        <button className="ed-save-option" onClick={() => void saveParts("gif")} disabled={busy || !gifOk}>
+        <button
+          className="ed-save-option"
+          onClick={() => void saveParts("gif")}
+          disabled={busy || !gifOk || queuedOnly}
+          title={queuedOnly ? t("offlineMode.unavailable") : undefined}
+        >
           <span className="ed-save-option-icon">
             <GifIcon size={20} />
           </span>
           <span className="ed-save-option-text">
             <span className="ed-save-option-title">{t("videoEditor.makeGif")}</span>
-            <span className="ed-save-option-sub">{t(source.kind === "drive" ? "videoEditor.gifDriveSub" : "videoEditor.gifComputerSub")}</span>
+            <span className="ed-save-option-sub">
+              {t(source.kind === "drive" ? "videoEditor.gifDriveSub" : source.kind === "myFiles" ? "videoEditor.gifMyFilesSub" : "videoEditor.gifComputerSub")}
+            </span>
           </span>
         </button>
       </>
     );
   }
+
+  const offered: SaveMode[] = (
+    source.kind === "local"
+      ? saveChoices(!!source.replace)
+      : source.kind === "drive"
+        ? saveChoices(driveReplaceable)
+        : myFilesChoices({ content: !!source.replace, place: true }, queuedOnly, replaces.current !== null)
+  ).filter((mode) => mode === "copy" || ranges.length === 1);
 
   const savePanel = (
     <aside className="ed-side" aria-label={t("editor.saveSheet.title")}>
@@ -970,24 +1052,10 @@ export function VideoEditor({ source, onClose, onSaved }: Props) {
         <span className="ed-side-title">{t("editor.saveSheet.title")}</span>
       </div>
       <div className="ed-side-body">
-        <p className="ed-side-desc">
-          {t(
-            source.kind === "drive"
-              ? "videoEditor.saveDrive"
-              : source.picksPlace
-                ? "videoEditor.saveComputerPickLinux"
-                : "videoEditor.saveComputer",
-          )}
-        </p>
         {ranges.length > 1 && <p className="ed-side-desc">{t("videoEditor.splitBothNote")}</p>}
-        <p className="ed-side-desc">{t("videoEditor.saveLength", { time: formatClock(keptOutMs) })}</p>
-        <button className="ed-save-option" onClick={() => void saveParts("video")} disabled={busy || !dirty}>
-          <span className="ed-save-option-icon">{source.kind === "drive" ? <CloudUploadIcon size={20} /> : <ContentCopyIcon size={20} />}</span>
-          <span className="ed-save-option-text">
-            <span className="ed-save-option-title">{t(source.kind === "drive" ? "editor.saveSheet.copyDrive" : "editor.saveSheet.copyComputer")}</span>
-            <span className="ed-save-option-sub">{t(source.kind === "drive" ? "videoEditor.copyDriveSub" : "videoEditor.copyComputerSub")}</span>
-          </span>
-        </button>
+        {offered.map((mode) => (
+          <SaveChoiceButton key={mode} mode={mode} busy={false} disabled={busy || !dirty} onClick={() => void saveParts("video", mode)} />
+        ))}
         <button className="ed-side-btn wide" onClick={() => setSaveOpen(false)} disabled={busy}>
           <span>{t("common.cancel")}</span>
         </button>

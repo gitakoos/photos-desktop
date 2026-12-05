@@ -27,8 +27,9 @@ import { isWindows } from "../lib/platform";
 import type { ImportState, ReviewCheck, ReviewItem, ReviewReason } from "../hooks/useUploads";
 import { locale } from "../lib/format";
 import { VirtualSections } from "./VirtualSections";
-import { useT } from "../lib/i18n";
-import { CheckIcon, CloseIcon, HeartIcon, MotionPhotoIcon, PlayArrowIcon } from "./icons";
+import { useT, useTn } from "../lib/i18n";
+import { CloseIcon, HeartIcon, MotionPhotoIcon, PlayArrowIcon } from "./icons";
+import { SelectDot } from "./SelectDot";
 import "../styles/AlbumAddPhotos.css";
 import "../styles/ImportReview.css";
 
@@ -61,6 +62,7 @@ function dayOf(ms: number | undefined): string | null {
  */
 export function ImportReview({ items, checks, reasons, progress, onConfirm, onDiscard }: Props) {
   const t = useT();
+  const tn = useTn();
   const [excluded, setExcluded] = useState<Set<number>>(new Set());
   const [albums, setAlbums] = useState(true);
   // The pictures belong to this export: gone with the review.
@@ -179,6 +181,8 @@ export function ImportReview({ items, checks, reasons, progress, onConfirm, onDi
           />
         </div>
 
+        {progress?.cutShort && <div className="ir-warn">{t("importReview.cutShort")}</div>}
+        {!!progress?.unreadable && <div className="ir-warn">{tn("importReview.unreadable", progress.unreadable)}</div>}
         {progress?.byContent === false && !checking && <div className="ir-warn">{t("importReview.noContentCheck")}</div>}
         <div className="ap-foot ir-foot">
           {albumCount > 0 && (
@@ -285,7 +289,7 @@ function ReviewCell({
         <div className="g-cell-ph" />
       )}
 
-      <span className="g-seldot">{kept ? <CheckIcon size={11} /> : null}</span>
+      <SelectDot checked={kept} />
 
       {item.video && (
         <div className="g-play">

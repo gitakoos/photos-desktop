@@ -40,6 +40,7 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { ClipTokenizer, CONTEXT_LENGTH } from "./clipTokenizer.ts";
 import { OrtSession, tensor } from "./ortSession.ts";
+import { PowerWatch, type PowerState } from "./scanPipeline.ts";
 import { storeDir } from "./store.ts";
 
 /**
@@ -182,6 +183,26 @@ export function startModelDownload(): ModelStatus {
       download = null;
     });
   return modelStatus();
+}
+
+/** What the automatic fetch asks of the connection, the part of `PowerWatch` it reads. */
+export type ConnectionWatch = { refresh(): Promise<void>; known(): boolean; peek(): PowerState };
+
+const connection = new PowerWatch();
+
+/**
+ * Starts the text model fetch only on a connection the host has said is not metered, as
+ * the phone's automatic fetch waits for one; otherwise nothing starts and the answer is
+ * `absent`, held. For the fetch the app makes on its own, never for the user's own button.
+ */
+export async function startModelDownloadWhenUnmetered(
+  watch: ConnectionWatch = connection,
+  start: () => ModelStatus = startModelDownload,
+): Promise<ModelStatus> {
+  if (download || modelReady()) return modelStatus();
+  await watch.refresh();
+  if (!watch.known() || watch.peek().metered) return { state: "absent" };
+  return start();
 }
 
 async function fetchModel(): Promise<void> {

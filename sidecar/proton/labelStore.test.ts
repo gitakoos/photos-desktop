@@ -26,6 +26,7 @@ import { readLabelCopy, writeLabelCopy, type LabelCopy } from "./driveData.ts";
 import {
   addLabels,
   cleanLabel,
+  copyLabels,
   createLabel,
   deleteLabel,
   emptyLabels,
@@ -69,6 +70,21 @@ describe("editing labels here", () => {
     expect(labelsOf(s, "k0")).toEqual(["a", "b", "c", "d", "e"]);
     expect(labelsOf(s, "k1")).toEqual(["B", "e", "f"]);
     expect(result).toEqual({ changed: 2, full: 1 });
+  });
+
+  it("gives a copy the labels of its photo, the photo keeping them", () => {
+    const s = emptyLabels();
+    setLabels(s, "k0", ["Beach", "Sun"], 1);
+    setLabels(s, "k1", ["Old"], 1);
+    expect(copyLabels(s, "k0", "k1", 2)).toBe(true);
+    expect(labelsOf(s, "k0")).toEqual(["Beach", "Sun"]);
+    expect(labelsOf(s, "k1")).toEqual(["Old", "Beach", "Sun"]);
+  });
+
+  it("copies nothing from a photo with no labels", () => {
+    const s = emptyLabels();
+    expect(copyLabels(s, "k0", "k1", 2)).toBe(false);
+    expect(s.photos.k1).toBeUndefined();
   });
 
   it("takes labels off, case and accents aside", () => {

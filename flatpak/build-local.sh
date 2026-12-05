@@ -17,8 +17,9 @@
 #   flatpak run --env=PFP_DEVTOOLS=1 eu.akoos.photos
 # Never ship one: build again without the flag to go back.
 #
-# PFP_BUILD_JOBS=<n> caps the Rust compiler's parallel jobs, for a machine that runs out of
-# memory compiling with one job per CPU thread (the build is then killed, exit code 137).
+# PFP_BUILD_JOBS=<n> caps the parallel jobs of the Rust compiler and of the ffmpeg and libjxl
+# builds, for a machine that runs out of memory compiling with one job per CPU thread (the build
+# is then killed, exit code 137).
 set -euo pipefail
 
 bundle=""
@@ -59,12 +60,13 @@ if [ -n "$devtools" ]; then
   sed -i 's#--features tauri/custom-protocol#--features tauri/custom-protocol --features devtools#' "$manifest"
 fi
 if [ -n "${PFP_BUILD_JOBS:-}" ]; then
-  echo "==> Rust compiler capped at ${PFP_BUILD_JOBS} parallel jobs"
-  sed -i "s#^    CARGO_NET_OFFLINE: 'true'\$#&\n    CARGO_BUILD_JOBS: '${PFP_BUILD_JOBS}'#" "$manifest"
+  echo "==> Compilers capped at ${PFP_BUILD_JOBS} parallel jobs"
+  sed -i "s#^    CARGO_NET_OFFLINE: 'true'\$#&\n    CARGO_BUILD_JOBS: '${PFP_BUILD_JOBS}'\n    PFP_JOBS: '${PFP_BUILD_JOBS}'#" "$manifest"
 fi
 
-echo "==> Fetching the pinned ffmpeg sources"
-# The app's own ffmpeg (ffmpeg/build.sh) is compiled inside the build, which has no network.
+echo "==> Fetching the pinned ffmpeg and libjxl sources"
+# The app's own ffmpeg (ffmpeg/build.sh) and the libraries it links are compiled inside the
+# build, which has no network.
 PFP_FFMPEG_WORK="$src/.ffmpeg-work" bash "$root/ffmpeg/build.sh" fetch
 
 echo "==> Installing npm dependencies"

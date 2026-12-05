@@ -13,6 +13,7 @@
     "@protontech/drive-sdk": "0.23.0",
     "@protontech/global-types": "^1.1.0",
     "exifr": "^7.1.3",
+    "ignore": "7.0.16",
     "onnxruntime-node": "1.30.0",
     "sharp": "0.35.5",
     "undici": "7.30.1",

@@ -38,6 +38,8 @@ import { rpc } from "./rpc";
 export type OfflineStatus = {
   pinned: string[];
   ready: number;
+  /** Files of My files kept offline beside the photos. */
+  files?: number;
   bytes: number;
   running: boolean;
   done: number;

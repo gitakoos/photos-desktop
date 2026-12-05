@@ -1,0 +1,867 @@
+/*
+ * Photos for Proton
+ * Copyright (C) 2026 Akoos <https://akoos.eu>
+ *
+ * Source:  https://github.com/gitakoos/photos-desktop
+ * Website: https://www.photosforproton.eu
+ *
+ * This file is part of Photos for Proton.
+ *
+ * Photos for Proton is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* My files as a page: the way up as the title, the chips under it, then the folders as cards
+   and the files as tiles, or every item as a row. */
+/* The way up, set as the page title: the folder open in the title's own type, the ones above it
+   in the same type, muted and clickable, so the head is the same at the top and in a folder. */
+.mfv-crumbs {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.mfv-crumbpart {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.mfv-crumbpart:not(:last-child) {
+  flex: none;
+}
+.mfv-crumbpart > svg {
+  flex: none;
+  color: var(--fg-mute);
+}
+.mfv-crumb {
+  max-width: 220px;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-mute);
+  font: inherit;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mfv-crumb:hover {
+  color: var(--fg-primary);
+}
+
+.mfv-seg {
+  display: inline-flex;
+  overflow: hidden;
+  border: 0.5px solid var(--border);
+  border-radius: 9px;
+}
+.mfv-seg button {
+  width: 34px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border: none;
+  background: var(--pill-bg);
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+.mfv-seg button.on {
+  background: var(--line-hover);
+  color: var(--fg-primary);
+}
+.mfv-btn {
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: 4px;
+  padding: 0 12px;
+  border: 0.5px solid var(--border);
+  border-radius: 9px;
+  background: var(--pill-bg);
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mfv-btn:hover:not(:disabled) {
+  background: var(--line-hover);
+}
+.mfv-btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.mfv-btn.primary:hover:not(:disabled) {
+  background: var(--accent-2);
+}
+.mfv-btn.danger {
+  color: var(--error);
+}
+.mfv-btn.danger:hover:not(:disabled) {
+  background: rgba(var(--error-rgb), 0.12);
+}
+.mfv-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.mfv-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 20px 12px;
+}
+
+/* An upload into the folder or a download from it, while it runs. */
+.mfv-transferbar {
+  flex: 0 0 120px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--line-hover);
+}
+.mfv-transferbar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+.mfv-link {
+  padding: 2px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mfv-link:hover {
+  background: var(--line-06);
+}
+
+.mfv-hint {
+  padding: 24px 0;
+  color: var(--fg-mute);
+  font-size: 13px;
+}
+/* Every item as a square card, as the photo grid's tiles: the picture or the type's icon
+   above, the name in a strip under a thin line. The tick and the selected look are the grid's. */
+.mfv-cards {
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+}
+.g-cell.mfv-card {
+  aspect-ratio: 1;
+  display: flex;
+  flex-direction: column;
+  border: 0.5px solid var(--border);
+  background: var(--surface);
+  color: var(--fg-primary);
+  outline: none;
+}
+.mfv-art {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+.mfv-art.pic img {
+  position: absolute;
+  inset: 0;
+}
+/* A document's first page shows from its top, the way the page starts. */
+/* Centred while it fits; when it does not, the start gives way so the extension stays in view. */
+.mfv-cardname {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+  overflow: hidden;
+  padding: 7px 10px 8px;
+  border-top: 0.5px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: pre;
+}
+.mfv-cardname-start {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mfv-cardname-end {
+  flex: none;
+}
+/* Inside the tile, as the selection's ring is, so the grid's edge never clips it. */
+.g-cell.mfv-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.mfv-scroll.selecting .g-seldot {
+  opacity: 1;
+}
+.mfv-card .mf-video {
+  top: 6px;
+  right: 6px;
+  bottom: auto;
+}
+/* The item a search led to, until the next click. */
+.mfv-row.hl:not(.sel) {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+/* The item a menu is open on outside the selection. */
+.mfv-row.ctx:not(.sel) {
+  box-shadow: inset 0 0 0 1.5px rgba(var(--accent-rgb), 0.55);
+}
+
+/* The type icons: the folder in the accent, each file type in its own colour. */
+.mfv-ico {
+  display: grid;
+  place-items: center;
+  color: var(--fg-dim);
+  --ft-doc: #4f86f7;
+  --ft-sheet: #2fa860;
+  --ft-slides: #e8833a;
+  --ft-archive: #c99a2e;
+  --ft-audio: #b05fd6;
+  --ft-image: #1fa3a3;
+  --ft-video: #e0558a;
+  --ft-proton: #6d4aff;
+}
+.mfv-ico.folder {
+  color: var(--accent);
+}
+.mfv-ico.pdf {
+  color: var(--status-error);
+}
+.mfv-ico.doc {
+  color: var(--ft-doc);
+}
+.mfv-ico.sheet {
+  color: var(--ft-sheet);
+}
+.mfv-ico.slides {
+  color: var(--ft-slides);
+}
+.mfv-ico.archive {
+  color: var(--ft-archive);
+}
+.mfv-ico.audio {
+  color: var(--ft-audio);
+}
+.mfv-ico.image {
+  color: var(--ft-image);
+}
+.mfv-ico.video {
+  color: var(--ft-video);
+}
+.mfv-ico.protonDoc,
+.mfv-ico.protonSheet {
+  color: var(--ft-proton);
+}
+:root[data-theme="dark"] .mfv-ico {
+  --ft-proton: #8f75ff;
+}
+/* What is kept offline: the pin Photos marks its tiles with. */
+.mfv-offbadge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  pointer-events: none;
+}
+.mfv-offbadge.second {
+  right: 32px;
+}
+.mfv-offinline {
+  flex: none;
+  display: inline-grid;
+  margin-left: 6px;
+  color: var(--accent);
+}
+/* A Proton Docs or Sheets file opens in the browser, which its tile says in a corner. */
+.mfv-web {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--pill-bg);
+  color: var(--fg-dim);
+  pointer-events: none;
+}
+.mfv-name {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mfv-list {
+  display: flex;
+  flex-direction: column;
+}
+.mfv-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 140px 100px 100px;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line-06);
+  font-size: 13px;
+  cursor: pointer;
+}
+.mfv-row:not(.head):hover {
+  background: var(--line-06);
+}
+.mfv-row.sel,
+.mfv-row.sel:hover {
+  background: var(--accent-wash);
+}
+.mfv-row.head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-bottom-color: var(--line);
+  background: var(--bg0);
+  cursor: default;
+}
+.mfv-col {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.mfv-col.asc > svg {
+  transform: rotate(180deg);
+}
+.mfv-cell {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Placeholders the size of what they stand for, so nothing moves when the folder comes. */
+.mfv-skel {
+  pointer-events: none;
+}
+.mfv-row.mfv-skel {
+  cursor: default;
+}
+/* A transfer still finding out how much it holds. */
+.st-progress.mfv-busy > .st-progress-fill {
+  width: 35%;
+  transition: none;
+  animation: mfv-busy-move 1.4s ease-in-out infinite;
+}
+@keyframes mfv-busy-move {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(290%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .st-progress.mfv-busy > .st-progress-fill {
+    width: 100%;
+    animation: none;
+    opacity: 0.4;
+  }
+}
+.mfv-skelpic {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.mfv-skelart {
+  width: 44%;
+  aspect-ratio: 1;
+  border-radius: 10px;
+}
+.mfv-skelth {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+}
+.mfv-skelline {
+  display: inline-block;
+  width: 60%;
+  height: 1.15em;
+  vertical-align: middle;
+}
+.mfv-skelline.short {
+  width: 50%;
+}
+/* The folder left stays while the one opened is read. */
+.mfv-scroll.stale .mfv-cards,
+.mfv-scroll.stale .mfv-list {
+  opacity: 0.6;
+  pointer-events: none;
+  transition: opacity 0.2s ease 0.15s;
+}
+.mfv-cell.nm {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg-primary);
+}
+.mfv-th {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--fg-dim);
+}
+.mfv-th img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+/* The row's slot shows its icon; on hover, when it is chosen, or while choosing, the check takes
+   the icon's place in the same slot. */
+.mfv-th > :not(.g-seldot) {
+  transition: opacity 0.1s ease;
+}
+.mfv-th .g-seldot {
+  top: 6px;
+  left: 6px;
+}
+.mfv-row:hover .g-seldot,
+.mfv-row.sel .g-seldot,
+.selecting .mfv-row .g-seldot {
+  opacity: 1;
+}
+.mfv-row:hover .mfv-th > :not(.g-seldot),
+.mfv-row.sel .mfv-th > :not(.g-seldot),
+.selecting .mfv-row .mfv-th > :not(.g-seldot) {
+  opacity: 0;
+}
+.mfv-th .g-seldot:not(.on) circle {
+  fill: var(--surface);
+  stroke: var(--fg-mute);
+}
+
+@container main (max-width: 720px) {
+  .mfv-row {
+    grid-template-columns: minmax(0, 1fr) 90px;
+  }
+  .mfv-row > :nth-child(2),
+  .mfv-row > :nth-child(4) {
+    display: none;
+  }
+  .mfv-btn span {
+    display: none;
+  }
+}
+
+/* Copy or Move to Photos: one question per step under a row of numbered steps. */
+.cf-panel.mfd-panel {
+  width: min(600px, 92vw);
+  height: min(84vh, 620px);
+  display: flex;
+  flex-direction: column;
+}
+.mfd-steps {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0 18px;
+  padding: 0;
+  list-style: none;
+}
+.mfd-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--fg-mute);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.mfd-stepnum {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.mfd-steplabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mfd-step.on {
+  color: var(--fg-primary);
+  font-weight: 600;
+}
+.mfd-step.on .mfd-stepnum {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.mfd-step.done {
+  color: var(--fg-dim);
+}
+.mfd-step.done .mfd-stepnum {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.mfd-stepline {
+  flex: 1 1 12px;
+  min-width: 12px;
+  height: 1px;
+  background: var(--border);
+}
+.mfd-stepline.done {
+  background: var(--accent);
+}
+.mfd-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0 -4px;
+  padding: 0 4px;
+}
+.mfd-ask {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+.mfd-note {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg-dim);
+}
+.mfd-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.mfd-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: none;
+  color: var(--fg-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.mfd-option:hover {
+  background: var(--line-soft);
+}
+.mfd-option.on {
+  border-color: var(--accent);
+}
+.mfd-radio {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border: 1.5px solid var(--border);
+  border-radius: 50%;
+}
+.mfd-option.on .mfd-radio {
+  border: 5px solid var(--accent);
+}
+.mfd-optiontext {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+}
+.mfd-optiontext span {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--fg-dim);
+}
+.mfd-albums {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 10px;
+}
+.mfd-albrow {
+  display: contents;
+}
+.mfd-check {
+  padding: 0;
+  cursor: pointer;
+}
+.mfd-name {
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--strip-field);
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: 13px;
+}
+.mfd-name:disabled {
+  color: var(--fg-mute);
+}
+.mfd-name:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.mfd-count {
+  font-size: 12px;
+  color: var(--fg-mute);
+  white-space: nowrap;
+  text-align: right;
+}
+.mfd-pickhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  color: var(--fg-dim);
+}
+.mfd-pick {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+  gap: 6px;
+}
+.mfd-tile {
+  position: relative;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--fg-mute);
+  cursor: pointer;
+}
+.mfd-tile img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.mfd-tile:not(.on) img {
+  opacity: 0.45;
+}
+.mfd-tile .mf-video {
+  right: 3px;
+  bottom: 3px;
+  width: 18px;
+  height: 18px;
+}
+.mfd-tilemark {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--surface), transparent 30%);
+}
+.mfd-tile.on .mfd-tilemark {
+  background: var(--accent);
+}
+.mfd-summary {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: 20px;
+  row-gap: 10px;
+  margin: 0 0 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 13px;
+}
+.mfd-summary dt {
+  color: var(--fg-dim);
+}
+.mfd-summary dd {
+  margin: 0;
+  color: var(--fg-primary);
+  overflow-wrap: anywhere;
+}
+.mfd-foot {
+  margin-top: 16px;
+}
+
+/* The strip's search on this page: the names found in My files, and the photos found. */
+.g-strip-pane {
+  max-height: min(70vh, 520px);
+  overflow-y: auto;
+}
+.mfs-scope {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px 10px;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.mfs-head {
+  padding: 10px 8px 4px;
+  color: var(--fg-dim);
+  font-size: 12px;
+  font-weight: 600;
+}
+.mfs-th {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--fg-dim);
+}
+.mfs-th img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.mfs-skelfill {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+}
+.mfs-skel {
+  pointer-events: none;
+}
+.mfs-more {
+  padding: 6px 8px;
+  color: var(--fg-mute);
+  font-size: 12.5px;
+}
+
+/* Only the hook for the page's tooltips: its parts lay out as the page's own children. */
+.mfv-page {
+  display: contents;
+}
+.mfv-pending {
+  display: inline-grid;
+  place-items: center;
+  color: inherit;
+}
+.mfv-pending.failed {
+  color: var(--error);
+}
+/* A drag of the selection onto a folder: the ghost by the pointer, the folder it would land in. */
+.mfv-dragghost {
+  position: fixed;
+  z-index: 800;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 320px;
+  padding: 6px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: rgba(var(--accent-rgb), 0.16);
+  backdrop-filter: blur(8px);
+  color: var(--fg-primary);
+  font-size: 13px;
+  pointer-events: none;
+}
+.mfv-dragicon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  overflow: hidden;
+  border-radius: 4px;
+}
+.mfv-dragicon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.mfv-dragname,
+.mfv-dragop {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mfv-dragop {
+  color: var(--accent);
+  font-weight: 600;
+}
+.mfv-card.drop,
+.mfv-row.drop,
+.mfv-crumb.drop {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: rgba(var(--accent-rgb), 0.16);
+}
+.mfv-card.dragged,
+.mfv-row.dragged {
+  opacity: 0.55;
+}

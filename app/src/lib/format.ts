@@ -37,18 +37,42 @@ export function formatBytes(n: number | null): string {
   return `${value.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+/** A playing time as m:ss, or h:mm:ss from an hour; "0:00" for a time not known. */
+export function formatClock(seconds: number): string {
+  const whole = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = String(whole % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+}
+
 /**
- * The locale dates are formatted in. The system's tag is not always a valid BCP 47 one:
- * on Linux the WebView derives it from LANG, which is often `C` or `C.UTF-8`, and Intl
- * throws on `C`. Anything Intl cannot use falls back to English.
+ * The system's locale tag. It is not always a valid BCP 47 one: on Linux the WebView derives
+ * it from LANG, which is often `C` or `C.UTF-8`, and Intl throws on `C`. Anything Intl cannot
+ * use falls back to English.
  */
-export const locale: string = (() => {
+const systemLocale: string = (() => {
   try {
     return Intl.getCanonicalLocales(navigator.language)[0] ?? "en";
   } catch {
     return "en";
   }
 })();
+
+/**
+ * The locale for the app's language `lang`: the system's own tag when it is the same language,
+ * so its region still sets the order and the clock (en-GB, de-AT), else the language alone.
+ */
+export function localeFor(lang: string, system: string = systemLocale): string {
+  return system.split("-")[0].toLowerCase() === lang ? system : lang;
+}
+
+/** The locale dates and numbers are formatted in: the app's language, set by `setFormatLocale`. */
+export let locale: string = systemLocale;
+
+export function setFormatLocale(lang: string): void {
+  locale = localeFor(lang);
+}
 
 export function formatDate(ms: number | null): string {
   if (!ms) return "—";
@@ -78,4 +102,10 @@ export function dimensionsOf(extra: Record<string, unknown> | null): string | nu
   const w = pick("Width", "width");
   const h = pick("Height", "height");
   return w && h ? `${w} × ${h}` : null;
+}
+
+/** "9 photos, 1 video" for a mixed selection, as the phone words it; one part when the other is empty. */
+export function joinPhotoVideoCounts(photos: number, videos: number, photosText: string, videosText: string): string {
+  if (photos > 0 && videos > 0) return `${photosText}, ${videosText}`;
+  return videos > 0 ? videosText : photosText;
 }

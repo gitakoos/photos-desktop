@@ -33,6 +33,7 @@ import {
 } from "../lib/motion";
 import { MotionPhotoIcon, PauseIcon, VolumeOffIcon, VolumeUpIcon } from "./icons";
 import "../styles/MotionClip.css";
+import { closestTo } from "../lib/eventTarget";
 
 type Phase = "idle" | "loading" | "playing" | "failed";
 
@@ -146,8 +147,7 @@ export function MotionClip({
     const stage = root.current?.parentElement;
     function onKey(e: KeyboardEvent) {
       if (e.key !== " " || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest("button, input, textarea, select, a, [contenteditable]")) return;
+      if (closestTo(e.target, "button, input, textarea, select, a, [contenteditable]")) return;
       e.preventDefault();
       toggleRef.current();
     }
@@ -156,7 +156,7 @@ export function MotionClip({
     let at: { x: number; y: number } | null = null;
     const cancel = () => window.clearTimeout(timer);
     function onDown(e: PointerEvent) {
-      if (e.button !== 0 || !(e.target as HTMLElement).closest(".pv")) return;
+      if (e.button !== 0 || !closestTo(e.target, ".pv")) return;
       at = { x: e.clientX, y: e.clientY };
       timer = window.setTimeout(() => {
         held = true;

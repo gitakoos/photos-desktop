@@ -78,6 +78,7 @@ export const faceHandlers: Record<string, (p: any) => unknown> = {
       p?.findMore === true,
       p?.sync === true,
       p?.index === true,
+      p?.text === true,
     );
   },
   faceScanSetPaused: (p) => faceScanner.setPaused(p?.paused === true),
@@ -88,6 +89,17 @@ export const faceHandlers: Record<string, (p: any) => unknown> = {
     return faceScanner.getStatus();
   },
   faceSearchClear: () => faceScanner.clearSearch(),
+  // The photos the scan could not read: a waiting one skipped for good, or any let go to be read now.
+  scanMissSkip: (p) => faceScanner.skipMisses(ids(p?.uids)),
+  scanMissRetry: (p) => faceScanner.retryMisses(ids(p?.uids)),
+  // The quoted phrases of a search, each answered with the photos whose words hold it.
+  searchPhotoText: (p) =>
+    faceScanner.textMatches(
+      (Array.isArray(p?.phrases) ? p.phrases : [])
+        .filter((x: unknown): x is string => typeof x === "string" && x.trim() !== "")
+        .slice(0, 32)
+        .map((x: string) => x.slice(0, 200)),
+    ),
   // The whole list on a first read, after a restart or when the reader fell too far behind; else what changed since `since`.
   facePeople: async (p) => {
     const started = performance.now();

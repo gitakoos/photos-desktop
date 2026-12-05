@@ -26,7 +26,17 @@ import exifr from "exifr";
 import sharp from "sharp";
 import { deflateSync } from "node:zlib";
 
-import { applyMeta, applyStrip, applyTextMeta, canEditMeta, neededTextChange, parseMetaChange, PNG_TEXT_MAX_BYTES, readTextMeta } from "./metaEdit.ts";
+import {
+  applyMeta,
+  applyStrip,
+  applyTextMeta,
+  canEditMeta,
+  neededTextChange,
+  parseMetaChange,
+  PNG_TEXT_MAX_BYTES,
+  readTextMeta,
+  stripPlace,
+} from "./metaEdit.ts";
 import { crc32 } from "./embedDate.ts";
 import { editTiff, readTiffText } from "./metaTiff.ts";
 import { newXmpPacket, readXmpText, setXmpText, stripXmp, XMP_MAX_CHARS } from "./metaXmp.ts";
@@ -333,6 +343,23 @@ describe("JPEG strip", () => {
     expect(scanOf(out).equals(SCAN)).toBe(true);
   });
 
+  it("takes out only the place for a place edit, keeping the rest of the header", async () => {
+    const out = stripPlace(full(), false)!;
+    for (const gone of ["Lisbon", "GPSLatitude"]) expect(has(out, gone), gone).toBe(false);
+    for (const kept of ["THUMBSECRET", "MAKERNOTEDAT", "EXTENDEDXMP", "PSTH", "Place set: 47.1,19.0", "SecretMaker", "Sunset caption"]) expect(has(out, kept), kept).toBe(true);
+    expect((await exifr.parse(out, { gps: true })).latitude).toBeUndefined();
+    expect(scanOf(out).equals(SCAN)).toBe(true);
+  });
+
+  it("takes the maker note as well when a place edit takes the place away", () => {
+    expect(has(stripPlace(full(), true)!, "MAKERNOTEDAT")).toBe(false);
+  });
+
+  it("takes out the comment the place editor left, which names the old place", () => {
+    const input = jpegWith(exifSeg(cameraBlock()), segment(0xfe, Buffer.from("Place set by Photos for Proton: 47.497913,19.040236")));
+    expect(has(stripPlace(input, false)!, "47.497913")).toBe(false);
+  });
+
   it("takes out camera info and keeps the place, the date and the orientation", async () => {
     const out = applyStrip(full(), { location: false, camera: true, text: false })!;
     for (const gone of ["SecretMaker", "ModelXYZ", "SoftwareABC", "SERIAL123456", "LensModelQ", "OwnerPerson", "MAKERNOTEDAT", "XmpMaker", "Old Artist"]) expect(has(out, gone), gone).toBe(false);
@@ -422,6 +449,14 @@ describe("PNG", () => {
     for (const gone of ["ToolName", "My title", "GPSLatitude", "PngMaker", "SecretMaker", "THUMBSECRET", "SERIAL123456"]) expect(has(out, gone), gone).toBe(false);
     expect(has(out, "Creation Time")).toBe(true);
     expect((await sharp(out).metadata()).width).toBe(6);
+    expect((await exifr.parse(out, { gps: true })).latitude).toBeUndefined();
+  });
+
+  it("takes out the place of a PNG's EXIF on a strip of the location alone", async () => {
+    const input = await png([chunk("eXIf", cameraBlock())]);
+    expect((await exifr.parse(input, { gps: true })).latitude).toBeCloseTo(LAT, 4);
+    const out = applyStrip(input, { location: true, camera: false, text: false })!;
+    expect((await exifr.parse(out, { gps: true })).latitude).toBeUndefined();
   });
 
   it("answers the same bytes when a PNG has nothing to remove", async () => {

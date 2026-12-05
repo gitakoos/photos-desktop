@@ -60,6 +60,7 @@ import {
   LockIcon,
   MinimizeIcon,
   NavAlbumsIcon,
+  NavPhotosIcon,
   NavSharedIcon,
   OpenInNewIcon,
   OpenWindowIcon,
@@ -86,9 +87,11 @@ import type { LocalLabel } from "../hooks/useLocalLabels";
 import { searchOnOffer } from "../lib/driveModel";
 import { matchingLabels, sameLabel } from "../lib/labels";
 import { MyFilesPicker, type ChosenFile } from "../components/MyFilesPicker";
+import { myFilesOffered } from "../lib/myFiles";
+import type { StartPage } from "../lib/startPage";
 import { unpinAllOffline, watchOffline, type OfflineStatus } from "../lib/offline";
 import { applyTheme, PICKABLE_PALETTES, resolvedMode, type PaletteKey, type ThemeMode } from "../lib/theme";
-import { BROWSER_LANG, LANGS, useLang, useT, type Lang } from "../lib/i18n";
+import { BROWSER_LANG, LANGS, useLang, useT, useTn, type Lang } from "../lib/i18n";
 import {
   SCAN_SPEEDS,
   facesStatus,
@@ -99,8 +102,12 @@ import {
   statusLine,
   type FaceScanStatus,
   type ScanSpeed,
+  type StatusLine,
 } from "../lib/localFaces";
+import { UnreadFiles } from "../components/UnreadFiles";
 import type { AlbumLayout, AlbumPhotoOrder, AlbumSort } from "../lib/albumView";
+import type { CalendarLayout } from "../lib/calendarScroll";
+import { DEFAULT_TRASH_PREFS, type TrashPrefs } from "../lib/trashView";
 import { backdropClose } from "../lib/backdrop";
 import "../styles/Settings.css";
 
@@ -163,8 +170,18 @@ export type AppSettings = {
   /** Index the photos for the search by what they show on this computer, with the phone's model.
    *  Off until asked for: it downloads the models and reads every photo once. */
   localSearch: boolean;
-  /** Let the app read the folders of My files, to bring their photos in. Off until asked for. */
+  /** My files in the sidebar, and its photos brought into Photos from there. Off until asked for. */
   myFilesAccess: boolean;
+  /** How the My files page draws a folder. */
+  myFilesLayout: AlbumLayout;
+  /** How the Computers page draws the computers, apart from My files. */
+  computersLayout: AlbumLayout;
+  /** How the Calendar shows the months: one at a time, or all in one scroll. */
+  calendarLayout: CalendarLayout;
+  /** How the Trash page sorts, filters and draws what it holds. */
+  trashView: TrashPrefs;
+  /** The page the app opens on; My files only while it is offered. */
+  startPage: StartPage;
   /** Note the time of every photo and file step in the diagnostics, not only the slow ones. */
   diagDetailed: boolean;
   /** Read the text in a photo in the viewer, with models downloaded to this computer. */
@@ -211,6 +228,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sharedBackup: false,
   localSearch: false,
   myFilesAccess: false,
+  myFilesLayout: "grid",
+  computersLayout: "grid",
+  calendarLayout: "month",
+  trashView: DEFAULT_TRASH_PREFS,
+  startPage: "photos",
   diagDetailed: false,
   copyText: false,
   whatsNewSeen: "",
@@ -454,17 +476,22 @@ function UsageBlock({
 function StoragePane({
   explorer,
   explorerEdits,
+  explorerDeletesToTrash,
   onExplorer,
   onExplorerEdits,
+  onExplorerDeletesToTrash,
   restartNeeded,
 }: {
   explorer: boolean;
   explorerEdits: boolean;
+  explorerDeletesToTrash: boolean;
   onExplorer: (on: boolean) => void;
   onExplorerEdits: (on: boolean) => void;
+  onExplorerDeletesToTrash: (on: boolean) => void;
   restartNeeded: boolean;
 }) {
   const t = useT();
+  const tn = useTn();
   const [usage, setUsage] = useState<Usage | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -542,9 +569,7 @@ function StoragePane({
       const moved = await invoke<{ path: string; left: number }>("move_explorer_location", { path: check.path });
       const left =
         moved.left > 0
-          ? t(moved.left === 1 ? "settings.folderMovedLeft.one" : "settings.folderMovedLeft.other", {
-              count: moved.left,
-            })
+          ? tn("settings.folderMovedLeft", moved.left)
           : "";
       setPlaceNote({ bad: false, text: [t("settings.folderMoved", { path: moved.path }), left].filter(Boolean).join(" ") });
     } catch (e) {
@@ -648,6 +673,7 @@ function StoragePane({
 
   const offlineBytes = offline?.bytes ?? 0;
   const offlineCount = offline?.ready ?? 0;
+  const offlineFiles = offline?.files ?? 0;
   // A batch still saving is the one thing that moves on its own here, so it takes the
   // bar and the button's label; removing is quick enough to just say so.
   const saving = !!offline?.running && offline.total > 0;
@@ -658,12 +684,12 @@ function StoragePane({
         heading={t("settings.storageOffline")}
         size={offline === null ? null : formatBytes(offlineBytes)}
         detail={
-          offlineCount === 0
+          offlineCount === 0 && offlineFiles === 0
             ? t("settings.offlineNone")
-            : t(
-                offlineCount === 1 ? "settings.offlineCount.one" : "settings.offlineCount.other",
-                { count: offlineCount },
-              )
+            : [
+                ...(offlineCount > 0 ? [tn("settings.offlineCount", offlineCount)] : []),
+                ...(offlineFiles > 0 ? [tn("settings.offlineFiles", offlineFiles)] : []),
+              ].join(" · ")
         }
         action={
           saving
@@ -709,13 +735,32 @@ function StoragePane({
                 </span>
                 <div className="st-text">
                   <div className="st-label">{t("settings.filesDriveEdits")}</div>
-                  <div className="st-desc">{t("settings.explorerEditsDesc")}</div>
+                  <div className="st-desc">
+                    {t(explorerDeletesToTrash ? "settings.explorerEditsDesc" : "settings.explorerEditsDescKept")}
+                  </div>
                 </div>
                 <input
                   className="st-switch"
                   type="checkbox"
                   checked={explorerEdits}
                   onChange={(e) => onExplorerEdits(e.currentTarget.checked)}
+                />
+              </label>
+            )}
+            {explorer && explorerEdits && (
+              <label className="st-row">
+                <span className="st-row-ico" aria-hidden>
+                  <TrashIcon size={18} />
+                </span>
+                <div className="st-text">
+                  <div className="st-label">{t("settings.explorerDeletesToTrash")}</div>
+                  <div className="st-desc">{t("settings.explorerDeletesToTrashDesc")}</div>
+                </div>
+                <input
+                  className="st-switch"
+                  type="checkbox"
+                  checked={explorerDeletesToTrash}
+                  onChange={(e) => onExplorerDeletesToTrash(e.currentTarget.checked)}
                 />
               </label>
             )}
@@ -755,12 +800,7 @@ function StoragePane({
             detail={
               usage === null || usage.photos === 0
                 ? t("settings.downloadedNone")
-                : t(
-                    usage.photos === 1
-                      ? "settings.downloadedCount.one"
-                      : "settings.downloadedCount.other",
-                    { count: usage.photos },
-                  )
+                : tn("settings.downloadedCount", usage.photos)
             }
             action={
               busy
@@ -786,7 +826,9 @@ function StoragePane({
               <div className="st-label">{t("settings.keepOnPc")}</div>
               <div className="st-desc">
                 {explorer
-                  ? t(`settings.keepOnPcDesc.${keep?.mode ?? "off"}`)
+                  ? keep?.mode === "all" && !explorerDeletesToTrash
+                    ? t("settings.keepOnPcDescAllKept")
+                    : t(`settings.keepOnPcDesc.${keep?.mode ?? "off"}`)
                   : t("settings.autoDownloadNeedsExplorer")}
               </div>
               {explorer && keep?.mode === "all" && !explorerEdits && (
@@ -796,7 +838,7 @@ function StoragePane({
               {explorer && keep && keep.held > 0 && (
                 <>
                   <div className="st-desc">
-                    {t(keep.held === 1 ? "settings.keepHeld.one" : "settings.keepHeld.other", { count: keep.held })}
+                    {tn("settings.keepHeld", keep.held)}
                   </div>
                   <div className="st-keep-line">
                     <button className="st-row-btn" disabled={answeringHeld} onClick={() => void answerHeld(true)}>
@@ -840,10 +882,7 @@ function StoragePane({
         <Confirm
           title={t("confirm.keepAllTitle")}
           message={[
-            t(askAll.photos === 1 ? "confirm.keepAllMessage.one" : "confirm.keepAllMessage.other", {
-              count: askAll.photos,
-              size: formatBytes(askAll.bytes),
-            }),
+            tn("confirm.keepAllMessage", askAll.photos, { size: formatBytes(askAll.bytes) }),
             askAll.free !== null ? t("confirm.keepAllFree", { free: formatBytes(askAll.free) }) : "",
             t("confirm.keepAllDeletes"),
           ]
@@ -1277,6 +1316,7 @@ export function Settings({
   activity,
   onOpenActivity,
   onOpenDuplicates,
+  onOpenPhoto,
   startPage,
   onMyFilesImport,
 }: {
@@ -1297,6 +1337,8 @@ export function Settings({
   activity?: Activity | null;
   onOpenActivity?: () => void;
   onOpenDuplicates?: () => void;
+  /** Opens a photo in the viewer, among the others listed with it. */
+  onOpenPhoto?: (uid: string, uids: string[]) => void;
   /** The part to open on, for a message that leads straight to its switch. */
   startPage?: Category;
   /** Starts bringing in the photos of folders and files in My files. */
@@ -1444,6 +1486,7 @@ export function Settings({
   // its switch at the default and then flips it.
   const [showExplorer, setShowExplorer] = useState(true);
   const [explorerEdits, setExplorerEdits] = useState(true);
+  const [explorerDeletesToTrash, setExplorerDeletesToTrash] = useState(true);
   // Starting with Windows is a registry entry rather than a stored setting, for the
   // same reason: Windows has to be able to read it with nobody signed in.
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
@@ -1453,6 +1496,7 @@ export function Settings({
   useEffect(() => {
     void invoke<boolean>("show_in_explorer").then(setShowExplorer).catch(() => {});
     void invoke<boolean>("explorer_edits").then(setExplorerEdits).catch(() => {});
+    void invoke<boolean>("explorer_delete_to_trash").then(setExplorerDeletesToTrash).catch(() => {});
     void invoke<boolean>("launch_at_login").then(setLaunchAtLogin).catch(() => {});
     void invoke<boolean>("keep_running").then(setKeepRunning).catch(() => {});
   }, []);
@@ -1639,6 +1683,7 @@ export function Settings({
               <StoragePane
                 explorer={showExplorer}
                 explorerEdits={explorerEdits}
+                explorerDeletesToTrash={explorerDeletesToTrash}
                 restartNeeded={restartNeeded}
                 onExplorer={(on) => {
                   setShowExplorer(on);
@@ -1649,6 +1694,10 @@ export function Settings({
                   setExplorerEdits(on);
                   void invoke("set_explorer_edits", { enabled: on }).catch(() => {});
                 }}
+                onExplorerDeletesToTrash={(on) => {
+                  setExplorerDeletesToTrash(on);
+                  void invoke("set_explorer_delete_to_trash", { enabled: on }).catch(() => {});
+                }}
               />
             )}
 
@@ -1658,6 +1707,7 @@ export function Settings({
                 onChange={onChange}
                 faces={faces}
                 drive={drive ?? null}
+                onOpenPhoto={onOpenPhoto}
               />
             )}
 
@@ -1736,6 +1786,34 @@ export function Settings({
                     }
                   />
                 </label>
+                {myFilesOffered(settings) && (
+                  <div className="st-row">
+                    <span className="st-row-ico" aria-hidden>
+                      <NavPhotosIcon size={18} />
+                    </span>
+                    <div className="st-text">
+                      <div className="st-label">{t("settings.startPage")}</div>
+                      <div className="st-desc">{t("settings.startPageDesc")}</div>
+                    </div>
+                    <div className="st-seg" role="group" aria-label={t("settings.startPage")}>
+                      {(
+                        [
+                          ["photos", "nav.photos"],
+                          ["myfiles", "settings.myFiles"],
+                        ] as const
+                      ).map(([page, labelKey]) => (
+                        <button
+                          key={page}
+                          className={`st-seg-btn${settings.startPage === page ? " on" : ""}`}
+                          aria-pressed={settings.startPage === page}
+                          onClick={() => onChange({ ...settings, startPage: page })}
+                        >
+                          {t(labelKey)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2205,6 +2283,21 @@ export function Settings({
 }
 
 type FacesAct = (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+
+/** A status line as it reads, its numbers written the language's way. */
+function lineText(
+  line: StatusLine,
+  t: (key: string, values?: Record<string, string | number>) => string,
+  tn: (key: string, n: number, values?: Record<string, string | number>) => string,
+  lang: string,
+): string {
+  const local = (values?: Record<string, string | number>) =>
+    values
+      ? Object.fromEntries(Object.entries(values).map(([k, v]) => [k, typeof v === "number" ? v.toLocaleString(lang) : v]))
+      : undefined;
+  const main = line.count === undefined ? t(line.key, local(line.values)) : tn(line.key, line.count, local(line.values));
+  return line.more ? `${main} ${t(line.more.key, local(line.more.values))}` : main;
+}
 type DriveState = { state: "loading" | "failed" | "ready"; data: DriveCollections | null; at: number } | null;
 
 /** The top of a page under Machine learning: the way back, and the page's name. */
@@ -2312,6 +2405,7 @@ function MlPane({
   faces,
   drive,
   flat,
+  onOpenPhoto,
 }: {
   settings: AppSettings;
   onChange: (next: AppSettings) => void;
@@ -2319,10 +2413,18 @@ function MlPane({
   drive: DriveState;
   /** Every setting on one page, for a search to pick from. */
   flat?: boolean;
+  onOpenPhoto?: (uid: string, uids: string[]) => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const { lang } = useLang();
-  const [page, setPage] = useState<"main" | "faces" | "search">("main");
+  const [page, setPage] = useState<"main" | "faces" | "search" | "unread">("main");
+  const [unreadFrom, setUnreadFrom] = useState<"faces" | "search">("faces");
+  const backFromUnread = useCallback(() => setPage(unreadFrom), [unreadFrom]);
+  const openUnread = (from: "faces" | "search") => () => {
+    setUnreadFrom(from);
+    setPage("unread");
+  };
   const scan = faces?.status ?? null;
 
   if (flat) {
@@ -2341,7 +2443,15 @@ function MlPane({
     return (
       <>
         <SubPageHead title={t("settings.faceRecognition")} onBack={() => setPage("main")} />
-        <FacesPane settings={settings} onChange={onChange} faces={faces} />
+        <FacesPane settings={settings} onChange={onChange} faces={faces} onOpenUnread={openUnread("faces")} />
+      </>
+    );
+  }
+  if (page === "unread") {
+    return (
+      <>
+        <SubPageHead title={t("scanMisses.title")} onBack={backFromUnread} />
+        <UnreadFiles onOpenPhoto={onOpenPhoto} onEmpty={backFromUnread} />
       </>
     );
   }
@@ -2349,21 +2459,29 @@ function MlPane({
     return (
       <>
         <SubPageHead title={t("settings.semantic")} onBack={() => setPage("main")} />
-        <SearchPane settings={settings} onChange={onChange} drive={drive} scan={scan} act={faces?.act} />
+        <SearchPane
+          settings={settings}
+          onChange={onChange}
+          drive={drive}
+          scan={scan}
+          act={faces?.act}
+          onOpenUnread={openUnread("search")}
+        />
       </>
     );
   }
 
   const facesScan = settings.localFaces ? facesStatus(scan) : null;
   const facesLeft = !!facesScan && facesScan.done < facesScan.total;
+  const doneLine = facesScan?.state === "done" ? statusLine(facesScan) : null;
   const facesDesc = !settings.localFaces
     ? t(isMac ? "settings.faceRecognitionShortMac" : "settings.faceRecognitionShort")
     : facesScan?.state === "paused" && facesLeft
       ? t("settings.mlPaused")
       : scanBusy(facesScan)
         ? t("settings.mlScanning")
-        : facesScan?.state === "done"
-          ? t("faces.state.done", { total: facesScan.total.toLocaleString(lang), faces: facesScan.faces.toLocaleString(lang) })
+        : doneLine
+          ? lineText(doneLine, t, tn, lang)
           : t(isMac ? "settings.faceRecognitionShortMac" : "settings.faceRecognitionShort");
 
   const index = settings.localSearch ? (scan?.search ?? null) : null;
@@ -2374,7 +2492,7 @@ function MlPane({
       ? t("settings.mlPaused")
       : searchIndexing(scan)
         ? t("settings.mlScanning")
-        : t(isMac ? "settings.localSearchCountMac" : "settings.localSearchCount", { count: index.indexed.toLocaleString(lang) });
+        : tn(isMac ? "settings.localSearchCountMac" : "settings.localSearchCount", index.indexed, { count: index.indexed.toLocaleString(lang) });
 
   return (
     <>
@@ -2405,12 +2523,16 @@ function FacesPane({
   settings,
   onChange,
   faces,
+  onOpenUnread,
 }: {
   settings: AppSettings;
   onChange: (next: AppSettings) => void;
   faces?: { status: FaceScanStatus | null; act: FacesAct };
+  /** Opens the list of the files the scan could not read; without it the row is not offered. */
+  onOpenUnread?: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const { lang } = useLang();
   const [confirmClear, setConfirmClear] = useState(false);
   // Only the faces' own work: a pass that only builds the search index is the search page's.
@@ -2418,11 +2540,7 @@ function FacesPane({
   const left = !!status && status.done < status.total;
   const paused = status?.state === "paused" && left;
   const line = status?.state === "paused" && !left ? null : statusLine(status);
-  const values = line?.values
-    ? Object.fromEntries(
-        Object.entries(line.values).map(([k, v]) => [k, typeof v === "number" ? v.toLocaleString(lang) : v]),
-      )
-    : undefined;
+  const unread = status?.misses ? status.misses.waiting + status.misses.skipped : 0;
   // A bar only while a long look through the library runs, never one that stands still.
   const progress =
     status?.state === "models" && status.download
@@ -2448,7 +2566,7 @@ function FacesPane({
             <div className="st-desc">
               {t(source === "pc" ? (isMac ? "settings.facesIntroMac" : "settings.facesIntro") : isMac ? "settings.peopleOffDescMac" : "settings.peopleOffDesc")}
             </div>
-            {line && <div className="st-desc st-status">{t(line.key, values)}</div>}
+            {line && <div className="st-desc st-status">{lineText(line, t, tn, lang)}</div>}
             {status?.accel && scanBusy(status) && (
               <div className="st-desc">{t(status.accel === "gpu" ? "faces.accel.gpu" : "faces.accel.cpu")}</div>
             )}
@@ -2467,6 +2585,14 @@ function FacesPane({
           />
         </div>
         {(scanBusy(status) || paused) && <PauseRow paused={paused} act={faces?.act} />}
+        {settings.localFaces && onOpenUnread && unread > 0 && (
+          <NavRow
+            icon={<ImageIcon size={18} />}
+            label={t("scanMisses.title")}
+            desc={tn("scanMisses.fileCount", unread, { count: unread.toLocaleString(lang) })}
+            onOpen={onOpenUnread}
+          />
+        )}
         {settings.localFaces && <ScanSpeedRow settings={settings} onChange={onChange} status={faces?.status ?? null} />}
         {settings.localFaces && (
           <label className="st-row">
@@ -2686,6 +2812,7 @@ function SearchPane({
   drive,
   scan,
   act,
+  onOpenUnread,
 }: {
   settings: AppSettings;
   onChange: (next: AppSettings) => void;
@@ -2693,8 +2820,11 @@ function SearchPane({
   /** The scan on this computer, for how far its own search index has got. */
   scan: FaceScanStatus | null;
   act?: FacesAct;
+  /** Opens the list of the files the scan could not read; without it the row is not offered. */
+  onOpenUnread?: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const { lang } = useLang();
   const [model, setModel] = useState<ModelStatus | null>(null);
 
@@ -2760,7 +2890,7 @@ function SearchPane({
       searchLine = t("settings.semanticFailed");
     } else if (model?.state === "ready" && data) {
       searchLine = data.searchPhotos
-        ? t("settings.semanticReady", { count: data.searchPhotos.toLocaleString(lang) })
+        ? tn("settings.semanticReady", data.searchPhotos, { count: data.searchPhotos.toLocaleString(lang) })
         : data.searchOtherModel
           ? t("settings.semanticOtherModel")
           : t(isMac ? "settings.semanticNoIndexMac" : "settings.semanticNoIndex");
@@ -2772,6 +2902,16 @@ function SearchPane({
   const indexLeft = !!index && read < index.total;
   const paused = scan?.state === "paused" && indexLeft;
   const indexing = searchIndexing(scan);
+  const unread = scan?.misses ? scan.misses.waiting + scan.misses.skipped : 0;
+  const waiting = scan?.state === "done" ? (scan.misses?.waiting ?? 0) : 0;
+  const indexLine = () => {
+    if (!index) return null;
+    if (!indexLeft)
+      return tn(isMac ? "settings.localSearchCountMac" : "settings.localSearchCount", index.indexed, { count: index.indexed.toLocaleString(lang) });
+    const values = { done: read.toLocaleString(lang), total: index.total.toLocaleString(lang) };
+    if (waiting > 0) return tn("faces.state.doneWaiting", waiting, { ...values, waiting: waiting.toLocaleString(lang) });
+    return tn(isMac ? "settings.localSearchProgressMac" : "settings.localSearchProgress", index.total, values);
+  };
 
   return (
     <>
@@ -2787,9 +2927,7 @@ function SearchPane({
             </div>
             {index && (
               <div className="st-desc st-status">
-                {indexLeft
-                  ? t(isMac ? "settings.localSearchProgressMac" : "settings.localSearchProgress", { done: read.toLocaleString(lang), total: index.total.toLocaleString(lang) })
-                  : t(isMac ? "settings.localSearchCountMac" : "settings.localSearchCount", { count: index.indexed.toLocaleString(lang) })}
+                {indexLine()}
               </div>
             )}
             {indexing && index && index.total >= BAR_FROM && (
@@ -2826,6 +2964,14 @@ function SearchPane({
           />
         </div>
         {(indexing || paused) && <PauseRow paused={paused} act={act} />}
+        {searchSource === "pc" && onOpenUnread && unread > 0 && (
+          <NavRow
+            icon={<ImageIcon size={18} />}
+            label={t("scanMisses.title")}
+            desc={tn("scanMisses.fileCount", unread, { count: unread.toLocaleString(lang) })}
+            onOpen={onOpenUnread}
+          />
+        )}
         {searchSource === "pc" && (
           <ScanSpeedRow settings={settings} onChange={onChange} status={scan} repeat={settings.localFaces} />
         )}
@@ -3365,6 +3511,7 @@ function LabelsPane({
   labels?: { labels: LocalLabel[]; loaded: boolean; act: (method: string, params?: Record<string, unknown>) => Promise<unknown> };
 }) {
   const t = useT();
+  const tn = useTn();
   const [query, setQuery] = useState("");
   const [renaming, setRenaming] = useState<{ from: string; to: string } | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -3452,9 +3599,7 @@ function LabelsPane({
                   <LabelIcon size={16} />
                   <span className="st-label-name">{label.name}</span>
                   <span className="st-label-count">
-                    {t(label.keys.length === 1 ? "common.photoCount.one" : "common.photoCount.other", {
-                      count: label.keys.length,
-                    })}
+                    {tn("common.photoCount", label.keys.length)}
                   </span>
                   <button
                     className="st-label-act"
@@ -3534,7 +3679,7 @@ function MyFilesPane({
           />
         </label>
         {settings.myFilesAccess && (
-          <div className="st-row off">
+          <div className="st-row">
             <span className="st-row-ico" aria-hidden>
               <CloudUploadIcon size={18} />
             </span>

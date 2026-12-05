@@ -78,6 +78,7 @@ import {
   type TextItem,
 } from "../lib/editorOverlay";
 import { isCancelled, untilNameFree, type EditorSource } from "../lib/localFile";
+import { savedMessage, type EditDone, type SaveMode, type SaveOutcome } from "../lib/editSave";
 import { FACE_INPUT, FACE_PAD_GREY, NO_FACES, coversFromHits, letterbox, type FaceStyle } from "../lib/editorFaces";
 import { rpc } from "../lib/rpc";
 import {
@@ -116,7 +117,6 @@ import {
   BrightnessIcon,
   BrushIcon,
   CheckIcon,
-  CloudUploadIcon,
   ContentCopyIcon,
   ContrastIcon,
   CropRotateIcon,
@@ -154,7 +154,7 @@ import {
   VignetteIcon,
   WaterDropIcon,
 } from "./icons";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import "../styles/Editor.css";
 
 type Props = {
@@ -163,17 +163,15 @@ type Props = {
   /** Loads the pixels and metadata to edit (a local file, or a cloud photo). */
   loadSource: () => Promise<EditorSource>;
   /**
-   * Persists the edited image (base64, encoded as `options` say), carrying the source's
-   * metadata onto the copy. Returns a value handed straight to `onSaved`: the new local
-   * path, or in the cloud the uid of the copy's new node, which the caller reloads for.
+   * Persists the edited image (base64, encoded as `options` say) as `mode` asks, carrying the
+   * source's metadata over. Its `result` is handed straight to `onSaved`: the new local path,
+   * or in the cloud the uid of the new node, which the caller reloads for.
    */
-  saveEdit: (imageBase64: string, source: EditorSource, options: SaveOptions) => Promise<string | null>;
-  /** Where the copy lands, for the save panel's wording. */
-  saveTo: "drive" | "computer";
-  /** The copy's place is picked in the save dialog, not next to the original. */
-  copyPicksPlace?: boolean;
+  saveEdit: (imageBase64: string, source: EditorSource, options: SaveOptions, mode: SaveMode) => Promise<EditDone>;
+  /** The save panel's choices; a loaded source with `replaceable: false` takes Replace the original away. */
+  choices: SaveMode[];
   /**
-   * The formats a copy may take. A Drive copy stays a JPEG, as on Android, so only its size
+   * The formats the edit may take. A Drive edit stays a JPEG, as on Android, so only its size
    * and quality are offered.
    */
   saveFormats?: SaveFormat[];
@@ -181,8 +179,8 @@ type Props = {
   defaultFormat?: SaveFormat;
   /** Close without saving. */
   onClose: () => void;
-  /** A copy was written; the caller retargets (local) or reloads (cloud). */
-  onSaved: (result: string | null) => void;
+  /** The edit was saved; the caller retargets (local) or reloads (cloud), and says what `outcome` warns of. */
+  onSaved: (result: string | null, outcome: SaveOutcome) => void;
 };
 
 /** The tabs of the bottom bar, in the Android editor's order. */
@@ -372,14 +370,14 @@ export function PhotoEditor({
   sourceKey,
   loadSource,
   saveEdit,
-  saveTo,
-  copyPicksPlace,
+  choices,
   saveFormats = ["jpeg"],
   defaultFormat = "jpeg",
   onClose,
   onSaved,
 }: Props) {
   const t = useT();
+  const tn = useTn();
 
   const initialRef = useRef<EditState>(freshState());
   const [hist, setHist] = useState<History>(() => ({
@@ -418,9 +416,10 @@ export function PhotoEditor({
   const imgRef = useRef<HTMLImageElement | null>(null);
 
   const [busy, setBusy] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<SaveOutcome | null>(null);
+  const [savingAs, setSavingAs] = useState<SaveMode>("copy");
   const [saveErr, setSaveErr] = useState("");
-  // The save panel, in the side panel's place, and how the copy is to be written.
+  // The save panel, in the side panel's place, and how the edit is to be written.
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveOpts, setSaveOpts] = useState<SaveOptions>(() => ({
     ...DEFAULT_SAVE,
@@ -1495,20 +1494,21 @@ export function PhotoEditor({
     setSaveOpen((o) => !o);
   }
 
-  async function save() {
+  async function save(mode: SaveMode) {
     if (busy || !ready || faceBusy || !imgRef.current || !source) return;
     setBusy(true);
+    setSavingAs(mode);
     setSaveErr("");
     try {
       const base64 = await encodeFull(imgRef.current, srcW, srcH, present, saveOpts);
-      const result = await untilNameFree(
-        () => saveEdit(base64, source, saveOpts),
+      const done = await untilNameFree(
+        () => saveEdit(base64, source, saveOpts, mode),
         () => setSaveErr(t("editor.nameTakenLinux")),
       );
       setSaveErr("");
-      setSaved(true);
+      setSaved(done.outcome);
       // A beat of confirmation before the caller retargets or reloads, which unmounts this.
-      savedTimer.current = window.setTimeout(() => onSaved(result), 850);
+      savedTimer.current = window.setTimeout(() => onSaved(done.result, done.outcome), 850);
     } catch (e) {
       // A dismissed save dialog writes nothing and loses nothing: the edit stays open.
       if (!isCancelled(e)) setSaveErr(t("editor.saveFailed"));
@@ -1539,11 +1539,11 @@ export function PhotoEditor({
         else requestCancel();
       } else if (e.key === "Enter" && saveOpen) {
         e.preventDefault();
-        void save();
+        if (offered[0]) void save(offered[0]);
       } else if (meta && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (saveOpen) void save();
-        else openSave();
+        if (saveOpen && offered[0]) void save(offered[0]);
+        else if (!saveOpen) openSave();
       } else if (meta && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) redo();
@@ -1562,21 +1562,19 @@ export function PhotoEditor({
   const banner = saveErr ? (
     <div className="ed-banner error">{saveErr}</div>
   ) : saved ? (
-    <div className="ed-banner ok">{t("editor.saved")}</div>
+    <div className={`ed-banner ${savedMessage(saved).warn ? "error" : "ok"}`}>{t(savedMessage(saved).key)}</div>
   ) : loadErr ? (
     <div className="ed-banner error">{loadErr}</div>
   ) : null;
 
   const lossy = saveOpts.format !== "png";
+  const offered = choices.filter((mode) => mode !== "replace" || source?.replaceable !== false);
   const savePanel = (
     <aside className="ed-side" aria-label={t("editor.saveSheet.title")}>
       <div className="ed-side-head">
         <span className="ed-side-title">{t("editor.saveSheet.title")}</span>
       </div>
       <div className="ed-side-body">
-        <p className="ed-side-desc">
-          {t(saveTo === "drive" ? "editor.saveSheet.drive" : "editor.saveSheet.computer")}
-        </p>
         {saveFormats.length > 1 && (
           <SideSection title={t("editor.saveSheet.format")}>
             <div className="ed-chips">
@@ -1619,33 +1617,9 @@ export function PhotoEditor({
             />
           </SideSection>
         )}
-        <button className="ed-save-option" onClick={() => void save()} disabled={busy || !ready || faceBusy}>
-          <span className="ed-save-option-icon">
-            {busy && !saved ? (
-              <span className="ed-spin">
-                <SpinnerIcon size={18} />
-              </span>
-            ) : saveTo === "drive" ? (
-              <CloudUploadIcon size={20} />
-            ) : (
-              <ContentCopyIcon size={20} />
-            )}
-          </span>
-          <span className="ed-save-option-text">
-            <span className="ed-save-option-title">
-              {t(saveTo === "drive" ? "editor.saveSheet.copyDrive" : "editor.saveSheet.copyComputer")}
-            </span>
-            <span className="ed-save-option-sub">
-              {t(
-                saveTo === "drive"
-                  ? "editor.saveSheet.copyDriveSub"
-                  : copyPicksPlace
-                    ? "editor.saveSheet.copyComputerPickSubLinux"
-                    : "editor.saveSheet.copyComputerSub",
-              )}
-            </span>
-          </span>
-        </button>
+        {offered.map((mode) => (
+          <SaveChoiceButton key={mode} mode={mode} busy={busy && !saved && savingAs === mode} disabled={busy || !ready || faceBusy} onClick={() => void save(mode)} />
+        ))}
         <button className="ed-side-btn wide" onClick={() => setSaveOpen(false)} disabled={busy}>
           <span>{t("common.cancel")}</span>
         </button>
@@ -1800,7 +1774,7 @@ export function PhotoEditor({
                       className={textPick === "color" ? "sel" : ""}
                       onClick={() => setTextPick("color")}
                     >
-                      <TextIcon size={15} />
+                      <TextIcon size={15} filled />
                       <span>{t("editor.text.color")}</span>
                     </button>
                     <button
@@ -1894,9 +1868,7 @@ export function PhotoEditor({
                     : faceRun.kind === "failed"
                       ? t("editor.faces.failed")
                       : present.faces.covers.length > 0
-                        ? t(present.faces.covers.length === 1 ? "editor.faces.count.one" : "editor.faces.count.other", {
-                            count: present.faces.covers.length,
-                          })
+                        ? tn("editor.faces.count", present.faces.covers.length)
                         : faceRun.kind === "done"
                           ? t("editor.faces.none")
                           : ""}
@@ -2275,7 +2247,7 @@ export function PhotoEditor({
           <DrawIcon size={22} />
         </PillButton>
         <PillButton short={t("editor.short.text")} label={t("editor.tool.text")} active={markTool === "text"} onClick={() => pickMarkTool("text")}>
-          <TextIcon size={22} />
+          <TextIcon size={22} filled />
         </PillButton>
         <PillButton
           short={t("editor.short.redact")} label={t("editor.tool.redact")}
@@ -2538,6 +2510,31 @@ export function SideSection({
       </div>
       {children}
     </section>
+  );
+}
+
+const SAVE_LABEL: Record<SaveMode, string> = { copy: "editor.saveSheet.copy", replace: "editor.saveSheet.replace" };
+
+/** One of the save panel's two choices, with the spinner while the save runs. */
+export function SaveChoiceButton({ mode, busy, disabled, title, onClick }: { mode: SaveMode; busy: boolean; disabled: boolean; title?: string; onClick: () => void }) {
+  const t = useT();
+  return (
+    <button className="ed-save-option" onClick={onClick} disabled={disabled} title={title}>
+      <span className="ed-save-option-icon">
+        {busy ? (
+          <span className="ed-spin">
+            <SpinnerIcon size={18} />
+          </span>
+        ) : mode === "replace" ? (
+          <SwapHorizIcon size={20} />
+        ) : (
+          <ContentCopyIcon size={20} />
+        )}
+      </span>
+      <span className="ed-save-option-text">
+        <span className="ed-save-option-title">{t(SAVE_LABEL[mode])}</span>
+      </span>
+    </button>
   );
 }
 

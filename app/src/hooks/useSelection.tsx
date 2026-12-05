@@ -55,8 +55,13 @@ import {
   VisibilityOffIcon,
 } from "../components/icons";
 import { createPortal } from "react-dom";
+import { actedOnSelection, isMenuKey, menuPoint } from "../lib/contextTarget";
 import { ContextMenu, type MenuAction } from "../components/ContextMenu";
-import { useT } from "../lib/i18n";
+import { useActionFit } from "./useActionFit";
+import { inBarOrder, type SelectionBarKey } from "../lib/selectionBarOrder";
+import { useT, useTn } from "../lib/i18n";
+import { joinPhotoVideoCounts } from "../lib/format";
+import { clampRect, selectionKeyAction, takesTyping, type Box } from "../lib/selectionInput";
 
 export type MarqueeRect = { x1: number; y1: number; x2: number; y2: number };
 
@@ -65,6 +70,8 @@ const DRAG_THRESHOLD_PX = 5;
 /** Any open dialog or panel, which owns the keyboard while it is up. */
 const DIALOG_SELECTOR =
   ".cf-backdrop, .up-page, .st-backdrop, .lbx, .ap-veil";
+/** Everything over a grid that answers the selection keys itself: dialogs, menus, viewers, pages. */
+const KEY_OWNER_SELECTOR = `${DIALOG_SELECTOR}, .cm, .st-page`;
 
 /** Auto-scroll speed, in px per frame, from the moment the pointer clears the edge
  *  to the point where pulling further adds nothing. */
@@ -93,6 +100,23 @@ function scrollerOf(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
+/** The visible box the band is drawn in: the nearest scroll area, scrollbar left out, whether or not it scrolls yet. */
+function clipOf(el: HTMLElement | null): Box | null {
+  let clip: HTMLElement | null = el;
+  for (let n: HTMLElement | null = el; n; n = n.parentElement) {
+    const oy = getComputedStyle(n).overflowY;
+    if (oy === "auto" || oy === "scroll") {
+      clip = n;
+      break;
+    }
+  }
+  if (!clip) return null;
+  const r = clip.getBoundingClientRect();
+  const x1 = r.left + clip.clientLeft;
+  const y1 = r.top + clip.clientTop;
+  return { x1, y1, x2: x1 + clip.clientWidth, y2: y1 + clip.clientHeight };
+}
+
 type Drag = {
   /** The press point, in client space. Only the threshold and the band's x use it. */
   x: number;
@@ -106,6 +130,8 @@ type Drag = {
   active: boolean;
   base: Set<string>;
   scroller: HTMLElement | null;
+  /** Where the band may be drawn; the selection itself still reaches past it while the view auto-scrolls. */
+  clip: Box | null;
   /**
    * Every cell's box, measured once when the band starts and pinned to the
    * content the same way `contentY` is. Measuring them per frame instead meant a
@@ -136,9 +162,16 @@ type Drag = {
  *
  * Shared by every grid in the app: Photos, Albums, Shared.
  */
-export function useSelection(containerRef: RefObject<HTMLElement | null>, escEnabled = true) {
+export function useSelection(
+  containerRef: RefObject<HTMLElement | null>,
+  keysEnabled = true,
+  onTrash?: () => void,
+  /** The menu key or Shift+F10 over a selection: its first photo on screen, and where its menu opens. */
+  onMenuKey?: (uid: string, at: { x: number; y: number }) => void,
+) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [marquee, setMarquee] = useState<MarqueeRect | null>(null);
+  const pressedEmptyRef = useRef(false);
   const dragRef = useRef<Drag | null>(null);
   const draggedRef = useRef(false);
   /** The last pointer position, so a frame with a still pointer can re-test the band. */
@@ -154,7 +187,10 @@ export function useSelection(containerRef: RefObject<HTMLElement | null>, escEna
   /** The photo a Shift+click range starts from: the last one picked. */
   const anchorRef = useRef<string | null>(null);
 
-  const clear = useCallback(() => setSelected(new Set()), []);
+  const clear = useCallback(() => {
+    anchorRef.current = null;
+    setSelected(new Set());
+  }, []);
 
   const toggle = useCallback((uid: string, e?: { shiftKey?: boolean }) => {
     const list = order.current;
@@ -178,32 +214,55 @@ export function useSelection(containerRef: RefObject<HTMLElement | null>, escEna
     });
   }, []);
 
-  // Ctrl+A selects every photo in the view, unless a field or a dialog has the keyboard.
-  useEffect(() => {
-    if (!escEnabled) return;
-    function onKey(e: KeyboardEvent) {
-      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "a" || e.altKey) return;
-      if (order.current.length === 0) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest("input, textarea, [contenteditable=true]")) return;
-      if (document.querySelector(DIALOG_SELECTOR)) return;
-      e.preventDefault();
-      setSelected(new Set(order.current));
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [escEnabled]);
+  const selectedCount = useRef(0);
+  selectedCount.current = selected.size;
+  const trashRef = useRef(onTrash);
+  trashRef.current = onTrash;
+  const menuKeyRef = useRef(onMenuKey);
+  menuKeyRef.current = onMenuKey;
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  /** After an action: the selection goes only if the action worked on it. */
+  const settleAfter = useCallback(
+    (uids: readonly string[]) => {
+      if (actedOnSelection(selectedRef.current, uids)) clear();
+    },
+    [clear],
+  );
 
-  // Escape abandons the selection. Disable this while a lightbox or dialog owns
-  // the key, so it does not fire twice.
+  // Escape lets the selection go, Ctrl+A selects the whole view and Delete trashes, wherever the
+  // focus sits short of a text field. Caught on the way down, so no element on the way can keep it.
   useEffect(() => {
-    if (!escEnabled || selected.size === 0) return;
+    if (!keysEnabled) return;
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") clear();
+      if (isMenuKey(e) && menuKeyRef.current && selectedRef.current.size > 0) {
+        if (takesTyping(document.activeElement as HTMLElement | null) || document.querySelector(KEY_OWNER_SELECTOR)) return;
+        const uid = order.current.find((u) => selectedRef.current.has(u)) ?? [...selectedRef.current][0];
+        const cell = containerRef.current?.querySelector(`[data-uid="${CSS.escape(uid)}"]`);
+        const box = cell?.getBoundingClientRect() ?? containerRef.current?.getBoundingClientRect();
+        e.preventDefault();
+        menuKeyRef.current(uid, menuPoint({ clientX: 0, clientY: 0, button: 0, ctrlKey: false }, box));
+        return;
+      }
+      const action = selectionKeyAction(
+        { key: e.key, ctrl: e.ctrlKey || e.metaKey, alt: e.altKey, shift: e.shiftKey },
+        {
+          typing: takesTyping(document.activeElement as HTMLElement | null),
+          blocked: !!document.querySelector(KEY_OWNER_SELECTOR),
+          selected: selectedCount.current,
+          selectable: order.current.length,
+          canTrash: !!trashRef.current,
+        },
+      );
+      if (!action) return;
+      e.preventDefault();
+      if (action === "clear") clear();
+      else if (action === "selectAll") setSelected(new Set(order.current));
+      else trashRef.current?.();
     }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [escEnabled, selected.size, clear]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [keysEnabled, clear, containerRef]);
 
   /** Redraw the band and re-flip what it covers. Runs on a move and on every
    *  auto-scrolled frame, because scrolling moves the photos under a still pointer. */
@@ -220,7 +279,7 @@ export function useSelection(containerRef: RefObject<HTMLElement | null>, escEna
       x2: Math.max(drag.x, p.x),
       y2: Math.max(anchorY, p.y),
     };
-    setMarquee(rect);
+    setMarquee(drag.clip ? clampRect(rect, drag.clip) : rect);
 
     // Measured on the first frame of the band rather than at the press, so a
     // press that turns out to be a plain click pays nothing. The timeline builds only the
@@ -270,11 +329,13 @@ export function useSelection(containerRef: RefObject<HTMLElement | null>, escEna
       active: false,
       base: new Set(selected),
       scroller,
+      clip: clipOf(containerRef.current),
       cells: null,
       seen: 0,
     };
     pointerRef.current = { x: e.clientX, y: e.clientY };
     draggedRef.current = false;
+    pressedEmptyRef.current = pressedEmpty(e.target);
     setDragging(true);
   }
 
@@ -326,6 +387,8 @@ export function useSelection(containerRef: RefObject<HTMLElement | null>, escEna
     }
 
     function onUp() {
+      if (!draggedRef.current && pressedEmptyRef.current) clear();
+      pressedEmptyRef.current = false;
       dragRef.current = null;
       pointerRef.current = null;
       setMarquee(null);
@@ -347,9 +410,10 @@ export function useSelection(containerRef: RefObject<HTMLElement | null>, escEna
         rafRef.current = null;
       }
     };
-  }, [dragging, applyDrag]);
+  }, [dragging, applyDrag, clear]);
 
   return {
+    settleAfter,
     selected,
     setSelected,
     toggle,
@@ -388,7 +452,7 @@ export function Marquee({ rect }: { rect: MarqueeRect | null }) {
  * the selection stays live throughout, because backing out is never the wrong answer.
  */
 /** One action on the bar, in the one shape the row, the menu and the measuring share. */
-type BarAction = {
+export type BarAction = {
   key: string;
   labelKey: string;
   icon: ReactNode;
@@ -396,13 +460,10 @@ type BarAction = {
   tone?: "primary" | "danger";
   /** Sits past a divider, apart from everything that can be taken back. */
   apart?: boolean;
+  disabled?: boolean;
+  /** Why it is disabled for now, shown in place of its name when the pointer rests on it. */
+  reason?: string;
 };
-
-/**
- * How much of the bar is on the row: labels and all, icons only, and how many of the
- * actions made it before the rest went behind the overflow button.
- */
-type Fit = { tier: "full" | "icons"; shown: number };
 
 export function SelectionBar({
   count,
@@ -430,8 +491,11 @@ export function SelectionBar({
   onHide,
   onUnhide,
   countKey = "common.photoCount",
+  videoCount = 0,
 }: {
   count: number;
+  /** How many of the counted items are videos, so the count reads "9 photos, 1 video". */
+  videoCount?: number;
   /** True while one of the actions below is still working. */
   busy?: boolean;
   onCancel: () => void;
@@ -474,22 +538,13 @@ export function SelectionBar({
   onHide?: () => void;
   onUnhide?: () => void;
 }) {
-  const t = useT();
-  const barRef = useRef<HTMLDivElement>(null);
-  const moreRef = useRef<HTMLButtonElement>(null);
-  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
-  // The selection takes over the page's own head: its title becomes "Selected" and the
-  // count, and the actions stand where the sort and filter controls were.
-  const [host, setHost] = useState<HTMLElement | null>(() => document.querySelector<HTMLElement>(".g-topbar"));
-  useLayoutEffect(() => {
-    if (count > 0 && (!host || !host.isConnected)) setHost(document.querySelector<HTMLElement>(".g-topbar"));
-  }, [count, host]);
+  const tn = useTn();
 
   const actions = useMemo(() => {
-    const list: BarAction[] = [];
+    const list: (BarAction & { key: SelectionBarKey })[] = [];
     const add = (
       on: (() => void) | undefined,
-      key: string,
+      key: SelectionBarKey,
       icon: ReactNode,
       tone?: BarAction["tone"],
       apart?: boolean,
@@ -497,6 +552,7 @@ export function SelectionBar({
       if (on) list.push({ key, labelKey: `selection.${key}`, icon, onSelect: on, tone, apart });
     };
     add(onRestore, "restore", <RefreshIcon size={18} />, "primary");
+    add(onUnhide, "unhide", <VisibilityIcon size={18} />, "primary");
     add(onAddToAlbum, "addToAlbum", <LibraryAddIcon size={18} />);
     add(onLabels, "labels", <LabelIcon size={18} />);
     add(onEditDate, "editDate", <CalendarIcon size={18} />);
@@ -513,11 +569,10 @@ export function SelectionBar({
     add(onRemoveFromPerson, "removeFromPerson", <PersonRemoveIcon size={18} />);
     add(onMergePeople, "mergePeople", <CallMergeIcon size={18} />, "primary");
     add(onRejectPeople, "notPerson", <PersonRemoveIcon size={18} />, "danger");
-    add(onUnhide, "unhide", <VisibilityIcon size={18} />, "primary");
     add(onHide, "hide", <VisibilityOffIcon size={18} />);
     add(onTrash, "trash", <TrashIcon size={18} />, "danger");
     add(onDeleteForever, "deleteForever", <DeleteForeverIcon size={18} />, "danger", true);
-    return list;
+    return inBarOrder(list);
   }, [
     onRestore,
     onAddToAlbum,
@@ -542,40 +597,54 @@ export function SelectionBar({
     onDeleteForever,
   ]);
 
-  const [fit, setFit] = useState<Fit>({ tier: "full", shown: actions.length });
+  if (count === 0) return null;
+
+  const sub =
+    countKey === "common.photoCount"
+      ? joinPhotoVideoCounts(count - videoCount, videoCount, tn("common.photoCount", count - videoCount), tn("common.videoCount", videoCount))
+      : tn(countKey, count);
+  return <SelectionHead sub={sub} actions={actions} busy={busy} onCancel={onCancel} />;
+}
+
+/**
+ * "Selected", the count, and the actions that fit: labels first, then glyphs only, then
+ * one action at a time into the overflow menu, measured again on every resize. Without
+ * `inline` it takes over the page's `.g-topbar`, or floats at the bottom when there is none.
+ */
+export function SelectionHead({
+  sub,
+  actions,
+  busy,
+  onCancel,
+  inline,
+}: {
+  sub: ReactNode;
+  actions: BarAction[];
+  busy?: boolean;
+  onCancel: () => void;
+  inline?: boolean;
+}) {
+  const t = useT();
+  const barRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+  // The selection takes over the page's own head: its title becomes "Selected" and the
+  // count, and the actions stand where the sort and filter controls were.
+  const [host, setHost] = useState<HTMLElement | null>(() => (inline ? null : document.querySelector<HTMLElement>(".g-topbar")));
+  useLayoutEffect(() => {
+    if (!inline && (!host || !host.isConnected)) setHost(document.querySelector<HTMLElement>(".g-topbar"));
+  }, [inline, host]);
 
   // Which actions are on offer, not just how many: keeping a selection offline and
   // taking it back swap for each other at equal length, and their labels are not the
-  // same width. `t` changes only with the language, and a language change is exactly
-  // when every label on the row is a different size.
+  // same width. `t` changes only with the language, when every label is a different size.
   const offered = actions.map((a) => a.key).join(",");
-
-  // Start over whenever what has to fit, or the room it has to fit in, changes.
-  // Stepping down is one-way, so without a reset the bar could only ever shrink,
-  // and a window pulled wide again would keep the narrow layout it settled on.
+  const fit = useActionFit(barRef, offered, actions.length, { resetOn: [t], measureOn: [sub, busy] });
+  // A focused button that turns disabled takes no more keys, so the focus leaves it rather than strand Escape.
   useEffect(() => {
-    const reset = () => setFit({ tier: "full", shown: actions.length });
-    reset();
-    window.addEventListener("resize", reset);
-    return () => window.removeEventListener("resize", reset);
-    // `offered` stands in for `actions`, which is a fresh array on every render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [offered, t]);
-
-  // Measured rather than guessed from a breakpoint: the same seven actions are far
-  // wider in German than in English, and a threshold picked for one would cut the
-  // other short. Each pass drops one step and re-measures, so it settles on the most
-  // it can actually show. Strictly downward and bounded, so it always terminates.
-  useLayoutEffect(() => {
-    const el = barRef.current;
-    if (!el) return;
-    if (el.scrollWidth <= el.clientWidth + 1) return;
-    if (fit.tier === "full") setFit({ tier: "icons", shown: actions.length });
-    else if (fit.shown > 1) setFit({ tier: "icons", shown: fit.shown - 1 });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fit, offered, count, busy]);
-
-  if (count === 0) return null;
+    const focused = document.activeElement as HTMLElement | null;
+    if (busy && focused && barRef.current?.contains(focused)) focused.blur();
+  }, [busy]);
 
   const shown = actions.slice(0, fit.shown);
   const hidden = actions.slice(fit.shown);
@@ -584,19 +653,18 @@ export function SelectionBar({
     label: t(a.labelKey),
     icon: a.icon,
     danger: a.tone === "danger",
-    disabled: busy,
+    disabled: busy || a.disabled,
+    reason: a.reason,
     onSelect: a.onSelect,
   }));
 
   const head = (
-    <div className={`g-selhead${host ? "" : " floating"}`}>
+    <div className={`g-selhead${host || inline ? "" : " floating"}`}>
       <div className="g-pagehead">
         <h1 className="g-pagetitle">{t("selection.title")}</h1>
-        <span className="g-pagesub">
-          {t(count === 1 ? `${countKey}.one` : `${countKey}.other`, { count })}
-        </span>
+        <span className="g-pagesub">{sub}</span>
       </div>
-      <div className="g-spacer" />
+      <div className="g-spacer" data-tauri-drag-region="" />
       <div className="g-selbar" data-tier={fit.tier} ref={barRef}>
         {shown.map((a) => (
           <span className="g-selslot" key={a.key}>
@@ -605,9 +673,9 @@ export function SelectionBar({
                 use is set here rather than left to the text inside. */}
             <button
               className={`g-selbtn${a.tone ? ` ${a.tone}` : ""}`}
-              disabled={busy}
+              disabled={busy || a.disabled}
               onClick={a.onSelect}
-              title={t(a.labelKey)}
+              title={a.disabled && a.reason ? a.reason : t(a.labelKey)}
               aria-label={t(a.labelKey)}
             >
               <span className="g-selicon">{a.icon}</span>
@@ -624,7 +692,8 @@ export function SelectionBar({
             aria-label={t("selection.more")}
             onClick={() => {
               const r = moreRef.current?.getBoundingClientRect();
-              if (r) setMenuAt({ x: r.left, y: r.top });
+              // Dropped under the button, as the sort menu is; the floating bar at the foot opens it upward.
+              if (r) setMenuAt({ x: r.right, y: host || inline ? r.bottom + 6 : r.top - 6 });
             }}
           >
             <span className="g-selicon">
@@ -648,10 +717,18 @@ export function SelectionBar({
         <ContextMenu
           x={menuAt.x}
           y={menuAt.y}
+          align="end"
           actions={menuActions}
           onClose={() => setMenuAt(null)}
         />
       )}
     </>
   );
+}
+
+/** Whether a press landed on the bare background of a list: not on an item and not on a control. */
+export function pressedEmpty(target: EventTarget | null): boolean {
+  const el = target as { closest?: (selector: string) => unknown } | null;
+  if (!el?.closest) return false;
+  return !el.closest("[data-uid], [data-entry], button, a, input, textarea, select, label, [role='button'], [role='menu'], [contenteditable='true']");
 }

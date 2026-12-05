@@ -42,9 +42,10 @@
  */
 
 import { createServer, type Server } from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { coverSideFor, parseFaceBox, type FaceBox } from "./faceCover.ts";
 import { NOT_STREAMABLE, parseRange, type VideoAnswer, type VideoSource } from "./videoStream.ts";
+import { appTools, askFromQuery, choosePlan, feedStart, probeSource, serveConverted } from "./videoConvert.ts";
 import { diag, logStamp } from "./diag.ts";
 
 /**
@@ -62,6 +63,12 @@ export type FaceSource = (uid: string, box: FaceBox, gone: AbortSignal, side: nu
 
 /** A video to play, for `/t/<token>/<uid>/v`, read a byte range at a time. */
 export type VideoLookup = (uid: string) => Promise<VideoAnswer>;
+
+/**
+ * A video to convert, for `/t/<token>/<uid>/c`, opened for that one answer and closed by it: a
+ * source with a `close` is the answer's own. `gone` fires when the player hangs up.
+ */
+export type ConvertLookup = (uid: string, gone: AbortSignal) => Promise<VideoAnswer>;
 
 /**
  * The answer for a video that can never be streamed, apart from 404 for one that cannot be
@@ -135,6 +142,30 @@ let token: Buffer | null = null;
 let source: ThumbnailSource | null = null;
 let faces: FaceSource | null = null;
 let videos: VideoLookup | null = null;
+let converts: ConvertLookup | null = null;
+
+/** The IANA dynamic range: the browser blocks some lower ports a plain `listen(0)` can be given, such as 6667. */
+const DYNAMIC_PORT_MIN = 49152;
+const DYNAMIC_PORT_MAX = 65535;
+
+export async function listenInDynamicRange(created: Server, pick = () => DYNAMIC_PORT_MIN + randomInt(DYNAMIC_PORT_MAX - DYNAMIC_PORT_MIN + 1)): Promise<number> {
+  for (let attempt = 0; ; attempt++) {
+    const candidate = pick();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        created.once("error", reject);
+        created.listen(candidate, "127.0.0.1", () => {
+          created.off("error", reject);
+          resolve();
+        });
+      });
+      const address = created.address();
+      return typeof address === "object" && address ? address.port : candidate;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "EADDRINUSE" || attempt >= 50) throw e;
+    }
+  }
+}
 
 /**
  * Starts serving (or keeps serving) and mints a fresh token, so a URL from before the
@@ -144,19 +175,16 @@ export async function startThumbServer(
   from: ThumbnailSource,
   faceFrom?: FaceSource,
   videoFrom?: VideoLookup,
+  convertFrom?: ConvertLookup,
 ): Promise<string> {
   source = from;
   faces = faceFrom ?? null;
   videos = videoFrom ?? null;
+  converts = convertFrom ?? null;
   token = randomBytes(32);
   if (!server) {
     const created = createServer((req, res) => void handle(req, res));
-    await new Promise<void>((resolve, reject) => {
-      created.once("error", reject);
-      created.listen(0, "127.0.0.1", () => resolve());
-    });
-    const address = created.address();
-    port = typeof address === "object" && address ? address.port : 0;
+    port = await listenInDynamicRange(created);
     server = created;
   }
   return `http://127.0.0.1:${port}/t/${token.toString("base64url")}/`;
@@ -168,6 +196,7 @@ export async function stopThumbServer(): Promise<void> {
   source = null;
   faces = null;
   videos = null;
+  converts = null;
   const running = server;
   server = null;
   port = 0;
@@ -186,14 +215,17 @@ async function handle(req: import("node:http").IncomingMessage, res: import("nod
   if (req.method !== "GET" && !head) return refuse(405);
   if (req.headers.host !== `127.0.0.1:${port}`) return refuse(403);
 
-  // `/t/<token>/<uid>`, `/t/<token>/<uid>/f/<l,t,r,b>` for a cover cut to a face, or
-  // `/t/<token>/<uid>/v` for a video to play.
+  // `/t/<token>/<uid>`, `/t/<token>/<uid>/f/<l,t,r,b>` for a cover cut to a face,
+  // `/t/<token>/<uid>/v` for a video to play, or `/t/<token>/<uid>/c?ss=&hevc=&enc=` for one
+  // the webview cannot play, converted while it plays.
   const [path, query = ""] = (req.url ?? "").split("?", 2);
   const parts = path.split("/");
   const face = parts.length === 6 && parts[4] === "f";
   const video = parts.length === 5 && parts[4] === "v";
-  if ((parts.length !== 4 && !face && !video) || parts[0] !== "" || parts[1] !== "t") return refuse(404);
-  // A player may ask what a video is before it asks for it; a picture is only fetched.
+  const converted = parts.length === 5 && parts[4] === "c";
+  if ((parts.length !== 4 && !face && !video && !converted) || parts[0] !== "" || parts[1] !== "t") return refuse(404);
+  // A player may ask what a video is before it asks for it; a picture is only fetched, and a
+  // conversion is only started for a player that takes it.
   if (head && !video) return refuse(405);
   const given = Buffer.from(parts[2], "base64url");
   const current = token;
@@ -216,17 +248,19 @@ async function handle(req: import("node:http").IncomingMessage, res: import("nod
   // A video's answer stays open for as long as it plays: counted with the pictures, it
   // would read as a stall in the server's line, so only pictures are counted.
   const id = nextRequest++;
-  if (!video) {
+  const plays = video || converted;
+  if (!plays) {
     openSince.set(id, Date.now());
     watchServer();
   }
   res.on("close", () => {
     if (!res.writableFinished) gone.abort();
-    if (video) return;
+    if (plays) return;
     openSince.delete(id);
     if (!res.writableFinished) ended.dropped++;
   });
   if (video) return serveVideo(uid, req, res, head, gone.signal, refuse);
+  if (converted) return serveConversion(uid, new URLSearchParams(query), res, gone.signal, refuse);
   try {
     const bytes = box && faces ? await faces(uid, box, gone.signal, side) : await source(uid, gone.signal);
     if (gone.signal.aborted) return;
@@ -245,6 +279,47 @@ async function handle(req: import("node:http").IncomingMessage, res: import("nod
   } catch {
     ended.failed++;
     refuse(500);
+  }
+}
+
+/**
+ * A video as a fragmented MP4 from `ss` seconds in, made while it plays. Read through the
+ * conversion lookup when there is one, which opens the video for this answer alone, and closed
+ * however the answer ends; otherwise through the player's own lookup, which keeps its videos.
+ */
+async function serveConversion(
+  uid: string,
+  query: URLSearchParams,
+  res: import("node:http").ServerResponse,
+  gone: AbortSignal,
+  refuse: (code: number) => void,
+): Promise<void> {
+  const asked = askFromQuery(query);
+  const tools = appTools();
+  const own = converts;
+  const shared = videos;
+  if (!asked) return refuse(400);
+  if (!tools || (!own && !shared)) return refuse(404);
+  let found: VideoAnswer;
+  try {
+    found = own ? await own(uid, gone) : await shared!(uid);
+  } catch {
+    return refuse(500);
+  }
+  if (found === NOT_STREAMABLE) return refuse(NOT_STREAMABLE_STATUS);
+  const video = found;
+  try {
+    if (gone.aborted) return;
+    if (!video || video.size <= 0) return refuse(404);
+    const probed = await probeSource(tools.ffprobe, video, gone);
+    if (gone.aborted) return;
+    if (video.refused?.()) return refuse(NOT_STREAMABLE_STATUS);
+    const fed = await feedStart(tools.ffprobe, video, probed, asked.startS, gone);
+    if (gone.aborted) return;
+    if (video.refused?.()) return refuse(NOT_STREAMABLE_STATUS);
+    await serveConverted(tools.ffmpeg, video, choosePlan(probed, asked.hevcPlays, asked.encode), fed.cutS, res, gone, undefined, fed.from);
+  } finally {
+    if (own) video?.close?.();
   }
 }
 

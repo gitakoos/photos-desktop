@@ -20,11 +20,12 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, afterAll, beforeAll, beforeEach, vi } from "vitest";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import sharp from "sharp";
 
 import {
   OriginalSealer,
@@ -43,6 +44,9 @@ import {
   isViewableOriginal,
   mountDigests,
   mountFates,
+  hasDngSignature,
+  noteHostDecoded,
+  originalRoute,
   readOriginalBytes,
   releaseOriginal,
   resetDownloadState,
@@ -50,6 +54,8 @@ import {
   resolveMountMetaBatch,
   safeFileName,
   startSaveOriginals,
+  viewedDecodableOriginal,
+  viewedOriginal,
   withMediaExtension,
   type OriginalStatus,
 } from "./download.ts";
@@ -108,6 +114,21 @@ describe("withMediaExtension", () => {
   it("names a photo that came with no extension by its type", () => {
     expect(withMediaExtension("IMG_0001", "image/heic")).toBe("IMG_0001.heic");
     expect(withMediaExtension(".hidden", "image/png")).toBe(".hidden.png");
+  });
+
+  it("keeps every extension the upload takes, the new ones included", () => {
+    expect(withMediaExtension("IMG_1.hif", "image/heif")).toBe("IMG_1.hif");
+    expect(withMediaExtension("scan.jxl", null)).toBe("scan.jxl");
+    expect(withMediaExtension("B0001.3FR", null)).toBe("B0001.3FR");
+    expect(withMediaExtension("old.wmv", null)).toBe("old.wmv");
+    expect(withMediaExtension("film.ogv", null)).toBe("film.ogv");
+  });
+
+  it("names a new type that came with no extension by its first extension in the table", () => {
+    expect(withMediaExtension("clip", "video/x-ms-wmv")).toBe("clip.wmv");
+    expect(withMediaExtension("clip", "video/mpeg")).toBe("clip.mpg");
+    expect(withMediaExtension("still", "image/jxl")).toBe("still.jxl");
+    expect(withMediaExtension("still", "image/x-canon-cr3")).toBe("still.cr3");
   });
 });
 
@@ -519,16 +540,127 @@ describe("isViewableOriginal", () => {
   });
 });
 
+/** The smallest TIFF whose first directory holds the DNG version tag, in either byte order. */
+function dngHeader(order: "II" | "MM"): Buffer {
+  const b = Buffer.alloc(64);
+  const le = order === "II";
+  b.write(order, 0, "latin1");
+  le ? b.writeUInt16LE(42, 2) : b.writeUInt16BE(42, 2);
+  le ? b.writeUInt32LE(8, 4) : b.writeUInt32BE(8, 4);
+  le ? b.writeUInt16LE(2, 8) : b.writeUInt16BE(2, 8);
+  le ? b.writeUInt16LE(0x0100, 10) : b.writeUInt16BE(0x0100, 10);
+  le ? b.writeUInt16LE(0xc612, 22) : b.writeUInt16BE(0xc612, 22);
+  return b;
+}
+
+const readFrom = (bytes: Buffer) => async (offset: number, length: number) => bytes.subarray(offset, offset + length);
+
+describe("hasDngSignature", () => {
+  it("finds the DNG version tag in a little-endian TIFF", async () => {
+    expect(await hasDngSignature(readFrom(dngHeader("II")))).toBe(true);
+  });
+
+  it("finds the DNG version tag in a big-endian TIFF", async () => {
+    expect(await hasDngSignature(readFrom(dngHeader("MM")))).toBe(true);
+  });
+
+  it("does not take a plain TIFF for a DNG", async () => {
+    const tiff = await sharp({ create: { width: 8, height: 8, channels: 3, background: "#000" } }).tiff().toBuffer();
+
+    expect(await hasDngSignature(readFrom(tiff))).toBe(false);
+  });
+
+  it("answers false for bytes that are not a TIFF or stop short", async () => {
+    expect(await hasDngSignature(readFrom(Buffer.from("not a tiff at all")))).toBe(false);
+    expect(await hasDngSignature(readFrom(dngHeader("II").subarray(0, 12)))).toBe(false);
+    expect(await hasDngSignature(readFrom(Buffer.alloc(0)))).toBe(false);
+  });
+});
+
+describe("originalRoute", () => {
+  it("lets the webview draw what it can, on every platform", () => {
+    expect(originalRoute("image/jpeg", "beach.jpg", "win32")).toBe("view");
+    expect(originalRoute("image/png", "chart.png", "linux")).toBe("view");
+  });
+
+  it("transcodes a TIFF here on every platform", () => {
+    expect(originalRoute("image/tiff", "scan.tif", "win32")).toBe("transcode");
+    expect(originalRoute("image/tiff", "scan.tiff", "linux")).toBe("transcode");
+    expect(originalRoute(null, "scan.TIFF", "linux")).toBe("transcode");
+    expect(originalRoute("image/x-tiff", "scan", "darwin")).toBe("transcode");
+    expect(originalRoute("image/tiff", "Scan 2024.03.15", "linux")).toBe("transcode");
+  });
+
+  it("hands HEIC, HEIF and DNG to the host to decode on Windows", () => {
+    expect(originalRoute("image/heic", "IMG_1.heic", "win32")).toBe("decode");
+    expect(originalRoute("image/heif", "IMG_2.heif", "win32")).toBe("decode");
+    expect(originalRoute(null, "IMG_3.HIF", "win32")).toBe("decode");
+    expect(originalRoute("image/x-adobe-dng", "raw.dng", "win32")).toBe("decode");
+    expect(originalRoute("application/octet-stream", "raw.dng", "win32")).toBe("decode");
+  });
+
+  it("draws HEIC and HEIF with the app's ffmpeg away from Windows", () => {
+    expect(originalRoute("image/heic", "IMG_1.heic", "linux")).toBe("heif");
+    expect(originalRoute("image/heif", "IMG_2.heif", "darwin")).toBe("heif");
+    expect(originalRoute(null, "IMG_3.HIF", "linux")).toBe("heif");
+  });
+
+  it("hands a DNG to the host away from Windows too", () => {
+    expect(originalRoute("image/x-adobe-dng", "raw.dng", "linux")).toBe("decode");
+    expect(originalRoute("application/octet-stream", "raw.dng", "darwin")).toBe("decode");
+  });
+
+  it("sends a DNG to the host by its name or type, whatever TIFF label it carries", () => {
+    expect(originalRoute("image/tiff", "raw.dng", "win32")).toBe("decode");
+    expect(originalRoute("image/x-adobe-dng", "raw.tif", "win32")).toBe("decode");
+    expect(originalRoute("image/tiff", "raw.DNG", "linux")).toBe("decode");
+    expect(originalRoute("image/x-adobe-dng", "raw.tif", "darwin")).toBe("decode");
+  });
+
+  it("sends another raw format to the host by its name, whatever TIFF label it carries", () => {
+    expect(originalRoute("image/tiff", "raw.nef", "win32")).toBe("decode");
+    expect(originalRoute("image/tiff", "raw.cr2", "linux")).toBe("decode");
+  });
+
+  it("sends a raw format named only by its type to the host, and a TIFF name to the transcoder", () => {
+    expect(originalRoute("image/x-sony-arw", "DSC0001", "linux")).toBe("decode");
+    expect(originalRoute("image/x-sony-arw", "DSC0001.tif", "linux")).toBe("transcode");
+  });
+
+  it("draws a JPEG XL with the app's ffmpeg everywhere", () => {
+    expect(originalRoute("image/jxl", "scan.jxl", "win32")).toBe("heif");
+    expect(originalRoute(null, "scan.JXL", "linux")).toBe("heif");
+    expect(originalRoute("image/jxl", "scan", "darwin")).toBe("heif");
+  });
+
+  it("shows a BMP as it is", () => {
+    expect(originalRoute("image/bmp", "paint.bmp", "win32")).toBe("view");
+  });
+
+  it("hands every camera RAW to the host on every platform", () => {
+    expect(originalRoute("image/x-canon-cr2", "raw.cr2", "win32")).toBe("decode");
+    expect(originalRoute("image/x-nikon-nef", "raw.nef", "linux")).toBe("decode");
+    expect(originalRoute(null, "P1000001.RW2", "darwin")).toBe("decode");
+    expect(originalRoute(null, "shot.x3f", "linux")).toBe("decode");
+  });
+
+  it("keeps the preview for SVG and an unknown type everywhere", () => {
+    expect(originalRoute("image/svg+xml", "logo.svg", "win32")).toBeNull();
+    expect(originalRoute(null, "mystery", "win32")).toBeNull();
+  });
+});
+
 /**
  * A photos stand-in for the viewer's original fetch. Records every uid it was asked to
  * download, so a format that must never be fetched can be proven never to have been.
  *
- * `claimed` is what the downloader reports its size to be, which is what picks the
- * route. The default of 0 is "unknown", the case that must take the staged file.
+ * `bytes` is how many bytes of filler to deliver, or the exact content. `claimed` is
+ * what the downloader reports its size to be, which is what picks the route. The
+ * default of 0 is "unknown", the case that must take the staged file.
  */
 function viewPhotos(
   nodes: Record<string, { name: string; mediaType: string | null }>,
-  bytes = 64,
+  bytes: number | Buffer = 64,
   claimed = 0,
 ) {
   const downloaded: string[] = [];
@@ -549,8 +681,9 @@ function viewPhotos(
             // In pieces, the way a real transfer arrives, so a route that switches
             // partway is exercised at the boundary rather than in one write.
             const CHUNK = 4 * 1024 * 1024;
-            for (let at = 0; at < bytes; at += CHUNK) {
-              await writer.write(new Uint8Array(Math.min(CHUNK, bytes - at)).fill(7));
+            const content = typeof bytes === "number" ? Buffer.alloc(bytes, 7) : bytes;
+            for (let at = 0; at < content.length; at += CHUNK) {
+              await writer.write(new Uint8Array(content.subarray(at, at + CHUNK)));
             }
             await writer.close();
           },
@@ -561,7 +694,7 @@ function viewPhotos(
 }
 
 /** Narrow a settled status to the staged-file route, failing the test if it is not. */
-function stagedFile(status: OriginalStatus): { path: string; size: number } {
+function stagedFile(status: OriginalStatus): { path: string; size: number; decode?: string } {
   if (status.state !== "ready" || status.via !== "file") {
     throw new Error(`expected the staged-file route, got state=${status.state}`);
   }
@@ -569,19 +702,18 @@ function stagedFile(status: OriginalStatus): { path: string; size: number } {
 }
 
 /** Poll the way the viewer does, until the transfer settles. */
-async function settleOriginal(photos: any, uid: string): Promise<OriginalStatus> {
-  let status = await getOriginal(photos, uid);
+async function settleOriginal(photos: any, uid: string, noCodec: string[] = []): Promise<OriginalStatus> {
+  let status = await getOriginal(photos, uid, noCodec);
   for (let i = 0; i < 2000 && status.state === "loading"; i++) {
     await new Promise((resolve) => setTimeout(resolve, 1));
-    status = await getOriginal(photos, uid);
+    status = await getOriginal(photos, uid, noCodec);
   }
   return status;
 }
 
 describe("getOriginal / releaseOriginal", () => {
   beforeEach(() => {
-    releaseOriginal();
-    clearViewDir();
+    resetDownloadState();
   });
 
   it("streams the original into the staging folder and reports its size", async () => {
@@ -601,15 +733,329 @@ describe("getOriginal / releaseOriginal", () => {
   });
 
   it("answers unsupported WITHOUT downloading anything", async () => {
-    const photos = viewPhotos({ "uid-H": { name: "IMG_1.heic", mediaType: "image/heic" } });
+    const photos = viewPhotos({ "uid-R": { name: "logo.svg", mediaType: "image/svg+xml" } });
 
-    const status = await settleOriginal(photos, "uid-H");
+    const status = await settleOriginal(photos, "uid-R");
 
     expect(status.state).toBe("unsupported");
     // The whole point: a library of these costs nothing beyond the node lookup. Not one
     // byte is fetched, and the staging folder is not so much as created.
     expect(photos.downloaded).toEqual([]);
     expect(existsSync(VIEW_DIR)).toBe(false);
+  });
+
+  it.runIf(process.platform === "win32")(
+    "stages a HEIC as a file for the host to decode, even one small enough for memory",
+    async () => {
+      const photos = viewPhotos({ "uid-H": { name: "IMG_1.HEIC", mediaType: "image/heic" } }, 128, 128);
+
+      const ready = stagedFile(await settleOriginal(photos, "uid-H"));
+
+      expect(ready).toMatchObject({ size: 128, decode: "heif" });
+      expect(ready.path.startsWith(VIEW_DIR)).toBe(true);
+      expect(ready.path.endsWith(".heic")).toBe(true);
+      expect(readFileSync(ready.path).length).toBe(128);
+    },
+  );
+
+  it("stages a camera RAW under its own extension for the host, with no codec to ask for", async () => {
+    const photos = viewPhotos({ "uid-N": { name: "DSC_0001.NEF", mediaType: "image/x-nikon-nef" } });
+
+    const ready = stagedFile(await settleOriginal(photos, "uid-N", ["heif", "dng"]));
+
+    expect(ready.decode).toBe("raw");
+    expect(ready.path.endsWith(".nef")).toBe(true);
+  });
+
+  it("names a camera RAW staged without its extension by its type", async () => {
+    const photos = viewPhotos({ "uid-A": { name: "DSC0001", mediaType: "image/x-sony-arw" } });
+
+    const ready = stagedFile(await settleOriginal(photos, "uid-A"));
+
+    expect(ready.decode).toBe("raw");
+    expect(ready.path.endsWith(".arw")).toBe(true);
+  });
+
+  it.runIf(process.platform === "win32")("names a DNG staged without its extension by its type", async () => {
+    const photos = viewPhotos({ "uid-D": { name: "raw", mediaType: "image/x-adobe-dng" } });
+
+    const ready = stagedFile(await settleOriginal(photos, "uid-D"));
+
+    expect(ready.decode).toBe("dng");
+    expect(ready.path.endsWith(".dng")).toBe(true);
+  });
+
+  it.runIf(process.platform === "win32")(
+    "does not fetch a DNG the host has no codec for",
+    async () => {
+      const photos = viewPhotos({ "uid-D": { name: "raw.dng", mediaType: "image/x-adobe-dng" } });
+
+      const status = await getOriginal(photos, "uid-D", ["dng"]);
+
+      expect(status.state).toBe("unsupported");
+      expect(photos.downloaded).toEqual([]);
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "fetches a HEIC, HEIF or HIF for the app's ffmpeg when the host has no HEIF codec",
+    async () => {
+      const photos = viewPhotos({
+        "uid-1": { name: "IMG_1.heif", mediaType: null },
+        "uid-2": { name: "IMG_2.HIF", mediaType: null },
+      });
+
+      expect((await getOriginal(photos, "uid-1", ["heif"])).state).toBe("loading");
+      expect((await getOriginal(photos, "uid-2", ["heif"])).state).toBe("loading");
+    },
+  );
+
+  it.runIf(process.platform === "win32")("still fetches a DNG when only the HEIF codec is missing", async () => {
+    const photos = viewPhotos({ "uid-D": { name: "raw.dng", mediaType: "image/x-adobe-dng" } });
+
+    const ready = stagedFile(await settleOriginal(photos, "uid-D", ["heif"]));
+
+    expect(ready.decode).toBe("dng");
+  });
+
+  it.runIf(process.platform === "win32")(
+    "hands a DNG that arrives labelled as a TIFF to the host, never to the transcoder",
+    async () => {
+      const dng = dngHeader("II");
+      const photos = viewPhotos({ "uid-D": { name: "scan.tif", mediaType: "image/tiff" } }, dng, dng.length);
+
+      const ready = stagedFile(await settleOriginal(photos, "uid-D"));
+
+      expect(ready.decode).toBe("dng");
+      expect(ready.path.endsWith(".dng")).toBe(true);
+      expect(readFileSync(ready.path).equals(dng)).toBe(true);
+      expect(readdirSync(VIEW_DIR)).toHaveLength(1);
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "hands a large DNG staged as a TIFF file to the host under a DNG name",
+    async () => {
+      const dng = dngHeader("MM");
+      const photos = viewPhotos({ "uid-D": { name: "scan.tiff", mediaType: null } }, dng);
+
+      const ready = stagedFile(await settleOriginal(photos, "uid-D"));
+
+      expect(ready.decode).toBe("dng");
+      expect(readdirSync(VIEW_DIR)).toEqual([basename(ready.path)]);
+      expect(ready.path.endsWith(".dng")).toBe(true);
+    },
+  );
+
+  it("keeps the preview for a DNG labelled as a TIFF where the host has no DNG codec", async () => {
+    const dng = dngHeader("II");
+    const photos = viewPhotos({ "uid-D": { name: "scan.tif", mediaType: "image/tiff" } }, dng, dng.length);
+
+    const status = await settleOriginal(photos, "uid-D", ["dng"]);
+
+    expect(status.state).toBe("unsupported");
+    expect(existsSync(VIEW_DIR)).toBe(false);
+  });
+
+  it("does not download a DNG labelled as a TIFF again once nothing here can draw it", async () => {
+    const dng = dngHeader("MM");
+    const photos = viewPhotos({ "uid-D": { name: "scan.tif", mediaType: "image/tiff" } }, dng);
+    await settleOriginal(photos, "uid-D", ["dng"]);
+    releaseOriginal("uid-D");
+
+    const again = await settleOriginal(photos, "uid-D", ["dng"]);
+
+    expect(again.state).toBe("unsupported");
+    expect(photos.downloaded).toEqual(["uid-D"]);
+    expect(existsSync(VIEW_DIR) ? readdirSync(VIEW_DIR) : []).toEqual([]);
+  });
+
+  it.runIf(process.platform === "win32")(
+    "hands a DNG once found behind a TIFF label straight to the host on the next open",
+    async () => {
+      const dng = dngHeader("II");
+      const photos = viewPhotos({ "uid-D": { name: "scan.tif", mediaType: "image/tiff" } }, dng);
+      await settleOriginal(photos, "uid-D");
+      releaseOriginal("uid-D");
+
+      const again = stagedFile(await settleOriginal(photos, "uid-D"));
+
+      expect(again.decode).toBe("dng");
+      expect(again.path.endsWith(".dng")).toBe(true);
+      expect(readdirSync(VIEW_DIR)).toEqual([basename(again.path)]);
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "gives a pixel reader the JPEG the host made of a photo only it decodes, and a metadata reader the original",
+    async () => {
+      const photos = viewPhotos({ "uid-H": { name: "IMG_1.heic", mediaType: "image/heic" } }, 128, 128);
+      await settleOriginal(photos, "uid-H");
+      const jpeg = Buffer.from("upright jpeg");
+      const name = `local-${"ab".repeat(16)}.jpg`;
+      writeFileSync(join(VIEW_DIR, name), jpeg);
+
+      const reading = viewedDecodableOriginal("uid-H", 5_000);
+      noteHostDecoded("uid-H", name);
+
+      expect((await reading)?.equals(jpeg)).toBe(true);
+      expect((await viewedOriginal("uid-H", 0))?.length).toBe(128);
+    },
+  );
+
+  it("waits for the original when a pixel reader starts before the viewer asks for it", async () => {
+    const photos = viewPhotos({ "uid-A": { name: "page.jpg", mediaType: "image/jpeg" } }, 96);
+
+    const reading = viewedDecodableOriginal("uid-A", 5_000);
+    await settleOriginal(photos, "uid-A");
+
+    expect((await reading)?.length).toBe(96);
+    expect(photos.downloaded).toEqual(["uid-A"]);
+  });
+
+  it.runIf(process.platform === "win32")(
+    "gives a pixel reader nothing once the host reports it could not decode the photo",
+    async () => {
+      const photos = viewPhotos({ "uid-H": { name: "IMG_1.heic", mediaType: "image/heic" } }, 128, 128);
+      await settleOriginal(photos, "uid-H");
+
+      const reading = viewedDecodableOriginal("uid-H", 60_000);
+      noteHostDecoded("uid-H", null);
+
+      expect(await reading).toBeNull();
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "never reads a file outside the staging folder for a pixel reader",
+    async () => {
+      const photos = viewPhotos({ "uid-H": { name: "IMG_1.heic", mediaType: "image/heic" } }, 128, 128);
+      await settleOriginal(photos, "uid-H");
+
+      noteHostDecoded("uid-H", "..\outside.jpg");
+
+      expect(await viewedDecodableOriginal("uid-H", 0)).toBeNull();
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "stops a pixel reader waiting for a photo only the host decodes once the viewer lets it go",
+    async () => {
+      let cutOff: (e: Error) => void = () => {};
+      const stalled = {
+        getNode: async (uid: string) => ({ uid, name: { ok: true, value: "IMG_1.heic" }, mediaType: "image/heic" }),
+        getFileDownloader: async () => ({
+          getClaimedSizeInBytes: () => 0,
+          downloadToStream: () => ({ completion: () => new Promise<void>((_, reject) => (cutOff = reject)) }),
+        }),
+      };
+      await getOriginal(stalled, "uid-H");
+      await vi.waitFor(() => expect(readdirSync(VIEW_DIR)).toHaveLength(1));
+
+      const answer = viewedDecodableOriginal("uid-H", 60_000);
+      releaseOriginal("uid-H");
+
+      expect(await answer).toBeNull();
+      cutOff(new Error("aborted"));
+      await vi.waitFor(() => expect(readdirSync(VIEW_DIR)).toHaveLength(0));
+    },
+  );
+
+  it.runIf(process.platform !== "win32")("does not fetch a HEIC where the host cannot decode it", async () => {
+    const photos = viewPhotos({ "uid-H": { name: "IMG_1.heic", mediaType: "image/heic" } });
+
+    const status = await settleOriginal(photos, "uid-H");
+
+    expect(status.state).toBe("unsupported");
+    expect(photos.downloaded).toEqual([]);
+  });
+
+  it("transcodes a TIFF to an upright JPEG in memory at its own size", async () => {
+    const tiff = await sharp({ create: { width: 2500, height: 5000, channels: 3, background: "#808080" } })
+      .withMetadata({ orientation: 6 })
+      .tiff({ compression: "lzw" })
+      .toBuffer();
+    const photos = viewPhotos({ "uid-T": { name: "scan.tif", mediaType: "image/tiff" } }, tiff, tiff.length);
+
+    const status = await settleOriginal(photos, "uid-T");
+
+    if (status.state !== "ready" || status.via !== "memory") throw new Error("expected the in-memory route");
+    expect(status.mime).toBe("image/jpeg");
+    const served = Buffer.from(readOriginalBytes(status.token)!.base64, "base64");
+    expect(await sharp(served).metadata()).toMatchObject({ format: "jpeg", width: 5000, height: 2500 });
+    expect(existsSync(VIEW_DIR)).toBe(false);
+  });
+
+  it("stages a transcoded JPEG too large for the channel as a file, and deletes it on release", async () => {
+    const tiff = await sharp({
+      create: {
+        width: 6000,
+        height: 4000,
+        channels: 3,
+        background: "#808080",
+        noise: { type: "gaussian", mean: 128, sigma: 90 },
+      },
+    })
+      .tiff({ compression: "none" })
+      .toBuffer();
+    const photos = viewPhotos({ "uid-T": { name: "scan.tif", mediaType: "image/tiff" } }, tiff);
+
+    const ready = stagedFile(await settleOriginal(photos, "uid-T"));
+
+    expect(ready.decode).toBeUndefined();
+    expect(ready.path.endsWith(".jpg")).toBe(true);
+    expect(ready.size).toBeGreaterThan(16 * 1024 * 1024);
+    expect(await sharp(ready.path).metadata()).toMatchObject({ format: "jpeg", width: 6000, height: 4000 });
+    expect(readdirSync(VIEW_DIR)).toHaveLength(2);
+    expect((await viewedDecodableOriginal("uid-T", 0))?.length).toBe(tiff.length);
+    releaseOriginal("uid-T");
+    expect(readdirSync(VIEW_DIR)).toHaveLength(0);
+  });
+
+  it("keeps a transcoded TIFF's own bytes for anything reading the original", async () => {
+    const tiff = await sharp({ create: { width: 64, height: 32, channels: 3, background: "#123456" } })
+      .tiff({ compression: "lzw" })
+      .toBuffer();
+    const photos = viewPhotos({ "uid-T": { name: "scan.tiff", mediaType: null } }, tiff, tiff.length);
+
+    await settleOriginal(photos, "uid-T");
+
+    expect((await viewedOriginal("uid-T", 0))?.equals(tiff)).toBe(true);
+  });
+
+  it("deletes a large TIFF's staged file on release, keeping only the JPEG in memory", async () => {
+    const tiff = await sharp({ create: { width: 64, height: 32, channels: 3, background: "#123456" } })
+      .tiff({ compression: "lzw" })
+      .toBuffer();
+    const photos = viewPhotos({ "uid-T": { name: "scan.tif", mediaType: "image/tiff" } }, tiff);
+
+    const status = await settleOriginal(photos, "uid-T");
+
+    expect(status).toMatchObject({ state: "ready", via: "memory", mime: "image/jpeg" });
+    expect(readdirSync(VIEW_DIR)).toHaveLength(1);
+    releaseOriginal("uid-T");
+    expect(readdirSync(VIEW_DIR)).toHaveLength(0);
+  });
+
+  it("reports an error rather than fail for a TIFF wider than a JPEG can be", async () => {
+    const tiff = await sharp({ create: { width: 65_536, height: 8, channels: 3, background: "#808080" } })
+      .tiff({ compression: "lzw" })
+      .toBuffer();
+    const photos = viewPhotos({ "uid-T": { name: "wide.tif", mediaType: "image/tiff" } }, tiff, tiff.length);
+
+    const status = await settleOriginal(photos, "uid-T");
+
+    expect(status.state).toBe("error");
+    expect(existsSync(VIEW_DIR)).toBe(false);
+  });
+
+  it("reports an error and stages nothing for a TIFF that cannot be read", async () => {
+    const photos = viewPhotos({ "uid-T": { name: "scan.tif", mediaType: "image/tiff" } }, 256);
+
+    const status = await settleOriginal(photos, "uid-T");
+
+    expect(status.state).toBe("error");
+    expect(readdirSync(VIEW_DIR)).toHaveLength(0);
   });
 
   it("DELETES the staged file when the viewer moves off the photo", async () => {
@@ -883,6 +1329,79 @@ describe("a pinned original past the in-memory cap", () => {
     },
     IO_HEAVY_MS,
   );
+});
+
+describe("a pinned original the webview cannot draw", () => {
+  const heic = randomBytes(2048);
+  let tiff: Buffer;
+  let store: string;
+
+  const noNetwork = {
+    getNode: async () => {
+      throw new Error("no network");
+    },
+    getFileDownloader: async () => {
+      throw new Error("no network");
+    },
+  };
+
+  beforeAll(async () => {
+    resetOfflineState();
+    setDataKey(randomBytes(32));
+    store = mkdtempSync(join(tmpdir(), "pfp-offline-decode-test-"));
+    initStore(store);
+    tiff = await sharp({ create: { width: 80, height: 40, channels: 3, background: "#204060" } })
+      .tiff({ compression: "lzw" })
+      .toBuffer();
+    for (const [uid, bytes, name, mediaType] of [
+      ["uid-heic", heic, "IMG_9.heic", "image/heic"],
+      ["uid-tif", tiff, "scan.tif", "image/tiff"],
+    ] as const) {
+      const sealer = new OriginalSealer(uid);
+      await sealer.write(bytes);
+      await sealer.finish();
+      metaPut(uid, { name, mediaType });
+    }
+    pinOffline(noNetwork, ["uid-heic", "uid-tif"]);
+  });
+
+  afterAll(() => {
+    releaseOriginal();
+    rmSync(store, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    releaseOriginal();
+    clearViewDir();
+  });
+
+  it("transcodes a pinned TIFF from the store, with NO network at all", async () => {
+    const status = await settleOriginal(noNetwork, "uid-tif");
+
+    if (status.state !== "ready" || status.via !== "memory") throw new Error("expected the in-memory route");
+    const served = Buffer.from(readOriginalBytes(status.token)!.base64, "base64");
+    expect(await sharp(served).metadata()).toMatchObject({ format: "jpeg", width: 80, height: 40 });
+    expect(existsSync(VIEW_DIR)).toBe(false);
+  });
+
+  it.runIf(process.platform === "win32")(
+    "stages a small pinned HEIC as a file for the host, with NO network at all",
+    async () => {
+      const ready = stagedFile(await settleOriginal(noNetwork, "uid-heic"));
+
+      expect(ready.decode).toBe("heif");
+      expect(readFileSync(ready.path).equals(heic)).toBe(true);
+
+      releaseOriginal("uid-heic");
+      expect(existsSync(ready.path)).toBe(false);
+    },
+  );
+
+  it.runIf(process.platform !== "win32")("keeps the preview for a pinned HEIC off Windows", async () => {
+    const status = await settleOriginal(noNetwork, "uid-heic");
+
+    expect(status.state).toBe("unsupported");
+  });
 });
 
 describe("mountFates", () => {

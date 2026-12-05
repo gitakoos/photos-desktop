@@ -703,11 +703,11 @@ function takenOffSince(p: FaceStore["people"], at: number): (name: string) => bo
 
 /**
  * Takes in what another device's copy knows and this computer does not, and nothing else: a name
- * for a face that has none here, a face the other device found and this one missed, a face left
- * out there that nobody decided on here, a "not this person" mark, a cover. A face both sides
- * name differently keeps its name here. Each copy is taken in once, when it is newer than the
- * last one taken in from that device. This computer's own copy only with `ownToo`, as for
- * `takeInNameChanges`.
+ * for a face that has none here, a name confirmed there for a face not decided on here, a face the
+ * other device found and this one missed, a face left out there that nobody decided on here, a "not
+ * this person" mark, a cover. A face confirmed or left out here keeps that. Each copy is taken in
+ * once, when it is newer than the last one taken in from that device. This computer's own copy
+ * only with `ownToo`, as for `takeInNameChanges`.
  */
 export function applyCopy(store: FaceStore, copy: FaceCopy, ownToo = false): Applied | null {
   return runPausable(applyCopySteps(store, copy, ownToo));
@@ -906,18 +906,20 @@ function* applyCopySteps(store: FaceStore, copy: FaceCopy, ownToo: boolean): Pau
       }
       continue;
     }
-    const name = phone.confirmed ?? phone.person;
-    if (!name || takenOff(name)) continue;
-    const ownerName = p.assign[local.id] ? nameOf.get(p.assign[local.id]) : undefined;
-    if (ownerName !== undefined) {
-      if (foldPersonName(ownerName) !== foldPersonName(name)) result.conflicts++;
+    if (decided) {
+      const here = p.confirmed[local.id];
+      if (phone.confirmed && foldPersonName(here) !== foldPersonName(phone.confirmed)) result.conflicts++;
       continue;
     }
-    if (decided || p.blocked[local.id]?.some((n) => foldPersonName(n) === foldPersonName(name))) continue;
+    const name = phone.confirmed ?? phone.person;
+    if (!name || takenOff(name)) continue;
+    if (p.blocked[local.id]?.some((n) => foldPersonName(n) === foldPersonName(name))) continue;
+    // A grouping there is as automatic as one here, so it only fills a face with no named person.
+    const groupedHere = p.assign[local.id] ? nameOf.get(p.assign[local.id]) : undefined;
+    if (!phone.confirmed && groupedHere !== undefined) continue;
     const person = people.named(name);
     nameOf.set(person.id, person.name!);
     p.assign[local.id] = person.id;
-    // Only a name confirmed there is confirmed here: the other device's grouping is as automatic as this one's.
     if (phone.confirmed) p.confirmed[local.id] = person.name!;
     result.named++;
   }
@@ -1009,9 +1011,9 @@ function* applyCopySteps(store: FaceStore, copy: FaceCopy, ownToo: boolean): Pau
  * Takes the photos another device's face scan already finished as done here, with the faces it
  * found on them, so this computer does not scan them again: the two share the work. Only photos
  * of this library (`uidByLink`, link id to uid) that were not scanned here are taken. A face
- * comes with the name it has there; a face left out there, or one of another model's size, is
- * not taken, and the photo still counts as done. Answers how many photos were taken. This
- * computer's own copy only with `ownToo`, as for `takeInNameChanges`.
+ * comes with the name it has there, and a face left out there comes left out; one of another
+ * model's size is not taken, and the photo still counts as done. Answers how many photos were
+ * taken. This computer's own copy only with `ownToo`, as for `takeInNameChanges`.
  */
 export function adoptScanned(store: FaceStore, copy: FaceCopy, uidByLink: Map<string, string>, ownToo = false): number {
   return runPausable(adoptScannedSteps(store, copy, uidByLink, ownToo));
@@ -1051,8 +1053,15 @@ function* adoptScannedSteps(store: FaceStore, copy: FaceCopy, uidByLink: Map<str
   }
   let people = peopleByName(p);
   let takenOff = takenOffSince(p, copy.createdAt);
+  let rejected = new Set(p.rejected);
+  let leftOut = false;
+  const handBackRejected = () => {
+    if (leftOut) p.rejected = [...rejected];
+    leftOut = false;
+  };
   let adopted = 0;
   function* turn(): Generator<void, boolean, boolean> {
+    handBackRejected();
     if (adopted > 0) {
       store.markPeople();
       store.edits++;
@@ -1061,6 +1070,7 @@ function* adoptScannedSteps(store: FaceStore, copy: FaceCopy, uidByLink: Map<str
     if (store.people !== p || !store.isLoaded()) return false;
     people = peopleByName(p);
     takenOff = takenOffSince(p, copy.createdAt);
+    rejected = new Set(p.rejected);
     return true;
   }
   for (const key of copy.scanned) {
@@ -1069,7 +1079,7 @@ function* adoptScannedSteps(store: FaceStore, copy: FaceCopy, uidByLink: Map<str
     if (!uid || store.has(uid)) continue;
     const records: FaceRecord[] = [];
     for (const face of facesOf.get(key) ?? []) {
-      if (face.rejected || face.embedding.length !== FACE_EMBEDDING_DIM || face.index > MAX_FACE_INDEX) continue;
+      if (face.embedding.length !== FACE_EMBEDDING_DIM || face.index > MAX_FACE_INDEX) continue;
       const record: FaceRecord = {
         id: `${uid}#${face.index}`,
         uid,
@@ -1083,6 +1093,11 @@ function* adoptScannedSteps(store: FaceStore, copy: FaceCopy, uidByLink: Map<str
       records.push(record);
       const blocked = blocks.get(`${key}#${face.index}`);
       if (blocked) p.blocked[record.id] = blocked;
+      if (face.rejected) {
+        rejected.add(record.id);
+        leftOut = true;
+        continue;
+      }
       const name = face.confirmed ?? face.person;
       if (!name || blocked?.some((n) => foldPersonName(n) === foldPersonName(name))) continue;
       if (takenOff(name)) continue;
@@ -1093,6 +1108,7 @@ function* adoptScannedSteps(store: FaceStore, copy: FaceCopy, uidByLink: Map<str
     store.put(uid, records);
     adopted++;
   }
+  handBackRejected();
   if (adopted > 0) {
     store.markPeople();
     store.edits++;

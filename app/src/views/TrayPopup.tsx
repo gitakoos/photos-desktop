@@ -180,7 +180,7 @@ export function TrayPopup() {
   // Dismiss on click-outside: losing window focus hides the popup.
   useEffect(() => {
     function onBlur() {
-      void invoke("hide_tray_popup");
+      void invoke("hide_tray_popup", { blur: true });
     }
     window.addEventListener("blur", onBlur);
     return () => window.removeEventListener("blur", onBlur);

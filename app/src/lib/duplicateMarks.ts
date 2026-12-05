@@ -58,3 +58,22 @@ export function picksFrom(marks: Marks, groups: Group[]): { uids: string[]; keep
   }
   return out;
 }
+
+/**
+ * The marks after a band swept the page: in each of `groups`, the copies in `picked` are marked.
+ * A band over every copy of a group still leaves one, the first that was unmarked before (or the
+ * first copy). Groups not in `groups` keep their marks.
+ */
+export function marksFromPicked(marks: Marks, groups: Group[], picked: ReadonlySet<string>): Marks {
+  const next: Marks = new Map(marks);
+  for (const g of groups) {
+    const set = new Set(g.uids.filter((u) => picked.has(u)));
+    if (set.size === g.uids.length && set.size > 0) {
+      const before = marks.get(g.key);
+      set.delete(g.uids.find((u) => !before?.has(u)) ?? g.uids[0]);
+    }
+    if (set.size) next.set(g.key, set);
+    else next.delete(g.key);
+  }
+  return next;
+}

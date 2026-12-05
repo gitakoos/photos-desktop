@@ -29,7 +29,7 @@
 
 import { open, type FileHandle } from "node:fs/promises";
 
-import { findBox } from "./mp4Date.ts";
+import { findBox, type BoxSource } from "./mp4Date.ts";
 
 export type VideoTags = {
   latitude?: number;
@@ -37,6 +37,9 @@ export type VideoTags = {
   make?: string;
   model?: string;
 };
+
+/** A read of the file's bytes that failed, as opposed to bytes that hold no tags. */
+export class SourceError extends Error {}
 
 /** The most read of one tag box: far more than any phone writes there. */
 const MAX_READ = 1 << 20;
@@ -127,7 +130,20 @@ function udtaText(buf: Buffer, box: Box): string {
   return buf.toString("utf8", box.start + 4, Math.min(box.end, box.start + 4 + length));
 }
 
-async function readContent(fh: FileHandle, box: { start: number; end: number }): Promise<Buffer> {
+/** The place a 3GPP `loci` box records: after its language, name and role, longitude then latitude as 16.16 fixed point. */
+export function lociPlace(buf: Buffer, box: { start: number; end: number }): { latitude: number; longitude: number } | null {
+  let at = box.start + 6;
+  const wide = buf[at] === 0xfe && buf[at + 1] === 0xff;
+  while (at + (wide ? 1 : 0) < box.end && (wide ? buf.readUInt16BE(at) !== 0 : buf[at] !== 0)) at += wide ? 2 : 1;
+  at += (wide ? 2 : 1) + 1;
+  if (at + 8 > box.end) return null;
+  const longitude = buf.readInt32BE(at) / 65536;
+  const latitude = buf.readInt32BE(at + 4) / 65536;
+  if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return null;
+  return { latitude, longitude };
+}
+
+async function readContent(fh: BoxSource, box: { start: number; end: number }): Promise<Buffer> {
   const buf = Buffer.alloc(Math.max(0, Math.min(box.end - box.start, MAX_READ)));
   const { bytesRead } = await fh.read(buf, 0, buf.length, box.start);
   return buf.subarray(0, bytesRead);
@@ -136,9 +152,20 @@ async function readContent(fh: FileHandle, box: { start: number; end: number }):
 /** What a video's tags say of where and on what it was filmed; empty when they say nothing. */
 export async function readVideoTags(path: string): Promise<VideoTags> {
   let fh: FileHandle | undefined;
-  const tags: VideoTags = {};
   try {
     fh = await open(path, "r");
+    return await videoTagsIn(fh);
+  } catch {
+    return {}; // unreadable: nothing to tell
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+/** The same from any source of the file's bytes; throws only when the source does. */
+export async function videoTagsIn(fh: BoxSource): Promise<VideoTags> {
+  const tags: VideoTags = {};
+  try {
     const moov = await findBox(fh, 0, null, "moov");
     if (!moov) return tags;
     const keyed = new Map<string, string>();
@@ -148,11 +175,13 @@ export async function readVideoTags(path: string): Promise<VideoTags> {
       const buf = await readContent(fh, meta);
       keyedValues(buf, { type: "meta", at: 0, start: 0, end: buf.length }, keyed);
     }
+    let loci: { latitude: number; longitude: number } | null = null;
     const udta = await findBox(fh, moov.start, moov.end, "udta");
     if (udta) {
       const buf = await readContent(fh, udta);
       for (const b of boxes(buf, 0, buf.length)) {
         if (b.type === "meta") keyedValues(buf, b, keyed);
+        else if (b.type === "loci") loci ??= lociPlace(buf, b);
         else if (b.type === "©xyz" || b.type === "©mak" || b.type === "©mod") {
           const text = udtaText(buf, b).trim();
           if (text) plain.set(b.type.slice(1), text);
@@ -161,16 +190,15 @@ export async function readVideoTags(path: string): Promise<VideoTags> {
     }
     const place =
       keyed.get("com.apple.quicktime.location.ISO6709") ?? plain.get("xyz") ?? keyed.get("location");
-    const at = place ? parseIso6709(place) : null;
+    const at = (place ? parseIso6709(place) : null) ?? loci;
     if (at) Object.assign(tags, at);
     const make = (keyed.get("com.apple.quicktime.make") ?? plain.get("mak") ?? "").trim();
     const model = (keyed.get("com.apple.quicktime.model") ?? plain.get("mod") ?? "").trim();
     if (make) tags.make = make;
     if (model) tags.model = model;
-  } catch {
-    // not an MP4 or MOV, or unreadable: nothing to tell
-  } finally {
-    await fh?.close().catch(() => {});
+  } catch (e) {
+    if (e instanceof SourceError) throw e;
+    // not an MP4 or MOV: nothing to tell
   }
   return tags;
 }

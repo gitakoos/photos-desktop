@@ -28,8 +28,9 @@
 // fine because it decodes the video itself, which is why this went unnoticed.
 //
 // The frame is asked of Windows rather than decoded here, the same trade `local_file`
-// already makes for HEIC: whatever the machine can open, this can use, and whatever it
-// cannot is reported as nothing rather than answered by a decoder shipped in this app.
+// makes for a still the webview cannot draw: whatever the machine can open, this can use,
+// and whatever it cannot is reported as nothing rather than answered by a decoder shipped
+// in this app.
 // `IShellItemImageFactory` is the way in, so what gets uploaded is the picture Explorer
 // itself shows for that file, which also makes the result predictable to the person who
 // dragged it in.
@@ -55,9 +56,12 @@
 // decoders it and its codecs extension carry. The trade is the same one: nothing is
 // decoded by code shipped here, and a file the machine cannot play gets no frame. Unlike
 // the shell, GStreamer can seek, so the picture is taken a moment in rather than from an
-// opening frame that is often black. The three stills come from the runtime too: HEIC and
-// HEIF from its libheif, whose FFmpeg plugin decodes the HEVC in them once the codecs
-// extension is present, and DNG from the JPEG preview every DNG embeds for exactly this.
+// opening frame that is often black. HEIC and HEIF stills come from the runtime's libheif,
+// whose FFmpeg plugin decodes the HEVC in them once the codecs extension is present.
+//
+// What the machine's own decoders cannot draw is drawn here on every system: a camera RAW from
+// the JPEG preview it embeds (raw_still.rs), a HEIC, HEIF, JPEG XL or BMP still and a video by
+// the app's ffmpeg, the one the viewer opens such a file with.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -122,23 +126,6 @@ fn duration_seconds(hundred_ns: u64) -> Option<f64> {
     Some((hundred_ns as f64 / 10_000.0).round() / 1_000.0)
 }
 
-/// The extensions worth asking Windows about.
-///
-/// The sidecar's own tables are the authority here, not this list: these are exactly the
-/// types it accepts for upload and cannot open itself, which is every video it takes
-/// plus the three stills sharp has no decoder for. That makes it the right list for the
-/// metadata too: the files sharp can decode have their dimensions read off the decode
-/// the sidecar already does, and only these need asking about. Drift is not dangerous in
-/// either direction, which is why one list can be kept here rather than plumbed across
-/// the channel: a type named here that the sidecar will not upload costs one wasted frame
-/// that the sweep collects, and one missing from here uploads with no thumbnail.
-const NEEDS_WINDOWS_FRAME: &[&str] = &[
-    // Video, all of it: sharp decodes stills only.
-    "mp4", "mov", "m4v", "webm", "mkv", "3gp",
-    // Stills sharp cannot decode either, which had the same blank tile for the same
-    // reason and are fixed by the same call.
-    "heic", "heif", "dng",
-];
 
 /// The longest edge asked of Windows.
 ///
@@ -157,9 +144,18 @@ const FRAME_EDGE: i32 = 1920;
 /// only contend.
 const FRAME_WORKERS: usize = 4;
 
-/// Whether Windows should be asked for a picture of this one.
-fn needs_windows_frame(ext: &str) -> bool {
-    NEEDS_WINDOWS_FRAME.contains(&ext)
+/// Whether the host should picture this one: every type the upload takes (file_types.rs) that the
+/// sidecar's sharp cannot decode, which is every video and every still but the common ones. That
+/// makes it the right set for the metadata too: the files sharp decodes have their dimensions read
+/// off the decode the sidecar already does, and only these need asking about.
+fn needs_host_frame(ext: &str) -> bool {
+    crate::file_types::is_upload_extension(ext) && !crate::file_types::SHARP_DECODES.contains(&ext)
+}
+
+/// `needs_host_frame` for a file on disk, whose content also decides for an extension source code shares.
+fn wants_frame(path: &Path) -> bool {
+    let ext = local_file::extension_of(&path.to_string_lossy());
+    needs_host_frame(&ext) && crate::file_types::is_media_file(path, &ext)
 }
 
 /// One file to fetch a frame for.
@@ -210,7 +206,7 @@ fn frame_candidates(paths: &[String]) -> Vec<String> {
         };
         if info.is_dir() {
             collect_folder_candidates(Path::new(path), 0, &mut out);
-        } else if needs_windows_frame(&local_file::extension_of(path)) {
+        } else if wants_frame(Path::new(path)) {
             out.push(path.clone());
         }
     }
@@ -234,7 +230,7 @@ fn collect_folder_candidates(dir: &Path, depth: usize, out: &mut Vec<String>) {
         let full = dir.join(&name);
         if kind.is_dir() {
             collect_folder_candidates(&full, depth + 1, out);
-        } else if kind.is_file() && needs_windows_frame(&local_file::extension_of(&name.to_string_lossy())) {
+        } else if kind.is_file() && wants_frame(&full) {
             out.push(full.to_string_lossy().into_owned());
         }
     }
@@ -409,14 +405,20 @@ fn grab_chunk(jobs: &[FrameJob], out: &mut [(bool, MediaInfo)]) {
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) };
     if let Ok(factory) = factory {
         for (job, (made, info)) in jobs.iter().zip(out.iter_mut()) {
-            let Ok(item) = shell_item(&job.src) else {
-                continue;
-            };
-            // Asked for first and kept whatever the picture does: the two answers are
-            // independent, and a container the machine can describe but not draw still
-            // knows how long it is.
-            *info = probe_media(&item);
-            *made = grab_one(&factory, &item, &job.dest).is_ok();
+            if let Ok(item) = shell_item(&job.src) {
+                // Asked for first and kept whatever the picture does: the two answers are
+                // independent, and a container the machine can describe but not draw still
+                // knows how long it is.
+                *info = probe_media(&item);
+                *made = grab_one(&factory, &item, &job.dest).is_ok();
+            }
+            if !*made {
+                let (drawn, own) = drawn_here(job);
+                *made = drawn;
+                if info.is_empty() {
+                    *info = own;
+                }
+            }
             if !*made {
                 // A half-written file would otherwise sit in the folder until the next
                 // start, and the sidecar would hand sharp a truncated JPEG.
@@ -429,6 +431,41 @@ fn grab_chunk(jobs: &[FrameJob], out: &mut [(bool, MediaInfo)]) {
     // nothing else will ever run on it.
     if hr.is_ok() {
         unsafe { CoUninitialize() };
+    }
+}
+
+/// How long the app's ffmpeg may take over one upload picture, so one bad file cannot stall a drop.
+const FFMPEG_FRAME_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The upload picture of a HEIC, HEIF, JPEG XL or BMP still drawn by the app's ffmpeg, for one the
+/// platform's own decoder could not draw. False for anything else.
+fn still_by_ffmpeg(job: &FrameJob) -> bool {
+    crate::video_compress::ff::draws_still(&job.src)
+        && crate::video_compress::ff::still(&job.src, &job.dest, Some(FRAME_EDGE as u32), FFMPEG_FRAME_LIMIT)
+}
+
+/// The upload picture of a camera RAW, its embedded preview, and for a DNG the image's size.
+fn raw_by_preview(job: &FrameJob) -> (bool, MediaInfo) {
+    let ext = local_file::extension_of(&job.src.to_string_lossy());
+    let (made, size) = crate::raw_still::write_jpeg(&job.src, &ext, &job.dest);
+    let mut info = MediaInfo::default();
+    if let Some((width, height)) = size {
+        info.width = Some(width);
+        info.height = Some(height);
+    }
+    (made, info)
+}
+
+/// The picture this app draws itself of a file the platform's decoders could not: a RAW's preview,
+/// a still or a video by the app's ffmpeg, with what that learned of the file.
+fn drawn_here(job: &FrameJob) -> (bool, MediaInfo) {
+    let ext = local_file::extension_of(&job.src.to_string_lossy());
+    if crate::file_types::is_raw_extension(&ext) {
+        raw_by_preview(job)
+    } else if crate::file_types::is_video_extension(&ext) {
+        ff_video_frame(&job.src, &job.dest)
+    } else {
+        (still_by_ffmpeg(job), MediaInfo::default())
     }
 }
 
@@ -450,7 +487,7 @@ fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
 }
 
 /// The same workers off Windows, under the same bound on how many files are decoded at
-/// once: a video asked of GStreamer, and each of the three stills of its own decoder.
+/// once: a video asked of GStreamer, a HEIC or HEIF of libheif, and the rest drawn here.
 #[cfg(target_os = "linux")]
 fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
     let mut out = vec![(false, MediaInfo::default()); jobs.len()];
@@ -465,11 +502,22 @@ fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
         for (jobs, out) in jobs.chunks(chunk).zip(out.chunks_mut(chunk)) {
             scope.spawn(move || {
                 for (job, slot) in jobs.iter().zip(out.iter_mut()) {
-                    *slot = match local_file::extension_of(&job.src.to_string_lossy()).as_str() {
-                        "heic" | "heif" => still_media::heif(&job.src, &job.dest),
-                        "dng" => still_media::dng(&job.src, &job.dest),
-                        _ if videos => gst_media::frame(&job.src, &job.dest),
-                        _ => (false, MediaInfo::default()),
+                    let ext = local_file::extension_of(&job.src.to_string_lossy());
+                    *slot = match ext.as_str() {
+                        "heic" | "heif" | "hif" => {
+                            let (made, info) = still_media::heif(&job.src, &job.dest);
+                            (made || still_by_ffmpeg(job), info)
+                        }
+                        _ if videos && crate::file_types::is_video_extension(&ext) => {
+                            let (made, info) = gst_media::frame(&job.src, &job.dest);
+                            if made {
+                                (made, info)
+                            } else {
+                                let (drawn, own) = ff_video_frame(&job.src, &job.dest);
+                                (drawn, if info.is_empty() { own } else { info })
+                            }
+                        }
+                        _ => drawn_here(job),
                     };
                     if !slot.0 {
                         let _ = std::fs::remove_file(&job.dest);
@@ -481,8 +529,8 @@ fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
     out
 }
 
-/// The same workers on macOS: a video, and a HEIC or HEIF still, drawn by the app's own
-/// ffmpeg (video_compress.rs), and a DNG from the preview it embeds.
+/// The same workers on macOS, every picture drawn here: a video and a HEIC, HEIF, JPEG XL or BMP
+/// still by the app's own ffmpeg (video_compress.rs), and a RAW from the preview it embeds.
 #[cfg(target_os = "macos")]
 fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
     let mut out = vec![(false, MediaInfo::default()); jobs.len()];
@@ -494,11 +542,7 @@ fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
         for (jobs, out) in jobs.chunks(chunk).zip(out.chunks_mut(chunk)) {
             scope.spawn(move || {
                 for (job, slot) in jobs.iter().zip(out.iter_mut()) {
-                    *slot = match local_file::extension_of(&job.src.to_string_lossy()).as_str() {
-                        "dng" => still_media::dng(&job.src, &job.dest),
-                        "heic" | "heif" => (crate::video_compress::picture(&job.src, &job.dest, FRAME_EDGE as u32, 0.0), MediaInfo::default()),
-                        _ => ff_video_frame(&job.src, &job.dest),
-                    };
+                    *slot = drawn_here(job);
                     if !slot.0 {
                         let _ = std::fs::remove_file(&job.dest);
                     }
@@ -509,11 +553,10 @@ fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
     out
 }
 
-/// A video's picture and description on macOS, both from the app's own ffmpeg. Described
-/// first and kept whatever the picture does, as on the other systems. The picture is taken a
-/// tenth of the way in and never later than a second, past the black of a fade-in, as
-/// GStreamer takes it on Linux.
-#[cfg(target_os = "macos")]
+/// A video's picture and description from the app's own ffmpeg: on macOS always, elsewhere for one
+/// the shell or GStreamer could not draw. Described first and kept whatever the picture does, as
+/// on the other systems. The picture is taken a tenth of the way in and never later than a second,
+/// past the black of a fade-in, as GStreamer takes it on Linux.
 fn ff_video_frame(src: &Path, dest: &Path) -> (bool, MediaInfo) {
     let mut info = MediaInfo::default();
     let mut at = 0.0;
@@ -656,16 +699,13 @@ mod gst_media {
     }
 }
 
-/// The three stills sharp cannot open, each answered from what the runtime carries.
-#[cfg(not(windows))]
+/// A HEIC or HEIF still answered from the libheif the runtime carries.
+#[cfg(target_os = "linux")]
 mod still_media {
     use std::path::Path;
 
-    #[cfg(target_os = "linux")]
-    use super::fit;
-    use super::{dng, MediaInfo};
+    use super::{fit, MediaInfo};
 
-    #[cfg(target_os = "linux")]
     /// A HEIC or HEIF still: the primary image, decoded upright (libheif applies the
     /// container's rotation and mirroring), fitted to `FRAME_EDGE` and written as a JPEG.
     /// Its size is the one after those transformations, the size every viewer draws.
@@ -704,25 +744,6 @@ mod still_media {
         (made, info)
     }
 
-    /// A DNG still: the largest JPEG preview it embeds, handed over as it is. The DNG's
-    /// own orientation goes into that JPEG as an EXIF tag, which the sidecar's sharp
-    /// applies the way it does for any photo.
-    pub fn dng(src: &Path, dest: &Path) -> (bool, MediaInfo) {
-        let Some(found) = dng::read(src) else {
-            return (false, MediaInfo::default());
-        };
-        let mut info = MediaInfo::default();
-        if let Some((width, height)) = found.size {
-            info.width = Some(width);
-            info.height = Some(height);
-        }
-        let made = found
-            .preview
-            .is_some_and(|jpeg| std::fs::write(dest, dng::with_orientation(&jpeg, found.orientation)).is_ok());
-        (made, info)
-    }
-
-    #[cfg(target_os = "linux")]
     /// Tightly packed RGB rows out of a plane whose rows may be padded, as a JPEG.
     fn write_jpeg(dest: &Path, data: &[u8], stride: usize, width: u32, height: u32) -> Option<()> {
         let (w, h) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
@@ -747,252 +768,6 @@ fn fit(width: u32, height: u32) -> (u32, u32) {
     }
     let scale = |v: u32| ((v as u64 * edge + long / 2) / long).max(1) as u32;
     (scale(width), scale(height))
-}
-
-/// What a DNG carries besides its raw data: the preview JPEG every DNG writer embeds, and
-/// the size of the image itself.
-///
-/// A DNG is a TIFF. Its first directory usually holds a small thumbnail and points, through
-/// SubIFDs, at the raw data and at larger previews; which one is which is told by the
-/// NewSubfileType bit and the photometric interpretation. Only directories and their
-/// entries are read, never the raw data, so a 60 MB file costs a few kilobytes of reads.
-#[cfg(not(windows))]
-mod dng {
-    use std::collections::HashSet;
-    use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom};
-    use std::path::Path;
-
-    const NEW_SUBFILE_TYPE: u16 = 0x00FE;
-    const IMAGE_WIDTH: u16 = 0x0100;
-    const IMAGE_LENGTH: u16 = 0x0101;
-    const COMPRESSION: u16 = 0x0103;
-    const PHOTOMETRIC: u16 = 0x0106;
-    const STRIP_OFFSETS: u16 = 0x0111;
-    const ORIENTATION: u16 = 0x0112;
-    const STRIP_BYTE_COUNTS: u16 = 0x0117;
-    const SUB_IFDS: u16 = 0x014A;
-    const JPEG_OFFSET: u16 = 0x0201;
-    const JPEG_LENGTH: u16 = 0x0202;
-    const DEFAULT_CROP_SIZE: u16 = 0xC620;
-
-    /// Colour-filter-array and linear raw data. A DNG stores these JPEG-compressed too
-    /// (lossless JPEG), and that is the one JPEG here that must never be taken as a picture.
-    const RAW_PHOTOMETRICS: [u32; 2] = [32803, 34892];
-
-    /// How many directories are read at most. A real DNG has a handful, and a loop or a
-    /// hostile file must not keep this reading.
-    const MAX_IFDS: usize = 32;
-    /// The largest preview taken: far above any real one, far below memory trouble.
-    const MAX_PREVIEW: u32 = 64 << 20;
-
-    pub struct Dng {
-        pub preview: Option<Vec<u8>>,
-        /// The image's size as it is displayed, its orientation applied.
-        pub size: Option<(u32, u32)>,
-        pub orientation: u16,
-    }
-
-    #[derive(Default)]
-    struct Ifd {
-        subfile: u32,
-        width: u32,
-        height: u32,
-        compression: u32,
-        photometric: u32,
-        strips: Vec<u32>,
-        strip_counts: Vec<u32>,
-        jpeg_offset: u32,
-        jpeg_length: u32,
-        crop: Option<(u32, u32)>,
-        orientation: u32,
-        sub_ifds: Vec<u32>,
-    }
-
-    struct Tiff {
-        file: File,
-        len: u64,
-        big_endian: bool,
-    }
-
-    impl Tiff {
-        fn bytes(&mut self, at: u64, n: usize) -> Option<Vec<u8>> {
-            if at.checked_add(n as u64)? > self.len {
-                return None;
-            }
-            self.file.seek(SeekFrom::Start(at)).ok()?;
-            let mut out = vec![0; n];
-            self.file.read_exact(&mut out).ok()?;
-            Some(out)
-        }
-
-        fn u16_from(&self, b: &[u8]) -> u16 {
-            let b = [b[0], b[1]];
-            if self.big_endian { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
-        }
-
-        fn u32_from(&self, b: &[u8]) -> u32 {
-            let b = [b[0], b[1], b[2], b[3]];
-            if self.big_endian { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
-        }
-
-        fn u16_at(&mut self, at: u64) -> Option<u16> {
-            let b = self.bytes(at, 2)?;
-            Some(self.u16_from(&b))
-        }
-
-        fn u32_at(&mut self, at: u64) -> Option<u32> {
-            let b = self.bytes(at, 4)?;
-            Some(self.u32_from(&b))
-        }
-
-        /// One entry's tag and its values as whole numbers: SHORT, LONG, IFD and RATIONAL
-        /// (as numerator over denominator), which covers every tag read here. Anything else
-        /// comes back empty and is ignored.
-        fn entry(&mut self, at: u64) -> Option<(u16, Vec<u32>)> {
-            let head = self.bytes(at, 8)?;
-            let tag = self.u16_from(&head[0..2]);
-            let size = match self.u16_from(&head[2..4]) {
-                3 => 2,
-                4 | 13 => 4,
-                5 => 8,
-                _ => return Some((tag, Vec::new())),
-            };
-            let count = self.u32_from(&head[4..8]) as usize;
-            if count == 0 || count > 1024 {
-                return Some((tag, Vec::new()));
-            }
-            let total = size * count;
-            let from = if total <= 4 { at + 8 } else { self.u32_at(at + 8)? as u64 };
-            let raw = self.bytes(from, total)?;
-            let values = raw
-                .chunks(size)
-                .map(|c| match size {
-                    2 => self.u16_from(c) as u32,
-                    4 => self.u32_from(c),
-                    _ => self.u32_from(&c[0..4]) / self.u32_from(&c[4..8]).max(1),
-                })
-                .collect();
-            Some((tag, values))
-        }
-
-        /// One directory, and the offset of the next one in its chain.
-        fn ifd(&mut self, at: u64) -> Option<(Ifd, u32)> {
-            let count = self.u16_at(at)? as u64;
-            if count > 512 {
-                return None;
-            }
-            let mut ifd = Ifd::default();
-            for i in 0..count {
-                let Some((tag, values)) = self.entry(at + 2 + i * 12) else {
-                    continue;
-                };
-                let first = values.first().copied().unwrap_or(0);
-                match tag {
-                    NEW_SUBFILE_TYPE => ifd.subfile = first,
-                    IMAGE_WIDTH => ifd.width = first,
-                    IMAGE_LENGTH => ifd.height = first,
-                    COMPRESSION => ifd.compression = first,
-                    PHOTOMETRIC => ifd.photometric = first,
-                    STRIP_OFFSETS => ifd.strips = values,
-                    STRIP_BYTE_COUNTS => ifd.strip_counts = values,
-                    ORIENTATION => ifd.orientation = first,
-                    SUB_IFDS => ifd.sub_ifds = values,
-                    JPEG_OFFSET => ifd.jpeg_offset = first,
-                    JPEG_LENGTH => ifd.jpeg_length = first,
-                    DEFAULT_CROP_SIZE if values.len() == 2 => ifd.crop = Some((values[0], values[1])),
-                    _ => {}
-                }
-            }
-            let next = self.u32_at(at + 2 + count * 12).unwrap_or(0);
-            Some((ifd, next))
-        }
-    }
-
-    impl Ifd {
-        /// Where this directory's picture sits, if it is a JPEG preview rather than raw data:
-        /// the old-style JPEGInterchangeFormat pair, or a single JPEG-compressed strip.
-        fn jpeg(&self) -> Option<(u32, u32)> {
-            if RAW_PHOTOMETRICS.contains(&self.photometric) {
-                return None;
-            }
-            if self.jpeg_offset > 0 && self.jpeg_length > 0 {
-                return Some((self.jpeg_offset, self.jpeg_length));
-            }
-            let single = self.strips.len() == 1 && self.strip_counts.len() == 1;
-            (matches!(self.compression, 6 | 7) && single).then(|| (self.strips[0], self.strip_counts[0]))
-        }
-    }
-
-    pub fn read(path: &Path) -> Option<Dng> {
-        let file = File::open(path).ok()?;
-        let len = file.metadata().ok()?.len();
-        let mut tiff = Tiff { file, len, big_endian: false };
-        tiff.big_endian = match tiff.bytes(0, 4)?.as_slice() {
-            b"II*\0" => false,
-            b"MM\0*" => true,
-            _ => return None,
-        };
-        let first = tiff.u32_at(4)?;
-
-        // The first directory's chain and every SubIFD under it, none of them twice.
-        let mut pending = vec![first];
-        let mut seen = HashSet::new();
-        let mut ifds = Vec::new();
-        while let Some(at) = pending.pop() {
-            if at == 0 || ifds.len() >= MAX_IFDS || !seen.insert(at) {
-                continue;
-            }
-            let Some((ifd, next)) = tiff.ifd(at as u64) else {
-                continue;
-            };
-            pending.push(next);
-            pending.extend(ifd.sub_ifds.iter().rev().copied());
-            ifds.push(ifd);
-        }
-        let first = ifds.first()?;
-        let orientation = Some(first.orientation).filter(|o| (1..=8).contains(o)).unwrap_or(1) as u16;
-
-        // The image itself is the directory not marked as a reduced-resolution copy.
-        let size = ifds
-            .iter()
-            .filter(|i| i.subfile & 1 == 0 && i.width > 0 && i.height > 0)
-            .max_by_key(|i| i.width as u64 * i.height as u64)
-            .map(|i| i.crop.filter(|&(w, h)| w > 0 && h > 0).unwrap_or((i.width, i.height)))
-            // Orientations 5 to 8 all turn the picture a quarter, which swaps its edges.
-            .map(|(w, h)| if orientation >= 5 { (h, w) } else { (w, h) });
-
-        let preview = ifds
-            .iter()
-            .filter_map(|i| i.jpeg().map(|(at, n)| (i.width as u64 * i.height as u64, n, at)))
-            .filter(|&(_, n, _)| n <= MAX_PREVIEW)
-            .max()
-            .and_then(|(_, n, at)| tiff.bytes(at as u64, n as usize))
-            .filter(|jpeg| jpeg.starts_with(&[0xFF, 0xD8]));
-
-        Some(Dng { preview, size, orientation })
-    }
-
-    /// The JPEG with an EXIF segment carrying `orientation` put first, so whatever opens it
-    /// turns it the way the DNG says. Upright (1) or out of range leaves it untouched.
-    pub fn with_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
-        if !(2..=8).contains(&orientation) || !jpeg.starts_with(&[0xFF, 0xD8]) {
-            return jpeg.to_vec();
-        }
-        let mut out = Vec::with_capacity(jpeg.len() + 36);
-        out.extend_from_slice(&[0xFF, 0xD8]);
-        // APP1, 34 bytes: its own length, "Exif\0\0", a big-endian TIFF header, and one
-        // directory holding the single Orientation entry.
-        out.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x22]);
-        out.extend_from_slice(b"Exif\0\0");
-        out.extend_from_slice(&[b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08]);
-        out.extend_from_slice(&[0x00, 0x01]);
-        out.extend_from_slice(&[0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01]);
-        out.extend_from_slice(&orientation.to_be_bytes());
-        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        out.extend_from_slice(&jpeg[2..]);
-        out
-    }
 }
 
 /// Whether an `image-orientation` tag turns the picture a quarter, which swaps its edges.
@@ -1087,24 +862,36 @@ mod tests {
     }
 
     #[test]
-    fn only_what_the_sidecar_cannot_thumbnail_itself_is_asked_of_windows() {
+    fn only_what_the_sidecar_cannot_thumbnail_itself_is_pictured_here() {
         // Every video the sidecar accepts for upload.
-        for ext in ["mp4", "mov", "m4v", "webm", "mkv", "3gp"] {
-            assert!(needs_windows_frame(ext), "{ext} uploads with no thumbnail");
+        for (ext, mime) in crate::file_types::FILE_TYPES.iter().filter(|(_, m)| m.starts_with("video/")) {
+            assert!(needs_host_frame(ext), "{ext} ({mime}) uploads with no thumbnail");
         }
-        // And the three stills sharp has no decoder for.
-        for ext in ["heic", "heif", "dng"] {
-            assert!(needs_windows_frame(ext), "{ext} uploads with no thumbnail");
+        // And every still sharp has no decoder for.
+        for ext in ["heic", "heif", "hif", "bmp", "jxl", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "srw", "3fr"] {
+            assert!(needs_host_frame(ext), "{ext} uploads with no thumbnail");
         }
         // What sharp handles itself must never come here: that path already produces
         // correct thumbnails and a frame would only displace one.
-        for ext in ["jpg", "jpeg", "png", "webp", "gif", "avif", "tif", "tiff"] {
-            assert!(!needs_windows_frame(ext), "{ext} belongs to sharp");
+        for ext in crate::file_types::SHARP_DECODES {
+            assert!(!needs_host_frame(ext), "{ext} belongs to sharp");
         }
         // The caller lowercases, as everywhere else here.
-        assert!(!needs_windows_frame("MP4"));
-        assert!(!needs_windows_frame(""));
-        assert!(!needs_windows_frame("exe"));
+        assert!(!needs_host_frame("MP4"));
+        assert!(!needs_host_frame(""));
+        assert!(!needs_host_frame("exe"));
+    }
+
+    #[test]
+    fn a_typescript_source_is_no_candidate_and_a_transport_stream_is() {
+        let tree = TempTree::new("ts", &["index.ts"]);
+        let mut stream = vec![0u8; 600];
+        stream[0] = 0x47;
+        stream[188] = 0x47;
+        std::fs::write(tree.0.join("clip.ts"), stream).unwrap();
+        std::fs::write(tree.0.join("index.ts"), "export const a = 1;\n".repeat(40)).unwrap();
+
+        assert_eq!(frame_candidates(&[tree.path()]), vec![tree.0.join("clip.ts").to_string_lossy().into_owned()]);
     }
 
     #[test]
@@ -1122,12 +909,12 @@ mod tests {
     #[test]
     fn a_mixed_folder_yields_its_videos_and_leaves_its_photos_to_sharp() {
         // The album case: a folder becomes one, and its contents upload individually.
-        let tree = TempTree::new("album", &["a.jpg", "b.mp4", "c.png", "d.mov", "e.heic"]);
+        let tree = TempTree::new("album", &["a.jpg", "b.mp4", "c.png", "d.mov", "e.heic", "f.CR3", "g.wmv", "h.jxl"]);
         let mut found = frame_candidates(&[tree.path()]);
         found.sort();
 
         let expect = |name: &str| Path::new(&tree.path()).join(name).to_string_lossy().into_owned();
-        assert_eq!(found, vec![expect("b.mp4"), expect("d.mov"), expect("e.heic")]);
+        assert_eq!(found, vec![expect("b.mp4"), expect("d.mov"), expect("e.heic"), expect("f.CR3"), expect("g.wmv"), expect("h.jxl")]);
     }
 
     #[test]
@@ -1266,132 +1053,6 @@ mod tests {
         assert_eq!(fit(1920, 1080), (1920, 1080));
         assert_eq!(fit(800, 600), (800, 600), "a small picture is never stretched");
         assert_eq!(fit(100_000, 10), (1920, 1), "a sliver keeps at least a pixel");
-    }
-
-    /// A little-endian TIFF directory entry whose value fits its own four bytes.
-    #[cfg(not(windows))]
-    fn le_entry(tag: u16, kind: u16, count: u32, value: u32) -> Vec<u8> {
-        [tag.to_le_bytes().as_slice(), &kind.to_le_bytes(), &count.to_le_bytes(), &value.to_le_bytes()].concat()
-    }
-
-    #[cfg(not(windows))]
-    fn le_ifd(entries: &[Vec<u8>], next: u32) -> Vec<u8> {
-        let mut out = (entries.len() as u16).to_le_bytes().to_vec();
-        entries.iter().for_each(|e| out.extend_from_slice(e));
-        out.extend_from_slice(&next.to_le_bytes());
-        out
-    }
-
-    /// A DNG laid out the way real ones are: a small uncompressed thumbnail first, turned a
-    /// quarter, pointing at the raw data (itself JPEG-compressed, as lossless DNGs are) and
-    /// at a larger JPEG preview.
-    #[cfg(not(windows))]
-    fn synthetic_dng(raw: &[u8], preview: &[u8]) -> Vec<u8> {
-        const SHORT: u16 = 3;
-        const LONG: u16 = 4;
-        let size = |entries: usize| (2 + entries * 12 + 4) as u32;
-        let ifd0 = 8u32;
-        let subs = ifd0 + size(7);
-        let raw_ifd = subs + 8;
-        let preview_ifd = raw_ifd + size(8);
-        let raw_at = preview_ifd + size(7);
-        let preview_at = raw_at + raw.len() as u32;
-
-        let mut out = b"II*\0".to_vec();
-        out.extend_from_slice(&ifd0.to_le_bytes());
-        out.extend(le_ifd(
-            &[
-                le_entry(0x00FE, LONG, 1, 1),
-                le_entry(0x0100, SHORT, 1, 256),
-                le_entry(0x0101, SHORT, 1, 171),
-                le_entry(0x0103, SHORT, 1, 1),
-                le_entry(0x0106, SHORT, 1, 2),
-                le_entry(0x0112, SHORT, 1, 6),
-                le_entry(0x014A, LONG, 2, subs),
-            ],
-            0,
-        ));
-        out.extend_from_slice(&raw_ifd.to_le_bytes());
-        out.extend_from_slice(&preview_ifd.to_le_bytes());
-        out.extend(le_ifd(
-            &[
-                le_entry(0x00FE, LONG, 1, 0),
-                le_entry(0x0100, LONG, 1, 4032),
-                le_entry(0x0101, LONG, 1, 3024),
-                le_entry(0x0103, SHORT, 1, 7),
-                le_entry(0x0106, SHORT, 1, 32803),
-                le_entry(0x0111, LONG, 1, raw_at),
-                le_entry(0x0117, LONG, 1, raw.len() as u32),
-                le_entry(0xC620, SHORT, 2, 4000 | (3000 << 16)),
-            ],
-            0,
-        ));
-        out.extend(le_ifd(
-            &[
-                le_entry(0x00FE, LONG, 1, 1),
-                le_entry(0x0100, LONG, 1, 1024),
-                le_entry(0x0101, LONG, 1, 768),
-                le_entry(0x0103, SHORT, 1, 7),
-                le_entry(0x0106, SHORT, 1, 6),
-                le_entry(0x0111, LONG, 1, preview_at),
-                le_entry(0x0117, LONG, 1, preview.len() as u32),
-            ],
-            0,
-        ));
-        assert_eq!(out.len() as u32, raw_at, "the fixture's own layout");
-        out.extend_from_slice(raw);
-        out.extend_from_slice(preview);
-        out
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn a_dng_yields_its_largest_preview_never_its_raw_data() {
-        // The raw data starts like a JPEG too (lossless JPEG), which is the trap.
-        let raw = [&[0xFFu8, 0xD8][..], b"RAW SENSOR DATA", &[0xFF, 0xD9]].concat();
-        let preview = [&[0xFFu8, 0xD8, 0xFF, 0xE0][..], b"THE PREVIEW", &[0xFF, 0xD9]].concat();
-        let tree = TempTree::new("dng", &[]);
-        let src = tree.0.join("shot.dng");
-        std::fs::write(&src, synthetic_dng(&raw, &preview)).unwrap();
-
-        let found = dng::read(&src).expect("a DNG");
-        assert_eq!(found.preview.as_deref(), Some(preview.as_slice()));
-        assert_eq!(found.orientation, 6);
-        // The crop size, turned upright by the quarter turn.
-        assert_eq!(found.size, Some((3000, 4000)));
-
-        let dest = tree.0.join("frame.jpg");
-        let (made, info) = still_media::dng(&src, &dest);
-        assert!(made);
-        assert_eq!((info.width, info.height), (Some(3000), Some(4000)));
-        assert!(info.duration_sec.is_none());
-        assert_eq!(std::fs::read(&dest).unwrap(), dng::with_orientation(&preview, 6));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn a_file_that_is_not_a_tiff_is_no_dng() {
-        let tree = TempTree::new("notdng", &["fake.dng"]);
-        assert!(dng::read(&tree.0.join("fake.dng")).is_none());
-        let (made, info) = still_media::dng(&tree.0.join("fake.dng"), &tree.0.join("out.jpg"));
-        assert!(!made && info.is_empty());
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn the_orientation_is_written_as_the_first_exif_segment() {
-        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9];
-        let out = dng::with_orientation(&jpeg, 6);
-        assert_eq!(&out[..4], &[0xFF, 0xD8, 0xFF, 0xE1]);
-        assert_eq!(u16::from_be_bytes([out[4], out[5]]), 34, "the segment's own length");
-        assert_eq!(&out[6..12], b"Exif\0\0");
-        assert_eq!(&out[12..16], b"MM\0*");
-        assert_eq!(&out[22..24], &[0x01, 0x12], "the Orientation tag");
-        assert_eq!(u16::from_be_bytes([out[30], out[31]]), 6);
-        assert_eq!(&out[38..], &jpeg[2..], "the picture follows untouched");
-        // Upright or nonsense leaves the JPEG as it was.
-        assert_eq!(dng::with_orientation(&jpeg, 1), jpeg.to_vec());
-        assert_eq!(dng::with_orientation(&jpeg, 9), jpeg.to_vec());
     }
 
     /// The real libheif of this machine. The fixture is HEVC, what an iPhone writes, where

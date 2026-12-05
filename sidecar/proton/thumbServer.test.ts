@@ -21,9 +21,9 @@
  */
 
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 
-import { NOT_STREAMABLE_STATUS, serverLogTick, startThumbServer, stopThumbServer, takeServerStats } from "./thumbServer.ts";
+import { NOT_STREAMABLE_STATUS, listenInDynamicRange, serverLogTick, startThumbServer, stopThumbServer, takeServerStats } from "./thumbServer.ts";
 import { diag } from "./diag.ts";
 import { NOT_STREAMABLE, videoFromBytes, type VideoSource } from "./videoStream.ts";
 
@@ -223,6 +223,73 @@ describe("the loopback thumbnail server", () => {
       expect((await get(plain + encodeURIComponent(UID) + "/v")).status).toBe(404);
     });
 
+    it("starts no conversion for HEAD, a bad start, or without the app's ffmpeg", async () => {
+      vi.stubEnv("PFP_FFMPEG", "");
+      const base = await startThumbServer(source, undefined, videos);
+      const converted = base + encodeURIComponent(UID) + "/c";
+
+      expect((await get(converted, { method: "HEAD" })).status).toBe(405);
+      expect((await get(converted + "?ss=-4")).status).toBe(400);
+      expect((await get(converted + "?ss=4")).status).toBe(404);
+      vi.unstubAllEnvs();
+    });
+
+    it("answers a conversion of a video that can never be streamed as the stream does", async () => {
+      // Any file that is there stands in for the app's ffmpeg; nothing is run for this answer.
+      vi.stubEnv("PFP_FFMPEG", process.execPath);
+      const base = await startThumbServer(source, undefined, async (uid) => (uid === UID ? NOT_STREAMABLE : null));
+
+      expect((await get(base + encodeURIComponent(UID) + "/c")).status).toBe(NOT_STREAMABLE_STATUS);
+      expect((await get(base + encodeURIComponent("other~uid") + "/c")).status).toBe(404);
+      vi.unstubAllEnvs();
+    });
+
+    it("closes the video it opened for a conversion however the answer ends", async () => {
+      // Node stands in for ffmpeg and ffprobe: both refuse their arguments, so the probe says nothing and ffmpeg makes nothing.
+      vi.stubEnv("PFP_FFMPEG", process.execPath);
+      const closed: string[] = [];
+      const opened = (uid: string, size: number): VideoSource => {
+        const bytes = videoFromBytes(CLIP.subarray(0, size), "video/mp2t");
+        return { size, mime: "video/mp2t", read: (start, end, gone) => bytes.read(start, end, gone), close: () => closed.push(uid) };
+      };
+      const asked: AbortSignal[] = [];
+      const shared = vi.fn(videos);
+      const base = await startThumbServer(source, undefined, shared, async (uid, gone) => {
+        asked.push(gone);
+        if (uid === "never~mind") return NOT_STREAMABLE;
+        if (uid === "broken~uid") throw new Error("offline");
+        return opened(uid, uid === "empty~uid" ? 0 : 4000);
+      });
+
+      expect((await get(base + "empty~uid/c")).status).toBe(404);
+      expect((await get(base + encodeURIComponent(UID) + "/c?ss=30")).status).toBe(500);
+      expect((await get(base + "never~mind/c")).status).toBe(NOT_STREAMABLE_STATUS);
+      expect((await get(base + "broken~uid/c")).status).toBe(500);
+      expect(closed).toEqual(["empty~uid", UID]);
+      expect(asked).toHaveLength(4);
+      expect(shared).not.toHaveBeenCalled();
+      vi.unstubAllEnvs();
+    });
+
+    it("refuses a conversion whose video was refused while it was probed, and closes it", async () => {
+      vi.stubEnv("PFP_FFMPEG", process.execPath);
+      const closed: string[] = [];
+      const refused: VideoSource = {
+        size: 4000,
+        mime: "video/mp2t",
+        async *read() {
+          throw new Error("a block of the video does not match its signed list");
+        },
+        close: () => closed.push(UID),
+        refused: () => true,
+      };
+      const base = await startThumbServer(source, undefined, undefined, async () => refused);
+
+      expect((await get(base + encodeURIComponent(UID) + "/c")).status).toBe(NOT_STREAMABLE_STATUS);
+      expect(closed).toEqual([UID]);
+      vi.unstubAllEnvs();
+    });
+
     it("answers a video that can never be streamed apart from one that cannot be had now", async () => {
       const base = await startThumbServer(source, undefined, async (uid) => (uid === UID ? NOT_STREAMABLE : null));
       expect((await get(base + encodeURIComponent(UID) + "/v")).status).toBe(NOT_STREAMABLE_STATUS);
@@ -333,5 +400,37 @@ describe("the loopback thumbnail server", () => {
     await stopThumbServer();
 
     await expect(get(base + encodeURIComponent(UID))).rejects.toThrow();
+  });
+});
+
+describe("listenInDynamicRange", () => {
+  it("serves on a port in the dynamic range, above every port the browser blocks", async () => {
+    const base = await startThumbServer(source);
+    const port = Number(new URL(base).port);
+    await stopThumbServer();
+
+    expect(port).toBeGreaterThanOrEqual(49152);
+    expect(port).toBeLessThanOrEqual(65535);
+  });
+
+  it("tries another port when the one picked is taken", async () => {
+    const taken = createServer();
+    await new Promise<void>((r) => taken.listen(0, "127.0.0.1", () => r()));
+    const busy = (taken.address() as { port: number }).port;
+    const free = createServer();
+    const picks = [busy, 0];
+
+    const port = await listenInDynamicRange(free, () => picks.shift()!);
+
+    expect(port).not.toBe(busy);
+    expect(port).toBeGreaterThan(0);
+    await new Promise<void>((r) => free.close(() => r()));
+    await new Promise<void>((r) => taken.close(() => r()));
+  });
+
+  it("gives up on an error other than a taken port", async () => {
+    const server = createServer();
+
+    await expect(listenInDynamicRange(server, () => 70000)).rejects.toThrow();
   });
 });

@@ -25,6 +25,7 @@
    the app itself can land on, but below the dialogs it opens. */
 
 .cm {
+  --cm-icon-size: 16px;
   position: fixed;
   z-index: 1000;
   min-width: 210px;
@@ -106,13 +107,30 @@
 .cm-icon {
   display: inline-flex;
   flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: var(--cm-icon-size);
+  height: var(--cm-icon-size);
   color: var(--fg-dim);
   transition: color 0.1s ease;
+}
+
+/* One size in every menu, whatever size the icon element was made at elsewhere. */
+.cm-icon > svg {
+  width: 100%;
+  height: 100%;
 }
 
 .cm-item:enabled:hover .cm-icon,
 .cm-item:focus-visible .cm-icon {
   color: inherit;
+}
+
+.cm-hint {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--fg-mute);
+  font-size: 12px;
 }
 
 /* A choice's mark: a dot before the one in force. Every row of a menu of choices keeps
@@ -127,4 +145,21 @@
 
 .cm-dot.on {
   background: var(--fg-primary);
+}
+
+/* An on/off setting: a box ticked when on, empty when off. */
+.cm-box {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  border: 1.5px solid var(--border);
+  border-radius: 5px;
+  color: var(--on-accent);
+}
+.cm-box.on {
+  border-color: var(--accent);
+  background: var(--accent);
 }

@@ -43,9 +43,13 @@
   color: var(--fg-dim);
   cursor: pointer;
 }
-.cal-nav:hover {
+.cal-nav:hover:not(:disabled) {
   background: var(--line-hover);
   color: var(--fg-primary);
+}
+.cal-nav:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 .cal-titlewrap {
   position: relative;
@@ -237,12 +241,66 @@ button.cal-d {
   cursor: default;
 }
 
+/* ---- Every month in one scroll ---- */
+.cal-months {
+  position: relative;
+  overflow-anchor: none;
+}
+.cal-month {
+  left: 0;
+  right: 0;
+  padding-bottom: 32px;
+}
+.cal-mhead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 4px 0 14px;
+  box-sizing: content-box;
+}
+.cal-mtitle {
+  margin: 0;
+  padding: 0 4px;
+  color: var(--fg-primary);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.cal-mhead .cal-sum {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cal-seg {
+  display: inline-flex;
+  overflow: hidden;
+  border: 0.5px solid var(--border);
+  border-radius: 9px;
+}
+.cal-seg button {
+  width: 34px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border: none;
+  background: var(--pill-bg);
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+.cal-seg button.on {
+  background: var(--line-hover);
+  color: var(--fg-primary);
+}
+
 @media (max-width: 640px) {
   .cal-wd,
   .cal-days {
     gap: 3px;
   }
-  .cal-sum {
+  .cal-bar .cal-sum {
     flex-basis: 100%;
     margin-left: 4px;
   }

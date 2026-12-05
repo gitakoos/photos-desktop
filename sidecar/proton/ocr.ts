@@ -57,6 +57,7 @@ import {
   type DecodedText,
   type Rgb,
 } from "./ocrRead.ts";
+import { OcrTurns } from "./ocrTurns.ts";
 import { OrtSession, tensor } from "./ortSession.ts";
 import { pinnedModel, type PinnedModelSpec, type PinnedModelStatus } from "./pinnedModel.ts";
 
@@ -73,6 +74,9 @@ const models = Object.fromEntries(Object.entries(SPECS).map(([k, spec]) => [k, p
   keyof typeof SPECS,
   ReturnType<typeof pinnedModel>
 >;
+
+/** What the text kept for each photo was read with: text read by other models is read again. */
+export const OCR_MODEL_ID = `ppocrv5-latin:${SPECS.det.sha256.slice(0, 12)}:${SPECS.rec.sha256.slice(0, 12)}`;
 
 /** What the consent asks for, in bytes. */
 export const OCR_DOWNLOAD_BYTES = Object.values(SPECS).reduce((n, s) => n + s.size, 0);
@@ -115,9 +119,26 @@ const IDLE_MS = 2 * 60 * 1000;
 type Sessions = { det: OrtSession; cls: OrtSession; rec: OrtSession; dictionary: string[] };
 let sessions: Sessions | null = null;
 let idle: ReturnType<typeof setTimeout> | null = null;
-/** One read at a time; a newer one makes the one running stop at its next group. */
+/** The viewer's reads, one at a time; a newer one makes the one running stop at its next group. */
 let queue: Promise<unknown> = Promise.resolve();
 let latest = 0;
+const turns = new OcrTurns();
+/** Reads running, the viewer's and the scan's: the models are let go only once none is. */
+let inUse = 0;
+/** A scan read's longest working time, waits for the viewer not counted. */
+export const SCAN_READ_BUDGET_MS = 60_000;
+
+function hold(): void {
+  inUse++;
+  if (idle) clearTimeout(idle);
+  idle = null;
+}
+
+function letGo(): void {
+  if (--inUse > 0) return;
+  if (idle) clearTimeout(idle);
+  idle = setTimeout(closeSessions, IDLE_MS);
+}
 
 function closeSessions(): void {
   if (idle) clearTimeout(idle);
@@ -166,7 +187,7 @@ class Superseded extends Error {}
  */
 export function readText(bytes: Buffer, onStage: (stage: OcrStage) => void = () => {}): Promise<OcrResult | null> {
   const id = ++latest;
-  const run = queue.then(() => readNow(bytes, id, onStage));
+  const run = turns.viewer(() => queue.then(() => readNow(bytes, id, onStage)));
   queue = run.catch(() => {});
   return run.catch((e) => {
     if (e instanceof Superseded) return null;
@@ -180,8 +201,7 @@ async function readNow(bytes: Buffer, id: number, onStage: (stage: OcrStage) => 
   };
   check();
   for (const m of Object.values(models)) if (!(await m.intact())) return null;
-  if (idle) clearTimeout(idle);
-  idle = null;
+  hold();
   try {
     const s = await openSessions();
     const frame = await decodeFrame(bytes);
@@ -194,8 +214,31 @@ async function readNow(bytes: Buffer, id: number, onStage: (stage: OcrStage) => 
     const blocks = await readBlocks(s, frame, capped(found), check);
     return { width: frame.width, height: frame.height, blocks: cleanTextBlocks(blocks) };
   } finally {
-    idle = setTimeout(closeSessions, IDLE_MS);
+    letGo();
   }
+}
+
+/**
+ * The text blocks of a photo the library scan has already decoded, upright.
+ * Null when the models are not on disk or not the pinned ones. It waits while the viewer reads,
+ * never stops a viewer read, and throws `OcrTimedOut` past `budgetMs` of its own working time.
+ */
+export function readFrameText(frame: Rgb, budgetMs = SCAN_READ_BUDGET_MS): Promise<string[] | null> {
+  return turns.scan(async (turn) => {
+    for (const m of Object.values(models)) if (!(await m.intact())) return null;
+    hold();
+    try {
+      const s = await openSessions();
+      await turn();
+      const found = await detect(s.det, frame);
+      await turn();
+      if (found.length === 0) return [];
+      const blocks = await readBlocks(s, frame, capped(found), turn);
+      return cleanTextBlocks(blocks).map((b) => b.text);
+    } finally {
+      letGo();
+    }
+  }, budgetMs);
 }
 
 /** The photo upright, without alpha, at most MAX_FRAME_SIDE on its longer side. */
@@ -245,10 +288,15 @@ function capped(found: DetectedQuad[]): DetectedQuad[] {
 }
 
 /** The regions read a group at a time, so only one group's crops are held at once. */
-async function readBlocks(s: Sessions, frame: Rgb, found: DetectedQuad[], check: () => void): Promise<TextBlock[]> {
+async function readBlocks(
+  s: Sessions,
+  frame: Rgb,
+  found: DetectedQuad[],
+  check: () => void | Promise<void>,
+): Promise<TextBlock[]> {
   const blocks: TextBlock[] = [];
   for (let start = 0; start < found.length; start += READ_MAX_BATCH) {
-    check();
+    await check();
     const crops: Rgb[] = [];
     const quads: DetectedQuad[] = [];
     for (const region of found.slice(start, start + READ_MAX_BATCH)) {

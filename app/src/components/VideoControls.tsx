@@ -31,6 +31,7 @@ import {
 } from "./icons";
 import { formatVideoTime } from "../lib/durations";
 import { useT } from "../lib/i18n";
+import { mediaKeyAction, seekedTime, steppedVolume } from "../lib/mediaKeys";
 
 /**
  * How far a single-frame step moves the playhead, in seconds.
@@ -46,9 +47,21 @@ const FRAME_STEP_S = 1 / 30;
 /** How long the bar stays up after the pointer stops moving, while a clip plays. */
 const IDLE_HIDE_MS = 2600;
 
+/**
+ * The whole video's timeline when the element plays a copy made from `offsetS` seconds in, whose
+ * own length the element cannot know: a seek is a new copy from there, asked of `seek` where a
+ * drag is let go. `durationS` 0 is a length nobody knows, and the bar counts up without a slider.
+ */
+export type VideoTimeline = { offsetS: number; durationS: number; seek: (s: number) => void };
+
 type Props = {
   /** The element to drive. Null until the stage has mounted it. */
-  video: HTMLVideoElement | null;
+  video: HTMLMediaElement | null;
+  /** Under the picture or sound instead of over it: it stays in place and never hides. */
+  docked?: boolean;
+  timeline?: VideoTimeline;
+  /** Keys act only while focus is inside this element (null until it mounts); left out, they act anywhere. */
+  keyScope?: HTMLElement | null;
 };
 
 /**
@@ -58,7 +71,7 @@ type Props = {
  * Either would draw a track filled to nowhere and a time made of garbage, so both
  * come back as zero here and every caller reads that as "length not known yet".
  */
-function usableDuration(video: HTMLVideoElement | null): number {
+function usableDuration(video: HTMLMediaElement | null): number {
   const d = video?.duration ?? Number.NaN;
   return Number.isFinite(d) && d > 0 ? d : 0;
 }
@@ -82,7 +95,7 @@ const SCRUB_SEEK_MS = 250;
  * It is handed the element rather than owning it, the way the Android pill is handed
  * an ExoPlayer. The stage keeps its one `<video>`; this keeps only the controls.
  */
-export function VideoControls({ video }: Props) {
+export function VideoControls({ video, timeline, docked, keyScope }: Props) {
   const t = useT();
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -99,11 +112,12 @@ export function VideoControls({ video }: Props) {
   // When the last seek of a drag went out, and where the drag is since, not yet sought.
   const lastSeek = useRef(0);
   const pendingRatio = useRef<number | null>(null);
+  const dragRatio = useRef(0);
   const hideTimer = useRef<number | undefined>(undefined);
 
   // Out of the way while a clip plays untouched, and back on the first movement of
   // the pointer. A paused clip always keeps it, and so does a drag in progress.
-  const visible = !playing || scrubbing || hovering || awake;
+  const visible = docked || !playing || scrubbing || hovering || awake;
 
   /** Show the bar, and start the count towards hiding it again. */
   const wake = useCallback(() => {
@@ -205,27 +219,56 @@ export function VideoControls({ video }: Props) {
     };
   }, [wake]);
 
-  // Space, and only space. The shell claims the arrow keys for stepping between
-  // photos, so seeking never takes them. Enter still activates a focused control,
-  // which is the keyboard route to mute now that space means play everywhere.
+  // Read in the capture phase, ahead of the shell, so an arrow that seeks never also steps
+  // to the next item; Ctrl+arrow is left alone and still steps.
+  const timelineRef = useRef(timeline);
+  timelineRef.current = timeline;
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.code !== "Space" || e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
-      // A space typed into the rename box is a space, not a command.
+      if (!video || (e.repeat && e.code === "Space")) return;
+      const action = mediaKeyAction(e);
+      if (!action) return;
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName ?? "";
-      if (el?.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-        return;
+      if (el?.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (keyScope !== undefined && !(keyScope && keyScope.contains(document.activeElement))) return;
+      const tl = timelineRef.current;
+      const known = tl ? Math.max(0, tl.durationS) : usableDuration(video);
+      const nowS = (tl?.offsetS ?? 0) + video.currentTime;
+      const seekTo = (s: number) => {
+        if (tl) tl.seek(s);
+        else video.currentTime = s;
+      };
+      switch (action.kind) {
+        case "toggle":
+          toggle();
+          break;
+        case "seek":
+          seekTo(seekedTime(nowS, action.byS, known));
+          break;
+        case "jump":
+          if (action.to === "end" && known <= 0) return;
+          seekTo(action.to === "start" ? 0 : known);
+          break;
+        case "volume":
+          video.volume = steppedVolume(video.volume, action.by);
+          if (action.by > 0 && video.muted) video.muted = false;
+          break;
+        case "mute":
+          toggleMute();
+          break;
+        case "frame":
+          if (tl || !video.paused) return;
+          step(action.forward);
+          break;
       }
-      // Stops the page scrolling, and stops a focused button taking the same key as
-      // a second activation.
       e.preventDefault();
-      toggle();
+      e.stopImmediatePropagation();
       wake();
     }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [toggle, wake]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [video, keyScope, toggle, toggleMute, step, wake]);
 
   // What a native control bar gives for free: a click on the picture itself plays or
   // pauses. The stage closes the viewer on a click, and the element already stops that
@@ -242,14 +285,17 @@ export function VideoControls({ video }: Props) {
     return Math.min(1, Math.max(0, (clientX - box.left) / box.width));
   }
 
+  const offsetS = timeline?.offsetS ?? 0;
+  const totalS = timeline ? Math.max(0, timeline.durationS) : durationS;
+
   function seekTo(ratio: number): void {
-    if (!video || durationS <= 0) return;
+    if (!video || totalS <= 0 || timeline) return;
     video.currentTime = ratio * durationS;
     setPositionS(ratio * durationS);
   }
 
   function beginScrub(e: ReactPointerEvent<HTMLDivElement>): void {
-    if (durationS <= 0) return;
+    if (totalS <= 0) return;
     // Capture, so the rest of the drag keeps coming here once the pointer leaves the
     // track, and so the click it ends with lands on the track rather than the stage.
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -257,6 +303,7 @@ export function VideoControls({ video }: Props) {
     setScrubbing(true);
     const r = ratioAt(e.clientX);
     setScrubRatio(r);
+    dragRatio.current = r;
     lastSeek.current = performance.now();
     seekTo(r);
   }
@@ -268,6 +315,7 @@ export function VideoControls({ video }: Props) {
     if (!scrubbingRef.current) return;
     const r = ratioAt(e.clientX);
     setScrubRatio(r);
+    dragRatio.current = r;
     const now = performance.now();
     if (now - lastSeek.current >= SCRUB_SEEK_MS) {
       lastSeek.current = now;
@@ -281,30 +329,29 @@ export function VideoControls({ video }: Props) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     if (scrubbingRef.current && pendingRatio.current !== null) seekTo(pendingRatio.current);
+    if (scrubbingRef.current && timeline) timeline.seek(dragRatio.current * totalS);
     pendingRatio.current = null;
     scrubbingRef.current = false;
     setScrubbing(false);
   }
 
-  const ratio = scrubbing
-    ? scrubRatio
-    : durationS > 0
-      ? Math.min(1, Math.max(0, positionS / durationS))
-      : 0;
-  const shownS = scrubbing ? scrubRatio * durationS : positionS;
+  const atS = offsetS + safeSeconds(positionS);
+  const ratio = scrubbing ? scrubRatio : totalS > 0 ? Math.min(1, Math.max(0, atS / totalS)) : 0;
+  const shownS = scrubbing ? scrubRatio * totalS : atS;
   // Elapsed alone while the length is still unknown, so a clip that is loading counts
   // up honestly instead of claiming a total it has not been told.
   const time =
-    durationS > 0
-      ? `${formatVideoTime(safeSeconds(shownS) * 1000)} / ${formatVideoTime(durationS * 1000)}`
-      : formatVideoTime(safeSeconds(positionS) * 1000);
+    totalS > 0
+      ? `${formatVideoTime(safeSeconds(shownS) * 1000)} / ${formatVideoTime(totalS * 1000)}`
+      : formatVideoTime(atS * 1000);
   // The single-frame steps belong to a clip that is genuinely stopped: not mid-drag,
-  // where they would sit under the pointer, and not before a length is known.
-  const steps = !playing && !scrubbing && durationS > 0;
+  // where they would sit under the pointer, and not before a length is known. A copy made
+  // while it plays cannot step back.
+  const steps = video instanceof HTMLVideoElement && !playing && !scrubbing && durationS > 0 && !timeline;
 
   return (
     <div
-      className={`lbx-vbar${visible ? "" : " idle"}`}
+      className={`lbx-vbar${docked ? " docked" : ""}${visible ? "" : " idle"}`}
       // The shell's root and its stage both close the viewer on a click, so every
       // control on this bar has to stop the one it is given, exactly as the video does.
       onClick={(e) => e.stopPropagation()}

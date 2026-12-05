@@ -30,6 +30,7 @@ pub mod autostart;
 mod cloud_mount;
 mod device_pick;
 mod explorer_rules;
+mod file_types;
 #[cfg(windows)]
 mod explorer_sync;
 mod keep_all;
@@ -49,10 +50,14 @@ mod notices;
 mod local_file;
 mod local_folder;
 mod photo_edit;
+mod raw_still;
+mod video_play;
 mod resource_log;
 mod secure_store;
 #[cfg(windows)]
 mod sync_location;
+#[cfg(test)]
+mod test_path;
 mod update_sig;
 mod upload_frame;
 mod video_compress;
@@ -162,7 +167,40 @@ fn classified(method: &str) -> Option<Priority> {
         | "sharedBackupFlush"
         // A sign-out waiting for what it would delete to reach Drive, asked in the same steps.
         | "signOutSave"
-        | "semanticSearch" | "faceModelStatus" | "faceModelDownload" | "detectFaces" => Priority::Interactive,
+        | "semanticSearch" | "faceModelStatus" | "faceModelDownload" | "detectFaces"
+        // The quoted phrases of a search looked up in the words kept for each photo, in memory.
+        | "searchPhotoText"
+        // A local TIFF the OS cannot decode, drawn for the viewer that is waiting on it.
+        | "__localTiffJpeg"
+        // A My files folder opened, a name searched for (answered within a second or so with
+        // what it has), what a Copy or Move to Photos would take, a file's preview or video opened,
+        // and one level of folders the Move or Copy picker opens.
+        | "myFilesBrowse" | "myFilesKept" | "myFilesSearch" | "myFilesPlan" | "myFilesPreview" | "myFilesVideo"
+        | "myFilesFolderTree" => Priority::Interactive,
+
+        // A file of My files read whole for the viewer (a text, a PDF, a Word file, up to 16 MiB),
+        // a zip's directory read for its listing, a text saved back as its next revision, and
+        // where Proton Docs opens a file of its own.
+        // A tier below the previews, as `getOriginal`: what the window draws is never queued behind them.
+        "myFilesContent" | "myFilesZip" | "myFilesSaveText" | "myFilesSaveEditedPhoto" | "myFilesSaveEditedPhotoCopy" | "myFilesWebUrl" => Priority::UserAction,
+
+        // The revision a file is at now, asked after kept bytes were shown, and a picture the
+        // window drew of a file (a PDF's first page) handed over to be kept.
+        "myFilesRevision" => Priority::UserAction,
+
+        // The versions Drive keeps of a file of My files: the list, one read for the viewer
+        // (polled as `myFilesContent`), a restore, and a copy or download of one, polled too.
+        "myFilesVersions" | "myFilesVersionContent" | "myFilesRestoreVersion" | "myFilesCopyVersion" | "myFilesDownloadVersion" => {
+            Priority::UserAction
+        }
+
+        // What Drive proves about one item for the details panels, and those facts saved as JSON
+        // into a folder the user picked.
+        "myFilesDetails" | "myFilesDetailsSave" | "photoDetailsSave" => Priority::UserAction,
+
+        // The edits made with no network waiting to upload: listed, given up, tried again; and files
+        // kept offline copied out of this computer's copies, polled as a download of a version.
+        "myFilesPendingList" | "myFilesPendingDiscard" | "myFilesPendingRetry" | "myFilesOfflineExport" => Priority::UserAction,
 
         // The viewer's full-resolution upgrade. Deliberately a tier BELOW the preview,
         // even though the user is looking at that photo: the transfer itself runs inside
@@ -178,7 +216,8 @@ fn classified(method: &str) -> Option<Priority> {
         // then queue behind a multi-megabyte transfer. The sidecar caps what may take
         // this route so the hold stays under the gate's perceptual budget; anything
         // larger is staged as a file and never appears here at all.
-        "getOriginal" | "releaseOriginal" | "readOriginalBytes" => Priority::UserAction,
+        // A photo of My files opened in full takes the same slot and tier.
+        "getOriginal" | "myFilesOriginal" | "releaseOriginal" | "originalDecoded" | "readOriginalBytes" => Priority::UserAction,
 
         // Whole-library name/size enumeration: the slowest sweeps, and the only ones
         // that decrypt a node per photo on a cold run. Below warming so a cold first
@@ -188,7 +227,7 @@ fn classified(method: &str) -> Option<Priority> {
         // Warming and mount bookkeeping: whole-library sweeps that must yield.
         "warmThumbnails" | "listAlbumsForMount" | "listExtrasForMount"
         | "getAlbumPhotoUids" | "heapStats"
-        | "whoami" | "getAccountInfo" | "getSharingInfo" | "listInvitations"
+        | "whoami" | "getAccountInfo" | "listInvitations"
         | "checkUpdate" | "downloadUpdate" | "getDriveCollections" | "sharedBackupLoad"
         // The My files picker looking ahead through sub-folders for photos: a sweep, so it
         // never holds up what the window is drawing.
@@ -211,13 +250,34 @@ fn classified(method: &str) -> Option<Priority> {
         // warmer, behind which a page stayed empty for as long as a cold batch took.
         "getThumbnails" | "getAlbums" | "getAlbumPhotos" | "getShared" => Priority::UserAction,
 
+        // The share dialog reading who has access: it shows a skeleton until this answers.
+        "getSharingInfo" => Priority::UserAction,
+
         // What the window asks for a screenful at a time, or waits on as it opens a view:
         // short, and wanted now.
         "getDurations" | "getMediaTypes" | "getTimeline" | "startTimeline" | "timelinePage"
-        | "listTrashed" | "trashCount" | "lockStatus" | "thumbServer" | "cloudEditorSource" | "facesOnPhoto"
+        | "listTrashed" | "trashCount" | "lockStatus" | "thumbServer" | "cloudEditorSource" | "myFilesEditorSource" | "facesOnPhoto"
         | "facePeople" | "facePersonCandidates" | "labelsList" | "labelsOf" | "myFilesList"
-        | "myFilesThumbs" | "cameraFacts" | "getImportReview" | "getImportChecks" | "importThumbnails" | "diagReport"
-        | "duplicatesGroups" | "themes" => Priority::UserAction,
+        | "myFilesThumbs" | "cameraFacts" | "filePlace" | "getImportReview" | "getImportChecks" | "importThumbnails" | "diagReport"
+        | "duplicatesGroups" | "themes" | "scanMissList" => Priority::UserAction,
+
+        // The Trash view's part of My files and the Drive invitations of its Shared place, both on screen now.
+        "myFilesTrashed" | "myFilesInvitations" => Priority::UserAction,
+
+        // The Computers page: the computers syncing to Drive, this one among them with its synced folders.
+        "myFilesDevices" | "computerSyncOverview" => Priority::UserAction,
+
+        // A folder of this computer looked into for the dialog that adds it: one level of it, how much it holds, its rules.
+        "computerSyncList" | "computerSyncInspect" => Priority::UserAction,
+
+        // This computer added to them, a folder added to sync, paused, resumed or let go, a conflict
+        // settled, deletes held back let through or put back, or a folder's real path noted.
+        "computerSyncAddDevice" | "computerSyncAddFolder" | "computerSyncSetRules" | "computerSyncPause" | "computerSyncResume"
+        | "computerSyncRemove" | "computerSyncAddForeign" | "computerSyncResolve" | "computerSyncHeld" | "computerSyncSetHostPath"
+        // A computer taken as this one, renamed, removed, or copied into My files (which runs on as a My files copy).
+        | "computerSyncUseDevice" | "computerSyncRenameDevice" | "computerSyncRemoveDevice" | "computerCopyToMyFiles" | "computerSyncAddOwn" => {
+            Priority::UserAction
+        }
 
         // The window's status polls: tiny answers.
         "uploadStatus" | "dropReplaced" | "dateEditStatus" | "cloudCompressStatus" | "offlineStatus" | "offlineAlbums" | "saveStatus" | "hydrateProgress" | "updateStatus"
@@ -232,7 +292,13 @@ fn classified(method: &str) -> Option<Priority> {
         // The window, come back into focus, asking the photos feed to look: it answers at once.
         | "checkPhotoEvents"
         // The video editor following the download it started.
-        | "videoEditProgress" => Priority::UserAction,
+        | "videoEditProgress"
+        // An upload into or a download from My files, followed.
+        | "myFilesUploadStatus" | "myFilesDownloadStatus" | "myFilesOfflineStatus" | "myFilesMoveStatus"
+        // The synced folders of this computer, followed while one syncs.
+        | "computerSyncStatus"
+        // A read for the viewer let go of, and how long the viewer took to draw one: they answer at once.
+        | "myFilesContentCancel" | "myFilesOpened" => Priority::UserAction,
 
         // The backups on Drive the backup settings list, a folder listing each, and the trash of one.
         "driveBackups" | "driveBackupTrash" => Priority::UserAction,
@@ -246,16 +312,18 @@ fn classified(method: &str) -> Option<Priority> {
         | "deletePhotosForever" | "emptyTrash" | "setFavorite" | "createAlbum" | "renameAlbum"
         | "deleteAlbum" | "setAlbumCover" | "addPhotosToAlbum" | "removePhotosFromAlbum"
         | "acceptInvitation" | "declineInvitation" | "invitePeople" | "removePerson"
+        | "setPersonRole" | "resendInvitation" | "setEditorsCanShare"
         | "setPublicLink" | "removePublicLink" | "stopSharing" | "pinOffline" | "unpinOffline" | "offlineAlbumSet"
         | "unpinAllOffline" | "startSaveOriginals" | "cancelHydrate" | "saveCloudEdit"
         | "startUpload" | "startDropUpload" | "cancelUpload" | "clearUploads" | "startImport"
         | "dateEditInfo" | "metaInfo" | "startDateEdit" | "stopDateEdit" | "startCloudCompress" | "stopCloudCompress"
         | "gifBegin" | "gifFrame" | "gifCancel" | "gifFinish"
         | "videoEditSource" | "videoEditStage" | "videoEditCancel" | "saveEditedMedia"
+        | "myFilesVideoEditSource" | "myFilesSaveEditedVideo"
         | "prepareImport" | "confirmImport" | "discardImport" | "startMyFilesImport"
         | "startUpdateDownload" | "semanticModelDownload" | "semanticModelRemove"
         | "faceScanSetEnabled" | "faceScanSetPaused" | "faceScanRescan" | "faceScanClear"
-        | "faceClearHere" | "faceClearEverywhere"
+        | "faceClearHere" | "faceClearEverywhere" | "scanMissSkip" | "scanMissRetry"
         | "faceSearchClear" | "faceNameFaces" | "faceRejectFaces" | "faceNotThisPerson" | "facePersonRename"
         | "facePersonMerge" | "facePersonReject" | "facePersonDecline" | "facePersonCover"
         | "facePersonHide" | "facePersonShow"
@@ -265,7 +333,15 @@ fn classified(method: &str) -> Option<Priority> {
         | "settingsSyncReport"
         | "diagSave" | "diagSetDetailed" | "duplicatesStart" | "duplicatesTrash"
         | "duplicatesIgnore" | "ocrModelDownload" | "ocrModelRemove" | "ocrStart" | "hiddenSet"
-        | "albumOrderSetMode" | "albumOrderSave" | "albumOrderSeed" => Priority::UserAction,
+        | "albumOrderSetMode" | "albumOrderSave" | "albumOrderSeed"
+        // Changes in My files, and the starts of its uploads and downloads, which run on by themselves.
+        | "myFilesRename" | "myFilesCreateFolder" | "myFilesTrash" | "myFilesUpload" | "myFilesUploadCancel"
+        | "myFilesUploadRetry" | "myFilesUploadClear"
+        | "myFilesDownload" | "myFilesDownloadCancel" | "myFilesOfflinePin" | "myFilesOfflineUnpin" | "myFilesOfflineCancel"
+        // A move or copy inside My files started or stopped; it runs on by itself and is followed.
+        | "myFilesMove" | "myFilesCopy" | "myFilesMoveCancel"
+        // An invitation to a file or folder taken up or turned down.
+        | "myFilesInvitationAnswer" => Priority::UserAction,
 
         _ => return None,
     })
@@ -1417,6 +1493,8 @@ fn spawn_sidecar(app: &AppHandle, generation: u64) -> Result<Sidecar, String> {
     // Where a Google Takeout or Ente zip is unpacked: on disk on Linux too, as /tmp there is
     // often a small RAM disk that such an export does not fit in.
     command.env("PFP_IMPORT_DIR", import_staging_root(app));
+    // The app's own ffmpeg, which draws the frame the face and search scan reads of a video with no preview.
+    command.env("PFP_FFMPEG", video_compress::ff::tool("ffmpeg"));
 
     // ONNX Runtime sends usage data to Microsoft from its native code unless this is set
     // before it loads; that traffic goes around the page's own network rules.
@@ -1486,7 +1564,7 @@ fn spawn_sidecar(app: &AppHandle, generation: u64) -> Result<Sidecar, String> {
                         Ok(value) => {
                             // Something the sidecar tells, with nothing to answer.
                             if let Some(notice) = value.get("notice").and_then(serde_json::Value::as_str) {
-                                on_sidecar_notice(&reader_app, notice);
+                                on_sidecar_notice(&reader_app, notice, &value);
                                 continue;
                             }
                             // A call of the sidecar's for the host to do, not an answer.
@@ -1565,8 +1643,10 @@ fn deadline_for(method: &str) -> Duration {
         "metaInfo" | "dateEditInfo" => TRANSFER,
         // A made GIF joined and uploaded, which can be tens of megabytes.
         "gifFinish" => TRANSFER,
-        // An edited video uploaded as a new copy.
-        "saveEditedMedia" => TRANSFER,
+        // An edited photo uploaded, then joined to the original's albums or put in its place.
+        "saveCloudEdit" => TRANSFER,
+        // An edited video uploaded as a new copy, or into My files as a new version or a file beside it.
+        "saveEditedMedia" | "myFilesSaveEditedVideo" => TRANSFER,
         // The whole-library sweeps, named by their priority tier so the two lists
         // cannot drift apart.
         _ if priority_for(method) == Priority::Enumerate => TRANSFER,
@@ -1575,9 +1655,13 @@ fn deadline_for(method: &str) -> Duration {
         // making steady progress. Each walk is stopped inside the sidecar as soon as
         // the SDK goes a minute without an answer, so a long ceiling here never lets a
         // stuck one hang; a short one would throw away the signed-in session mid-walk.
-        "getTimeline" | "getAlbumPhotoUids" | "getAlbumPhotos" | "listTrashed" | "listTrashedAhead" | "trashCount" => TRANSFER,
+        "getTimeline" | "getAlbumPhotoUids" | "getAlbumPhotos" | "listTrashed" | "listTrashedAhead" | "trashCount" | "myFilesTrashed" => TRANSFER,
         // The people and labels the phone saved to Drive: whole files, read over the network.
         "getDriveCollections" | "sharedBackupLoad" => TRANSFER,
+        // A walk under the folders chosen in My files, which grows with what they hold.
+        "myFilesPlan" => TRANSFER,
+        // A whole file downloaded for the viewer, a zip's directory (up to 16 MiB), or a text or an edited photo uploaded back.
+        "myFilesContent" | "myFilesZip" | "myFilesSaveText" | "myFilesSaveEditedPhoto" | "myFilesSaveEditedPhotoCopy" | "myFilesRestoreVersion" => TRANSFER,
         _ => REPLY,
     }
 }
@@ -1769,15 +1853,33 @@ fn host_only(method: &str) -> bool {
 
 /// What the sidecar tells without being asked. `sessionEnded`: Proton refused the session while
 /// the app was open, so the window goes to the sign-in and the keep-on-this-PC pass stops.
-fn on_sidecar_notice(app: &AppHandle, notice: &str) {
+fn on_sidecar_notice(app: &AppHandle, notice: &str, value: &serde_json::Value) {
     if notice == "sessionEnded" {
         #[cfg(windows)]
         crate::keep_all::forget();
         let _ = app.emit("session-ended", ());
     }
+    // A sign-in set the previous account's mount files aside or gave this account its own back.
+    #[cfg(windows)]
+    if notice == "accountStateChanged" {
+        crate::keep_all::forget();
+    }
     // A photo changed on Drive from another device: the window reads its timeline again.
     if notice == "timelineChanged" {
         let _ = app.emit("timeline-changed", ());
+    }
+    // A synced folder has new conflicts, or deletes it holds back for a yes: the window says so.
+    if notice == "computerSyncAttention" {
+        let _ = app.emit("computer-sync-attention", value.clone());
+    }
+    // Pictures made here for photos Drive keeps none of: the window asks for those again.
+    if notice == "previewsKept" {
+        let _ = app.emit("previews-kept", value.get("uids").cloned().unwrap_or(serde_json::Value::Null));
+    }
+    #[cfg(windows)]
+    if notice == "photoReplaced" {
+        let uid = |key: &str| value.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
+        crate::cloud_mount::photo_replaced(app, uid("oldUid"), uid("newUid"));
     }
 }
 
@@ -1868,7 +1970,10 @@ async fn rpc(
     if method == "diagSave" && !diag_file_was_picked(&params) {
         return Err("choose the file to save to first".into());
     }
-    if method == "startSaveOriginals" && !save_folder_was_picked(&params) {
+    if matches!(method.as_str(), "myFilesDetailsSave" | "photoDetailsSave") && !details_file_was_picked(&params) {
+        return Err("choose the file to save to first".into());
+    }
+    if saves_into_unpicked_folder(&method, &params) {
         return Err("choose the folder to save to first".into());
     }
     // A picture file the window names is vetted as every other local path is, and the sidecar
@@ -2064,10 +2169,42 @@ async fn pick_diag_file(window: tauri::WebviewWindow, default_name: String, filt
     Some(path)
 }
 
-/// The still a Live Photo or a motion photo clip is looked for beside: a HEIC or JPEG file.
+/// The details files the user picked to save to, this session; the details saves write only to one of them.
+static DETAILS_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The save dialog for an item's details as JSON, named [default_name], `.json` added when left off.
+#[tauri::command]
+async fn pick_details_file(window: tauri::WebviewWindow, default_name: String, filter_name: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_file_name(&default_name)
+            .add_filter(&filter_name, &["json"])
+            .blocking_save_file()
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let mut path = picked.into_path().ok()?.to_string_lossy().into_owned();
+    if !path.to_lowercase().ends_with(".json") {
+        path.push_str(".json");
+    }
+    DETAILS_FILES.lock().unwrap().push(path.clone());
+    Some(path)
+}
+
+fn details_file_was_picked(params: &serde_json::Value) -> bool {
+    let path = params.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+    !path.is_empty() && DETAILS_FILES.lock().unwrap().iter().any(|p| p == path)
+}
+
+/// The still a Live Photo or a motion photo clip is looked for beside: a JPEG, HEIC/HEIF or AVIF file.
 fn is_motion_still(path: &std::path::Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    matches!(ext.as_str(), "jpg" | "jpeg" | "heic" | "heif")
+    matches!(ext.as_str(), "jpg" | "jpeg" | "heic" | "heif" | "hif" | "avif")
 }
 
 /// `localMotionClip`'s parameters with the path the window gave resolved and vetted by
@@ -2084,6 +2221,11 @@ fn vetted_motion_still(app: &AppHandle, params: &serde_json::Value) -> Result<se
 fn diag_file_was_picked(params: &serde_json::Value) -> bool {
     let path = params.get("path").and_then(|v| v.as_str()).unwrap_or_default();
     !path.is_empty() && DIAG_FILES.lock().unwrap().iter().any(|p| p == path)
+}
+
+/// A call that writes files into a folder the window names, naming one the host did not see picked.
+fn saves_into_unpicked_folder(method: &str, params: &serde_json::Value) -> bool {
+    matches!(method, "startSaveOriginals" | "myFilesDownload" | "myFilesDownloadVersion" | "myFilesOfflineExport") && !save_folder_was_picked(params)
 }
 
 fn save_folder_was_picked(params: &serde_json::Value) -> bool {
@@ -3065,6 +3207,9 @@ fn build_tray_popup(app: &AppHandle) -> tauri::Result<()> {
     let handle = app.clone();
     popup.on_window_event(move |event| {
         if let tauri::WindowEvent::Focused(false) = event {
+            if tray_popup_just_shown() {
+                return;
+            }
             if let Some(w) = handle.get_webview_window(TRAY_POPUP_WINDOW) {
                 let _ = w.hide();
             }
@@ -3141,6 +3286,7 @@ fn show_tray_popup(app: &AppHandle, icon: tauri::Rect) {
     let Some(w) = app.get_webview_window(TRAY_POPUP_WINDOW) else {
         return;
     };
+    TRAY_POPUP_SHOWN_AT.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
     let size = w.outer_size().unwrap_or(tauri::PhysicalSize::new(320, TRAY_POPUP_HEIGHT as u32));
     #[cfg(target_os = "macos")]
     place_under_menu_bar_icon(&w, icon, size);
@@ -3163,6 +3309,17 @@ fn show_tray_popup(app: &AppHandle, icon: tauri::Rect) {
         tray_dismiss::install(hwnd);
     }
     let _ = w.emit("tray-shown", ());
+}
+
+static TRAY_POPUP_SHOWN_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The taskbar takes the focus back just after a tray click, so a blur this soon after showing is not the user leaving.
+fn tray_popup_just_shown() -> bool {
+    now_ms().saturating_sub(TRAY_POPUP_SHOWN_AT.load(std::sync::atomic::Ordering::SeqCst)) < 700
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// Centres the popup under the menu bar icon, kept on the display the icon is on.
@@ -3369,7 +3526,10 @@ fn run_updater(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn hide_tray_popup(app: AppHandle) {
+fn hide_tray_popup(app: AppHandle, blur: Option<bool>) {
+    if blur == Some(true) && tray_popup_just_shown() {
+        return;
+    }
     #[cfg(windows)]
     tray_dismiss::uninstall();
     if let Some(w) = app.get_webview_window(TRAY_POPUP_WINDOW) {
@@ -3535,6 +3695,154 @@ fn open_sign_in_page(url: String) -> Result<(), String> {
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|_| "could not open the browser".into())
 }
 
+/// Whether `url` is a web page a file in the viewer may link to: http or https, a host of
+/// plain name characters, and nothing a URL would carry escaped, so the shell is handed no
+/// other scheme, no user name before the host and no quote or space to split an argument on.
+fn is_web_link(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return false;
+    };
+    let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    url.len() <= 2048
+        && !host.is_empty()
+        && !host.starts_with(['.', '-', ':'])
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'<' | b'>' | b'`' | b'^' | b'{' | b'}' | b'|'))
+}
+
+/// Whether `url` is a bare `mailto:` with one plain address and nothing after it: a query
+/// can ask some mail clients to attach a local file.
+fn is_mail_link(url: &str) -> bool {
+    let Some(address) = url.strip_prefix("mailto:") else {
+        return false;
+    };
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    let labels: Vec<&str> = domain.split('.').collect();
+    address.len() <= 254
+        && !local.is_empty()
+        && local.len() <= 64
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        && labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Opens a link from a file in the viewer (a document's link, a Proton Docs file, a bare mail address) in its default app.
+#[tauri::command]
+fn open_web_link(url: String) -> Result<(), String> {
+    if !is_web_link(&url) && !is_mail_link(&url) {
+        return Err("not a web link".into());
+    }
+    #[cfg(windows)]
+    {
+        if shell_open(&url) {
+            return Ok(());
+        }
+        Err("could not open the browser".into())
+    }
+    #[cfg(not(windows))]
+    tauri_plugin_opener::open_url(url, None::<&str>).map_err(|_| "could not open the browser".into())
+}
+
+#[cfg(test)]
+mod web_link_tests {
+    use super::is_web_link;
+
+    #[test]
+    fn a_web_page_and_a_proton_docs_file_are_links() {
+        assert!(is_web_link("https://example.com"));
+        assert!(is_web_link("http://example.com/a/b?c=d&e=%20f#top"));
+        assert!(is_web_link("https://docs.proton.me/doc?type=doc&mode=open&volumeId=abc-_=&linkId=xyz-_="));
+        assert!(is_web_link("https://[::1]:8080/x"));
+    }
+
+    #[test]
+    fn another_scheme_is_not() {
+        for url in [
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "ms-settings:",
+            "mailto:a@b.c",
+            "HTTPS://example.com",
+            "//example.com",
+            "example.com",
+        ] {
+            assert!(!is_web_link(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_link_with_a_user_name_space_quote_or_no_host_is_not() {
+        for url in [
+            "https://user@example.com/",
+            "https://example.com/a b",
+            "https://example.com/\"x",
+            "https://example.com/\\share",
+            "https://",
+            "https:///path",
+            "https://-x.com",
+            "https://example.com/\u{e9}",
+        ] {
+            assert!(!is_web_link(url), "{url}");
+        }
+        assert!(!is_web_link(&format!("https://example.com/{}", "a".repeat(2100))));
+    }
+}
+
+#[cfg(test)]
+mod mail_link_tests {
+    use super::is_mail_link;
+
+    #[test]
+    fn a_bare_address_is_a_mail_link() {
+        assert!(is_mail_link("mailto:support@photosforproton.eu"));
+        assert!(is_mail_link("mailto:first.last+tag_x-y@mail.example-host.co.uk"));
+    }
+
+    #[test]
+    fn a_query_more_addresses_or_odd_characters_are_not() {
+        for url in [
+            "mailto:a@b.c?attach=C:/Windows/win.ini",
+            "mailto:a@b.c?subject=x",
+            "mailto:a@b.c&attachment=x",
+            "mailto:a@b.c,c@d.e",
+            "mailto:a@b.c;c@d.e",
+            "mailto:a@b.c#x",
+            "mailto:a%40b@c.d",
+            "mailto:\"a b\"@c.d",
+            "mailto:a@b@c.d",
+            "mailto:a@localhost",
+            "mailto:a@[127.0.0.1]",
+            "mailto:a@-b.c",
+            "mailto:a@b..c",
+            "mailto:.a@b.c",
+            "mailto:a..b@c.d",
+            "mailto:@b.c",
+            "mailto:a@",
+            "mailto:",
+            "MAILTO:a@b.c",
+            "mailto: a@b.c",
+            "mailto:a@b.c ",
+            "mailto:\u{e1}@b.c",
+        ] {
+            assert!(!is_mail_link(url), "{url}");
+        }
+        assert!(!is_mail_link(&format!("mailto:{}@b.c", "a".repeat(65))));
+    }
+}
+
 #[cfg(test)]
 mod sign_in_url_tests {
     use super::is_sign_in_url;
@@ -3606,6 +3914,33 @@ mod capability_tests {
 
     /// The report is written only to a file the host's own dialog handed out, and the page
     /// can no longer open a save dialog of its own to name one.
+    #[test]
+    fn a_my_files_download_goes_only_into_a_picked_folder() {
+        let picked = "C:/Users/x/Downloads/pfp-my-files-test";
+        let params = serde_json::json!({ "uids": ["a"], "destDir": picked });
+        assert!(saves_into_unpicked_folder("myFilesDownload", &params));
+        assert!(saves_into_unpicked_folder("startSaveOriginals", &params));
+        assert!(saves_into_unpicked_folder("myFilesDownloadVersion", &params));
+        assert!(saves_into_unpicked_folder("myFilesOfflineExport", &params));
+        SAVE_FOLDERS.lock().unwrap().push(picked.to_string());
+        assert!(!saves_into_unpicked_folder("myFilesDownload", &params));
+        assert!(!saves_into_unpicked_folder("myFilesDownloadVersion", &params));
+        assert!(saves_into_unpicked_folder("myFilesDownload", &serde_json::json!({ "destDir": "C:/Windows" })));
+        assert!(saves_into_unpicked_folder("myFilesDownloadVersion", &serde_json::json!({ "destDir": "C:/Windows" })));
+        assert!(saves_into_unpicked_folder("myFilesOfflineExport", &serde_json::json!({ "destDir": "C:/Windows" })));
+        assert!(!saves_into_unpicked_folder("myFilesBrowse", &serde_json::json!({})));
+    }
+
+    #[test]
+    fn details_are_saved_only_to_a_file_the_host_picked() {
+        let picked = "C:/Users/x/Downloads/pfp-details-test.json";
+        assert!(!details_file_was_picked(&serde_json::json!({ "path": picked })));
+        DETAILS_FILES.lock().unwrap().push(picked.to_string());
+        assert!(details_file_was_picked(&serde_json::json!({ "path": picked })));
+        assert!(!details_file_was_picked(&serde_json::json!({ "path": "C:/Windows/win.ini" })));
+        assert!(!details_file_was_picked(&serde_json::json!({})));
+    }
+
     #[test]
     fn diagnostics_are_saved_only_where_the_host_was_told_to() {
         let picked = "C:/Users/x/Desktop/pfp-diag-test.txt";
@@ -3751,10 +4086,11 @@ mod quit_tests {
 #[cfg(test)]
 mod update_leftover_tests {
     use super::update_leftovers;
+    use crate::test_path::TestPath;
 
     #[test]
     fn only_set_aside_files_outside_the_data_folder_are_found() {
-        let dir = std::env::temp_dir().join(format!("pfp-leftovers-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-leftovers-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("resources").join("sidecar")).unwrap();
         std::fs::create_dir_all(dir.join("data")).unwrap();
@@ -3767,7 +4103,6 @@ mod update_leftover_tests {
             .collect();
         found.sort();
         assert_eq!(found, vec!["photosforproton.exe.pfp-old", "resources/sidecar/x.node.pfp-old"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3777,8 +4112,8 @@ mod motion_clip_tests {
     use std::path::Path;
 
     #[test]
-    fn only_a_heic_or_jpeg_still_is_looked_beside_for_a_clip() {
-        for ok in ["a.jpg", "b.JPEG", "c.heic", "d.HEIF"] {
+    fn only_a_jpeg_heif_or_avif_still_is_looked_beside_for_a_clip() {
+        for ok in ["a.jpg", "b.JPEG", "c.heic", "d.HEIF", "e.hif", "f.AVIF"] {
             assert!(is_motion_still(Path::new(ok)), "{ok}");
         }
         for no in ["a.mov", "b.png", "c", "d.jpg.exe"] {
@@ -3830,6 +4165,7 @@ pub fn run() {
         .manage(local_file::PendingOpen::default())
         .manage(local_file::ViewerOnlyLaunch::default())
         .manage(local_file::StagedPreview::default())
+        .manage(local_file::DecodedOriginal::default())
         .manage(local_folder::FolderListing::default())
         // Asynchronous, so the fetch runs on a blocking thread: the handler goes
         // through the sidecar gate, and doing that on the webview's own thread would
@@ -3894,6 +4230,8 @@ pub fn run() {
             cloud_mount::keep_held_answer,
             cloud_mount::explorer_edits,
             cloud_mount::set_explorer_edits,
+            cloud_mount::explorer_delete_to_trash,
+            cloud_mount::set_explorer_delete_to_trash,
             cloud_mount::explorer_location,
             cloud_mount::check_explorer_location,
             cloud_mount::move_explorer_location,
@@ -3907,12 +4245,17 @@ pub fn run() {
             set_file_association,
             open_default_apps,
             open_sign_in_page,
+            open_web_link,
             local_file::take_pending_open,
             local_file::local_file_info,
             local_file::local_file_url,
+            video_play::local_video_convert,
             local_file::decode_preview,
+            local_file::decode_staged_original,
+            local_file::release_decoded_original,
             local_file::rename_local_file,
             local_file::delete_local_file,
+            local_file::portal_host_path,
             photo_edit::local_editor_source,
             photo_edit::save_local_edit,
             photo_edit::save_image_as,
@@ -3935,7 +4278,8 @@ pub fn run() {
             keep_running,
             set_keep_running,
             pick_save_folder,
-            pick_diag_file
+            pick_diag_file,
+            pick_details_file
         ])
         .setup(|app| {
             // Asked to quit with nothing running to quit: start nothing either.
@@ -4121,6 +4465,7 @@ pub fn run() {
                 match EXIT_FLUSH.compare_exchange(EXIT_NOT_ASKED, EXIT_SAVING, SeqCst, SeqCst) {
                     Ok(_) => {
                         api.prevent_exit();
+                        local_file::drop_decoded_original(app);
                         quit_after_backup_flush(app, code.unwrap_or(0));
                     }
                     Err(EXIT_SAVING) => api.prevent_exit(),
@@ -4305,6 +4650,80 @@ mod gate_tests {
         assert!(super::is_background(super::priority_for("myFilesCheck")));
         assert!(!super::is_background(super::priority_for("myFilesThumbs")));
         assert!(!super::is_background(super::priority_for("myFilesList")));
+    }
+
+    #[test]
+    fn the_computers_page_answers_in_the_foreground() {
+        use super::{deadline_for, priority_for, Priority};
+        assert_eq!(priority_for("myFilesDevices"), Priority::UserAction);
+        assert_eq!(deadline_for("myFilesDevices"), deadline_for("myFilesInvitations"));
+        for method in [
+            "computerSyncOverview", "computerSyncStatus", "computerSyncAddDevice", "computerSyncAddFolder",
+            "computerSyncPause", "computerSyncResume", "computerSyncRemove", "computerSyncSetRules", "computerSyncList",
+            "computerSyncInspect", "computerSyncAddForeign", "computerSyncResolve", "computerSyncHeld", "computerSyncSetHostPath",
+            "computerSyncUseDevice", "computerSyncRenameDevice", "computerSyncRemoveDevice", "computerCopyToMyFiles", "computerSyncAddOwn",
+        ] {
+            assert_eq!(priority_for(method), Priority::UserAction, "{method}");
+            assert_eq!(deadline_for(method), deadline_for("myFilesDevices"), "{method}");
+        }
+    }
+
+    #[test]
+    fn the_my_files_browser_answers_in_the_foreground() {
+        use super::{deadline_for, is_background, priority_for, Priority};
+        for method in ["myFilesBrowse", "myFilesKept", "myFilesSearch", "myFilesPlan", "myFilesPreview", "myFilesVideo", "myFilesFolderTree"] {
+            assert_eq!(priority_for(method), Priority::Interactive, "{method}");
+        }
+        for method in [
+            "myFilesRename", "myFilesCreateFolder", "myFilesTrash", "myFilesUpload", "myFilesUploadCancel",
+            "myFilesUploadRetry", "myFilesUploadClear",
+            "myFilesUploadStatus", "myFilesDownload", "myFilesDownloadCancel", "myFilesDownloadStatus",
+            "myFilesOfflinePin", "myFilesOfflineUnpin", "myFilesOfflineStatus", "myFilesOfflineCancel",
+            "myFilesMove", "myFilesCopy", "myFilesMoveStatus", "myFilesMoveCancel",
+        ] {
+            assert_eq!(priority_for(method), Priority::UserAction, "{method}");
+            assert!(!is_background(priority_for(method)), "{method}");
+        }
+        assert_eq!(priority_for("myFilesOriginal"), priority_for("getOriginal"));
+        for method in ["myFilesContent", "myFilesZip", "myFilesSaveText", "myFilesSaveEditedPhoto", "myFilesWebUrl", "myFilesEditorSource"] {
+            assert_eq!(priority_for(method), Priority::UserAction, "{method}");
+        }
+        assert!(deadline_for("myFilesContent") > deadline_for("myFilesWebUrl"));
+        assert_eq!(deadline_for("myFilesSaveText"), deadline_for("myFilesContent"));
+        assert_eq!(deadline_for("myFilesZip"), deadline_for("myFilesContent"));
+        assert_eq!(deadline_for("myFilesSaveEditedPhoto"), deadline_for("myFilesContent"));
+        assert_eq!(priority_for("myFilesSaveEditedPhotoCopy"), priority_for("myFilesSaveEditedPhoto"));
+        assert_eq!(deadline_for("myFilesSaveEditedPhotoCopy"), deadline_for("myFilesSaveEditedPhoto"));
+        assert_eq!(deadline_for("saveCloudEdit"), deadline_for("saveEditedMedia"));
+        assert_eq!(deadline_for("myFilesEditorSource"), deadline_for("cloudEditorSource"));
+        for method in [
+            "myFilesVersions", "myFilesVersionContent", "myFilesRestoreVersion", "myFilesCopyVersion", "myFilesDownloadVersion",
+            "myFilesContentCancel", "myFilesOpened", "myFilesRevision",
+            "myFilesVideoEditSource", "myFilesSaveEditedVideo",
+            "myFilesPendingList", "myFilesPendingDiscard", "myFilesPendingRetry", "myFilesOfflineExport",
+        ] {
+            assert_eq!(priority_for(method), Priority::UserAction, "{method}");
+        }
+        assert_eq!(priority_for("myFilesVideoEditSource"), priority_for("videoEditSource"));
+        assert_eq!(deadline_for("myFilesSaveEditedVideo"), deadline_for("saveEditedMedia"));
+        assert_eq!(deadline_for("myFilesRevision"), deadline_for("myFilesWebUrl"));
+        assert_eq!(deadline_for("myFilesRestoreVersion"), deadline_for("myFilesSaveText"));
+        assert_eq!(deadline_for("myFilesOfflineExport"), deadline_for("myFilesDownloadVersion"));
+        assert!(deadline_for("myFilesPlan") > deadline_for("myFilesBrowse"));
+        assert_eq!(deadline_for("myFilesUpload"), deadline_for("myFilesSearch"));
+        assert_eq!(deadline_for("myFilesMove"), deadline_for("myFilesUpload"));
+        assert_eq!(deadline_for("myFilesFolderTree"), deadline_for("myFilesBrowse"));
+    }
+
+    #[test]
+    fn the_my_files_trash_and_invitations_answer_in_the_foreground() {
+        use super::{deadline_for, is_background, priority_for, Priority};
+        for method in ["myFilesTrashed", "myFilesInvitations", "myFilesInvitationAnswer"] {
+            assert_eq!(priority_for(method), Priority::UserAction, "{method}");
+            assert!(!is_background(priority_for(method)), "{method}");
+        }
+        assert_eq!(deadline_for("myFilesTrashed"), deadline_for("listTrashed"));
+        assert_eq!(deadline_for("myFilesInvitationAnswer"), deadline_for("acceptInvitation"));
     }
 
     #[test]

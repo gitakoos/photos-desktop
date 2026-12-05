@@ -20,10 +20,21 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { flushSync } from "react-dom";
 import { GRID_GAP } from "./PhotoGrid";
+import { MonthPill, ScrollTopPill, usePillLinger } from "./ScrollPills";
 import { anchorAfterScroll, builtSpan, rowsInSpan } from "../lib/virtualWindow";
+import { backToTopShown, itemAtLine, PILL_READ_LINE } from "../lib/scrollPills";
 
 /** A tile's width over its height, as `.g-cell` draws it. */
 const CELL_ASPECT = 0.85;
@@ -57,6 +68,15 @@ type Change = { from: Layout; viewTop: number; glide: boolean };
 
 export type VirtualSection<T> = { key: string; items: T[] };
 
+export type ScrollPillsOptions<T> = {
+  /** The month of the photo at the top of the view, or null where the list is not in date order. */
+  label?: (section: VirtualSection<T>, index: number) => string | null;
+  /** Whether the way back to the top may show, such as while nothing is selected. */
+  toTop: boolean;
+  /** A header pinned over the top of the scroll area: the pill sits under it and reads below it. */
+  cover?: () => Element | null | undefined;
+};
+
 /**
  * The timeline's month sections with only the rows near the screen built, and every
  * other row an empty block of its exact height, so the scroll bar and the position stay
@@ -77,6 +97,7 @@ export function VirtualSections<T>({
   header,
   grid,
   className,
+  pills,
 }: {
   /** The scroll area; when absent, the nearest one around the list (`scroller`). */
   scrollRef?: RefObject<HTMLElement | null>;
@@ -89,6 +110,8 @@ export function VirtualSections<T>({
   /** A run of a month's tiles, already in rows. */
   grid: (section: VirtualSection<T>, items: T[]) => ReactNode;
   className?: string;
+  /** The month pill while scrolling and the way back to the top, as the Calendar has them. */
+  pills?: ScrollPillsOptions<T>;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
@@ -116,6 +139,12 @@ export function VirtualSections<T>({
   const change = useRef<Change | null>(null);
   /** The first item of each section that is built, by key, for working out a tile's index. */
   const builtFrom = useRef(new Map<string, number>());
+  /** Set while this list moves the scroll itself, so that move does not show the month pill. */
+  const placing = useRef(false);
+  const findScroller = useCallback(
+    () => scrollRef?.current ?? wrapRef.current?.closest<HTMLElement>(scrollerSelector) ?? null,
+    [scrollRef, scrollerSelector],
+  );
 
   useLayoutEffect(() => {
     const el = wrapRef.current;
@@ -147,7 +176,7 @@ export function VirtualSections<T>({
   // Where the scroll area's window sits over this list, read once per frame at most.
   useEffect(() => {
     const wrap = wrapRef.current;
-    const scroller = scrollRef?.current ?? wrap?.closest<HTMLElement>(scrollerSelector) ?? null;
+    const scroller = findScroller();
     scrollerRef.current = scroller;
     if (!scroller || !wrap) return;
     let frame = 0;
@@ -177,7 +206,7 @@ export function VirtualSections<T>({
       scroller.removeEventListener("scroll", schedule);
       sized.disconnect();
     };
-  }, [scrollRef, scrollerSelector]);
+  }, [findScroller]);
 
   // A filter, a zoom step or new photos change the layout with no scroll to say so, and
   // the browser may move the scroll position to fit; look again after each.
@@ -204,13 +233,27 @@ export function VirtualSections<T>({
   };
   const shape = sections.map((section) => `${section.key}:${section.items.length}`).join("|");
   const tops = new Map<string, number>();
+  const topList: number[] = [];
+  const counts: number[] = [];
   {
     let y = 0;
     for (const section of sections) {
       tops.set(section.key, y);
+      topList.push(y);
+      counts.push(section.items.length);
       y += sectionHeight(section.items.length, columns, rowHeight, headerHeight);
     }
   }
+  const pillLayout = useRef({ sections, topList, counts, headerHeight, columns, pitch, pills });
+  pillLayout.current = { sections, topList, counts, headerHeight, columns, pitch, pills };
+  const labelAt = useCallback((y: number) => {
+    const l = pillLayout.current;
+    const hit = itemAtLine(l.topList, l.counts, l.headerHeight, l.columns, l.pitch, y);
+    if (!hit || !l.pills?.label) return null;
+    const section = l.sections[hit.section];
+    return section.items.length > 0 ? l.pills.label(section, hit.index) : null;
+  }, []);
+  const coverOf = useCallback(() => pillLayout.current.pills?.cover?.() ?? null, []);
 
   // A zoom step or a resize changes every tile's place with nothing scrolled. The reader's
   // place is kept: the photo at the top of the window stays at the top, and the window is
@@ -297,7 +340,11 @@ export function VirtualSections<T>({
       // A glide still under way ends where it is going before the layout moves again.
       settleGlide();
       const delta = pending.viewTop - pending.from.viewTop;
-      if (Math.abs(delta) >= 1) scroller.scrollTop += delta;
+      if (Math.abs(delta) >= 1) {
+        const was = scroller.scrollTop;
+        scroller.scrollTop += delta;
+        if (scroller.scrollTop !== was) placing.current = true;
+      }
       liveTop.current = pending.viewTop;
       setView((v) => (Math.abs(v.top - pending.viewTop) < 1 ? v : { top: pending.viewTop, height: v.height }));
       if (pending.glide && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -338,8 +385,89 @@ export function VirtualSections<T>({
         } as CSSProperties
       }
     >
-      {out}
+      {pills ? (
+        <PillsAround
+          wrapRef={wrapRef}
+          findScroller={findScroller}
+          labelAt={labelAt}
+          coverOf={coverOf}
+          placing={placing}
+          toTop={pills.toTop}
+        >
+          {out}
+        </PillsAround>
+      ) : (
+        out
+      )}
     </div>
+  );
+}
+
+/**
+ * The month pill over the list and the way back to the top under it. Its own scroll listener
+ * and state, so a new month or the button coming and going never draws the list again.
+ */
+function PillsAround({
+  wrapRef,
+  findScroller,
+  labelAt,
+  coverOf,
+  placing,
+  toTop,
+  children,
+}: {
+  wrapRef: RefObject<HTMLDivElement | null>;
+  findScroller: () => HTMLElement | null;
+  labelAt: (y: number) => string | null;
+  coverOf: () => Element | null;
+  placing: RefObject<boolean>;
+  toTop: boolean;
+  children: ReactNode;
+}) {
+  const [label, setLabel] = useState({ text: "", dated: false });
+  const [farDown, setFarDown] = useState(false);
+  const [inset, setInset] = useState(0);
+  const [pillOn, pillScrolled] = usePillLinger();
+  const scrollerRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const scroller = findScroller();
+    const wrap = wrapRef.current;
+    scrollerRef.current = scroller;
+    if (!scroller || !wrap) return;
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const top = scroller.getBoundingClientRect().top;
+      const y = top - wrap.getBoundingClientRect().top;
+      const header = coverOf();
+      const covered = header ? Math.max(0, Math.round(header.getBoundingClientRect().bottom - top)) : 0;
+      setInset(covered);
+      const text = labelAt(y + covered + PILL_READ_LINE);
+      // Fading out, the pill keeps the last month it showed.
+      setLabel((prev) => {
+        if (text === null) return prev.dated ? { ...prev, dated: false } : prev;
+        return prev.dated && prev.text === text ? prev : { text, dated: true };
+      });
+      setFarDown(backToTopShown(y, scroller.clientHeight));
+    };
+    const onScroll = () => {
+      if (placing.current) placing.current = false;
+      else pillScrolled();
+      if (!frame) frame = requestAnimationFrame(update);
+    };
+    update();
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      cancelAnimationFrame(frame);
+    };
+  }, [findScroller, wrapRef, labelAt, coverOf, placing, pillScrolled]);
+  return (
+    <>
+      <MonthPill label={label.text} on={pillOn && label.dated} inset={inset} />
+      {children}
+      <ScrollTopPill on={toTop && farDown} scroller={() => scrollerRef.current} />
+    </>
   );
 }
 

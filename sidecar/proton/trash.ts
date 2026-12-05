@@ -31,7 +31,9 @@
 // and pages the listing itself, so neither is this module's job.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { collectResults, nodeName, toMillis, type NodeOpResult } from "./nodes.ts";
+import { ThumbnailType } from "@protontech/drive-sdk";
+
+import { activeRevisionOf, canReadThumbnailFlags, collectResults, driveThumbnailFlags, nodeName, toMillis, type NodeOpResult } from "./nodes.ts";
 import { SDK_STALL_MS, withStallGuard } from "./stallGuard.ts";
 import { trashItemsGet, trashItemsPut } from "./store.ts";
 
@@ -47,12 +49,38 @@ export type TrashItem = {
   mediaType: string | null;
   captureTime: number;
   tags: number[];
+  /** Bytes of a file's current revision; 0 for a folder or an album. */
+  size: number;
+  /** For an item of a computer: the computer's name, then the folders it was in. */
+  origin?: string[];
+  /** Whether Drive holds a thumbnail for a photos item; null when its revision could not be read. */
+  thumb?: boolean | null;
+};
+
+/**
+ * Whether a node has the grid's thumbnail on Drive: an album or a folder never has, a file as its
+ * revision lists, else as `flags` (the SDK's own records) say; null when neither tells.
+ */
+export function trashThumbOf(node: any, flags?: ReadonlyMap<string, boolean>): boolean | null {
+  if (node?.type === "album" || node?.type === "folder") return false;
+  const thumbnails = activeRevisionOf(node)?.thumbnails;
+  if (Array.isArray(thumbnails)) return thumbnails.some((t: any) => t?.type === ThumbnailType.Type1);
+  return flags?.get(node?.uid) ?? null;
+}
+
+/** A file node's size as its current revision claims it. */
+export const trashSizeOf = (node: any): number => {
+  const rev = activeRevisionOf(node);
+  return Number(rev?.claimedSize ?? rev?.storageSize ?? node?.totalStorageSize ?? 0) || 0;
 };
 
 export type TrashResult = NodeOpResult;
 
-/** An item as kept from an earlier read, with when it was read. */
-type KeptItem = TrashItem & { readAt: number };
+/**
+ * An item as kept from an earlier read, with when it was read; `thumbAsked` once Drive's thumbnail
+ * list was asked for it, so an item it could not tell about is not asked again at every read.
+ */
+type KeptItem = TrashItem & { readAt: number; thumbAsked?: true };
 
 /** What was forgotten since each read underway began, so that read does not keep it again. */
 const readsUnderway = new Set<Set<string>>();
@@ -69,6 +97,8 @@ function isKeptItem(v: unknown, now: number): v is KeptItem {
     typeof t.type === "string" &&
     typeof t.captureTime === "number" &&
     Array.isArray(t.tags) &&
+    typeof t.size === "number" &&
+    (typeof t.thumb === "boolean" || t.thumb === null) &&
     typeof t.readAt === "number" &&
     now - t.readAt < TRASH_ITEM_KEPT_MS
   );
@@ -118,8 +148,20 @@ export async function listTrashed(photos: any): Promise<TrashItem[]> {
   /** What this read found that is not kept: an item whose name would not decrypt is shown, not kept. */
   const shown: Record<string, TrashItem> = {};
   let added = 0;
+  const asked = canReadThumbnailFlags(photos) ? ({ thumbAsked: true } as const) : {};
   try {
+    // Kept before Drive's thumbnail list was read: read it once, so the grid stops asking for what is not there.
+    const unsure = uids.filter((uid) => known[uid] && known[uid].thumb == null && !known[uid].thumbAsked && known[uid].type !== "album" && known[uid].type !== "folder");
+    if (unsure.length > 0) {
+      const thumbs = await driveThumbnailFlags(photos, unsure, ThumbnailType.Type1);
+      for (const uid of unsure) {
+        if (!known[uid]) continue;
+        known[uid] = { ...known[uid], thumb: thumbs.get(uid) ?? null, ...asked };
+        added++;
+      }
+    }
     if (missing.length > 0) {
+      const thumbs = await driveThumbnailFlags(photos, missing, ThumbnailType.Type1);
       for await (const node of withStallGuard(photos.iterateNodes(missing), SDK_STALL_MS, "iterateNodes")) {
         const n = node as any;
         if (n.missingUid) continue; // vanished server-side between the two passes
@@ -131,10 +173,12 @@ export async function listTrashed(photos: any): Promise<TrashItem[]> {
           // An album has no capture time of its own; its creation time orders it.
           captureTime: toMillis(n.photo?.captureTime) || toMillis(n.creationTime),
           tags: (n.photo?.tags ?? []) as number[],
+          size: n.type === "album" || n.type === "folder" ? 0 : trashSizeOf(n),
+          thumb: trashThumbOf(n, thumbs),
         };
         if (n.name?.ok === false || typeof item.type !== "string") shown[n.uid] = item;
         else {
-          known[n.uid] = { ...item, readAt: now };
+          known[n.uid] = { ...item, readAt: now, ...asked };
           added++;
         }
       }
@@ -151,7 +195,7 @@ export async function listTrashed(photos: any): Promise<TrashItem[]> {
     .map((uid): TrashItem | undefined => {
       const k = known[uid];
       if (!k) return shown[uid];
-      const { readAt: _readAt, ...item } = k;
+      const { readAt: _readAt, thumbAsked: _thumbAsked, ...item } = k;
       return item;
     })
     .filter((item): item is TrashItem => !!item);

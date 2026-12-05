@@ -26,7 +26,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import sharp from "sharp";
 
 import { CloudCompressor, compressOne, keptBecause, scaledClaim, worthReplacing } from "./cloudCompress.ts";
-import { replacedBy, replacing } from "./dateEdit.ts";
+import { CopyNotHidden, replacedBy, replacing } from "./dateEdit.ts";
 import { StoreLockedError } from "./store.ts";
 import { compressionDir, NO_COMPRESSION, setCompression } from "./compression.ts";
 
@@ -151,6 +151,7 @@ function fake(
     carry: async (from: string, to: string) => {
       calls.push(`carry:${from}>${to}`);
     },
+    keepHidden: async () => {},
   };
   return { deps, calls, seen, nodes };
 }
@@ -258,6 +259,27 @@ describe("Compress on Drive and a photo replaced in the meantime", () => {
     expect(calls.at(-1)).toBe(`trash:${NEW}`);
     expect(nodes.get(OLD).trashTime).toBeUndefined();
   }, 30_000);
+
+  it("gives up at once on a copy that cannot be kept hidden, moves it to the trash and keeps the original", async () => {
+    const { deps, calls, nodes } = fake();
+    let tries = 0;
+    deps.keepHidden = async () => {
+      tries++;
+      throw new CopyNotHidden();
+    };
+    const compressor = new CloudCompressor(1, () => {}, () => []);
+    compressor.attach(deps);
+
+    compressor.start([OLD]);
+    for (let i = 0; i < 2000 && compressor.getStatus().done < 1; i++) await new Promise((r) => setTimeout(r, 5));
+
+    expect(compressor.getStatus()).toMatchObject({ compressed: 0, failed: 1 });
+    expect(tries).toBe(1);
+    expect(calls.filter((c) => c === "upload")).toHaveLength(1);
+    expect(calls.at(-1)).toBe(`trash:${NEW}`);
+    expect(nodes.get(NEW).trashTime).toBeDefined();
+    expect(nodes.get(OLD).trashTime).toBeUndefined();
+  }, 30_000);
 });
 
 describe("Compress on Drive giving up on a copy sent but never recorded as up", () => {
@@ -363,7 +385,8 @@ describe("Compress on Drive and a step that never answers", () => {
       return { uploadFromStream: async () => ({ completion: never }) };
     };
     const entry: any = { uid: OLD, stage: "queued" };
-    await expect(run({ ...deps, stallMs: 5 }, entry)).rejects.toThrow(/upload produced nothing/);
+    // Long enough that a loaded test run cannot make the download before it look stalled.
+    await expect(run({ ...deps, stallMs: 100 }, entry)).rejects.toThrow(/upload produced nothing/);
     expect(signal?.aborted).toBe(true);
     expect(entry.sent).toBeDefined();
   });

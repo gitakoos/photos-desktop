@@ -20,9 +20,9 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, afterEach, beforeAll, beforeEach } from "vitest";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -37,19 +37,34 @@ import {
   seal,
   unseal,
   initStore,
+  localPreviewGet,
+  localPreviewHas,
+  localPreviewPut,
   metaGet,
   metaPut,
   originalDelete,
   originalDeleteAll,
+  originalStream,
   originalGet,
   originalHas,
+  originalOwnHas,
   originalSize,
   originalUsage,
+  setPendingOriginals,
+  placeGet,
+  placePut,
   readSealedOrSetAside,
   thumbGet,
   thumbPut,
   wipeCache,
   writeSealedAtomic,
+  MY_FILES_FILE,
+  MY_FILES_INDEX_FILE,
+  MY_FILES_OFFLINE_FILE,
+  MY_FILES_PENDING_FILE,
+  OPENED_DIR,
+  openedGet,
+  openedPut,
   HIDDEN_FILE,
   SET_ASIDE_PREFIX,
   StoreLockedError,
@@ -140,7 +155,133 @@ describe("face covers kept between runs", () => {
   });
 });
 
+describe("previews made here of photos Drive keeps none of", () => {
+  let dir: string;
+  const picture = Buffer.concat([JPEG_MAGIC, Buffer.from("a frame")]);
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "pfp-store-test-"));
+    initStore(dir);
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+
+  it("are read back for the revision they were made of, sealed on disk with no uid in their name", () => {
+    localPreviewPut("vol~v", 1, "rev-1", picture);
+
+    expect(localPreviewGet("vol~v", 1, "rev-1")?.equals(picture)).toBe(true);
+    expect(localPreviewGet("vol~v", 2, "rev-1")).toBeNull();
+    const files = readdirSync(join(dir, "thumbs", "local"));
+    expect(files).toHaveLength(1);
+    expect(files[0]).not.toContain("vol");
+    expect(readFileSync(join(dir, "thumbs", "local", files[0])).includes(JPEG_MAGIC)).toBe(false);
+  });
+
+  it("are stale once the photo has a new revision, and dropped then", () => {
+    localPreviewPut("vol~v", 1, "rev-1", picture);
+
+    expect(localPreviewGet("vol~v", 1, "rev-2")).toBeNull();
+    expect(localPreviewHas("vol~v", 1)).toBe(false);
+  });
+
+  it("are the one kept when the current revision is not known", () => {
+    localPreviewPut("vol~v", 1, "rev-1", picture);
+
+    expect(localPreviewGet("vol~v", 1, null)?.equals(picture)).toBe(true);
+  });
+
+  it("are replaced by one made of a newer revision", () => {
+    const newer = Buffer.concat([JPEG_MAGIC, Buffer.from("a newer frame")]);
+    localPreviewPut("vol~v", 1, "rev-1", picture);
+
+    localPreviewPut("vol~v", 1, "rev-2", newer);
+
+    expect(localPreviewGet("vol~v", 1, "rev-2")?.equals(newer)).toBe(true);
+    expect(readdirSync(join(dir, "thumbs", "local"))).toHaveLength(1);
+  });
+
+  it("go with the account's thumbnails at a sign-out", () => {
+    localPreviewPut("vol~v", 1, "rev-1", picture);
+
+    wipeCache();
+
+    expect(localPreviewHas("vol~v", 1)).toBe(false);
+    expect(localPreviewGet("vol~v", 1, null)).toBeNull();
+  });
+
+  it("are not read while the store is locked", () => {
+    localPreviewPut("vol~v", 1, "rev-1", picture);
+    clearDataKey();
+
+    expect(localPreviewHas("vol~v", 1)).toBe(false);
+    expect(localPreviewGet("vol~v", 1, "rev-1")).toBeNull();
+    setDataKey(randomBytes(32));
+  });
+});
+
+describe("the files opened in the viewer", () => {
+  it("are kept sealed by file and revision", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pfp-store-test-"));
+    initStore(dir);
+    openedPut("f1", "rev1", Buffer.from("%PDF-1.7 private"));
+
+    expect(openedGet("f1", "rev1")?.toString("utf8")).toBe("%PDF-1.7 private");
+    expect(openedGet("f1", "rev2")).toBeNull();
+    const [name] = readdirSync(join(dir, OPENED_DIR));
+    expect(readFileSync(join(dir, OPENED_DIR, name)).includes(Buffer.from("%PDF"))).toBe(false);
+  });
+
+  it("keep only the newest revision of a file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pfp-store-test-"));
+    initStore(dir);
+    openedPut("f1", "rev1", Buffer.from("one"));
+    openedPut("f1", "rev2", Buffer.from("two"));
+
+    expect(openedGet("f1", "rev1")).toBeNull();
+    expect(openedGet("f1", "rev2")?.toString("utf8")).toBe("two");
+    expect(readdirSync(join(dir, OPENED_DIR))).toHaveLength(1);
+  });
+
+  it("let the least recently opened go past the limit", () => {
+    initStore(mkdtempSync(join(tmpdir(), "pfp-store-test-")));
+    openedPut("old", "r", Buffer.alloc(100), 300);
+    openedPut("new", "r", Buffer.alloc(100), 300);
+    openedPut("newest", "r", Buffer.alloc(100), 300);
+
+    expect(openedGet("old", "r")).toBeNull();
+    expect(openedGet("new", "r")).not.toBeNull();
+    expect(openedGet("newest", "r")).not.toBeNull();
+  });
+
+  it("are wiped with the rest of the account", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pfp-store-test-"));
+    initStore(dir);
+    openedPut("f1", "rev1", Buffer.from("x"));
+
+    wipeCache();
+
+    expect(openedGet("f1", "rev1")).toBeNull();
+    expect(existsSync(join(dir, OPENED_DIR))).toBe(false);
+  });
+});
+
 describe("wipeCache", () => {
+  it("removes the folders of My files kept for the account", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pfp-store-test-"));
+    initStore(dir);
+    writeSealedAtomic(join(dir, MY_FILES_FILE), Buffer.from("{}"));
+    writeSealedAtomic(join(dir, MY_FILES_INDEX_FILE), Buffer.from("{}"));
+    writeSealedAtomic(join(dir, MY_FILES_OFFLINE_FILE), Buffer.from("{}"));
+    writeSealedAtomic(join(dir, MY_FILES_PENDING_FILE), Buffer.from("{}"));
+
+    wipeCache();
+
+    expect(existsSync(join(dir, MY_FILES_PENDING_FILE))).toBe(false);
+
+    expect(existsSync(join(dir, MY_FILES_FILE))).toBe(false);
+    expect(existsSync(join(dir, MY_FILES_INDEX_FILE))).toBe(false);
+    expect(existsSync(join(dir, MY_FILES_OFFLINE_FILE))).toBe(false);
+  });
+
   it("removes the search metadata as well as the thumbnails", () => {
     initStore(mkdtempSync(join(tmpdir(), "pfp-store-test-")));
 
@@ -436,7 +577,7 @@ describe("stored originals", () => {
 
     // Not a JPEG: an image viewer pointed at this file finds nothing to open.
     expect(onDisk.subarray(0, 4).equals(JPEG_MAGIC)).toBe(false);
-    // And not the photo in any arrangement — the plaintext appears nowhere in it.
+    // And not the photo in any arrangement: the plaintext appears nowhere in it.
     expect(onDisk.includes(photo.subarray(0, 64))).toBe(false);
     // Only the nonce and tag are added, so the size gives away nothing but the size.
     expect(onDisk.length).toBe(photo.length + 12 + 16);
@@ -527,6 +668,66 @@ describe("stored originals", () => {
     expect(readdirSync(join(dir, "originals"))).toHaveLength(0);
   });
 
+  it("keeps an edit made with no network when every kept copy is freed", async () => {
+    const edit = Buffer.concat([JPEG_MAGIC, randomBytes(1200)]);
+    await storeOriginal("uid-A", randomBytes(1000));
+    await storeOriginal("pending:uid-A:1", edit);
+
+    expect(originalDeleteAll()).toBe(1);
+
+    expect(originalHas("uid-A")).toBe(false);
+    expect(originalGet("pending:uid-A:1")?.equals(edit)).toBe(true);
+  });
+
+  it("keeps an edit still being written when every kept copy is freed", async () => {
+    await storeOriginal("uid-A", randomBytes(100));
+    writeFileSync(join(dir, "originals", "writing.pend.part"), randomBytes(300));
+
+    originalDeleteAll();
+
+    expect(readdirSync(join(dir, "originals"))).toEqual(["writing.pend.part"]);
+  });
+
+  it("does not count an edit made with no network among the kept copies", async () => {
+    await storeOriginal("uid-A", randomBytes(1000));
+    await storeOriginal("pending:uid-A:1", randomBytes(5000));
+
+    expect(originalUsage()).toEqual({ bytes: 1000, count: 1 });
+  });
+
+  it("removes an edit's blob when it is let go of by its key", async () => {
+    await storeOriginal("pending:uid-A:1", randomBytes(500));
+
+    expect(originalDelete("pending:uid-A:1")).toBe(true);
+
+    expect(originalHas("pending:uid-A:1")).toBe(false);
+  });
+
+  it("streams an edit's bytes back as they were sealed", async () => {
+    const edit = randomBytes(300_000);
+    await storeOriginal("pending:uid-A:1", edit);
+
+    const chunks: Buffer[] = [];
+    for await (const chunk of originalStream("pending:uid-A:1")) chunks.push(Buffer.from(chunk));
+
+    expect(Buffer.concat(chunks).equals(edit)).toBe(true);
+  });
+
+  it("fails a streamed read of a blob that was tampered with", async () => {
+    await storeOriginal("uid-A", randomBytes(2000));
+    const [name] = readdirSync(join(dir, "originals"));
+    const path = join(dir, "originals", name);
+    const blob = readFileSync(path);
+    blob[40] ^= 0xff;
+    writeFileSync(path, blob);
+
+    const read = async () => {
+      for await (const _ of originalStream("uid-A")) void _;
+    };
+
+    await expect(read()).rejects.toThrow();
+  });
+
   it("sweeps nothing, without complaint, when nothing is stored", () => {
     expect(originalDeleteAll()).toBe(0);
   });
@@ -543,5 +744,75 @@ describe("stored originals", () => {
     expect(originalUsage()).toEqual({ bytes: 0, count: 0 });
     expect(existsSync(join(dir, "originals"))).toBe(false);
     expect(existsSync(join(dir, OFFLINE_LIST_FILE))).toBe(false);
+  });
+});
+
+describe("places read from files", () => {
+  it("keeps a place, and nothing found, apart from not read yet", () => {
+    initStore(mkdtempSync(join(tmpdir(), "pfp-store-test-")));
+    placePut("with", [47.5, 19.04]);
+    placePut("without", null);
+
+    expect(placeGet("with")).toEqual({ geo: [47.5, 19.04] });
+    expect(placeGet("without")).toEqual({ geo: null });
+    expect(placeGet("unread")).toBeNull();
+  });
+
+  it("is not overwritten by the photo's record, and goes with a wipe", () => {
+    initStore(mkdtempSync(join(tmpdir(), "pfp-store-test-")));
+    placePut("uid-1", [1.5, 2.5]);
+    metaPut("uid-1", { name: "a.jpg", mediaType: "image/jpeg" });
+
+    expect(placeGet("uid-1")).toEqual({ geo: [1.5, 2.5] });
+    wipeCache();
+    expect(placeGet("uid-1")).toBeNull();
+  });
+});
+
+describe("an edit waiting to upload, read in place of its file's kept copy", () => {
+  beforeEach(() => {
+    initStore(mkdtempSync(join(tmpdir(), "pfp-store-test-")));
+    setDataKey(randomBytes(32));
+  });
+  afterEach(() => setPendingOriginals(null));
+
+  async function bytes(stream: AsyncIterable<Uint8Array>): Promise<string> {
+    const parts: Buffer[] = [];
+    for await (const chunk of stream) parts.push(Buffer.from(chunk));
+    return Buffer.concat(parts).toString("utf8");
+  }
+
+  it("answers every read of the file with the edit, its own blob untouched", async () => {
+    await storeOriginal("file", Buffer.from("kept"));
+    await storeOriginal("pending:file:1", Buffer.from("edited!"));
+    setPendingOriginals((uid) => (uid === "file" ? "pending:file:1" : null));
+    const dest = join(mkdtempSync(join(tmpdir(), "pfp-store-test-")), "out");
+
+    expect(originalGet("file")?.toString()).toBe("edited!");
+    expect(originalSize("file")).toBe(7);
+    expect(await bytes(originalStream("file"))).toBe("edited!");
+    expect(await decryptOriginalTo("file", dest)).toBe(7);
+    expect(readFileSync(dest, "utf8")).toBe("edited!");
+    setPendingOriginals(null);
+    expect(originalGet("file")?.toString()).toBe("kept");
+  });
+
+  it("tells a file with only an edit from one with its own copy", async () => {
+    await storeOriginal("pending:file:1", Buffer.from("edited"));
+    setPendingOriginals((uid) => (uid === "file" ? "pending:file:1" : null));
+
+    expect(originalHas("file")).toBe(true);
+    expect(originalOwnHas("file")).toBe(false);
+  });
+
+  it("writes and deletes the file's own blob, never the edit", async () => {
+    await storeOriginal("pending:file:1", Buffer.from("edited"));
+    setPendingOriginals((uid) => (uid === "file" ? "pending:file:1" : null));
+
+    await storeOriginal("file", Buffer.from("new kept"));
+    originalDelete("file");
+
+    expect(originalOwnHas("file")).toBe(false);
+    expect(originalGet("pending:file:1")?.toString()).toBe("edited");
   });
 });

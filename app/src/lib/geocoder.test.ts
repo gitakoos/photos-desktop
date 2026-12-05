@@ -52,4 +52,20 @@ describe("photos grouped by town", () => {
       ["A", 1],
     ]);
   });
+
+  it("keeps two towns of one name in one country apart", () => {
+    const index = parseCities("Twin\t1.5\t1.5\tAA\nTwin\t5.5\t5.5\tAA\n");
+    const places = groupByCity(index, [{ lat: 1.4, lon: 1.6 }, { lat: 5.4, lon: 5.6 }], (p) => p);
+    expect(places.map((p) => [p.city.name, p.city.lat, p.items.length])).toEqual([
+      ["Twin", 1.5, 1],
+      ["Twin", 5.5, 1],
+    ]);
+  });
+
+  it("keeps the island of Ibiza apart from the Madrid district of the same name", () => {
+    const places = groupByCity(shipped, [{ lat: 38.909, lon: 1.433 }, { lat: 40.419, lon: -3.674 }], (p) => p);
+    expect(places).toHaveLength(2);
+    expect(places.map((p) => p.city.name)).toEqual(["Ibiza", "Ibiza"]);
+    expect(new Set(places.map((p) => p.key)).size).toBe(2);
+  });
 });

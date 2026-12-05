@@ -42,6 +42,12 @@ describe("a face cover's URL", () => {
     expect(faceCoverUrl(BASE, "u", [0.1, 0.2, 0.3, 0.4], 640)).toBe(at);
   });
 
+  it("asks again once the sidecar has made a picture of the photo", () => {
+    const at = `${BASE}u/f/0.1000,0.2000,0.3000,0.4000`;
+    expect(faceCoverUrl(BASE, "u", [0.1, 0.2, 0.3, 0.4], 104, 2)).toBe(`${at}?w=128&v=2`);
+    expect(faceCoverUrl(BASE, "u", [0.1, 0.2, 0.3, 0.4], 640, 1)).toBe(`${at}?v=1`);
+  });
+
   it("gives none for a box with no area in the photo", () => {
     expect(faceCoverUrl(BASE, "u", [0.5, 0.2, 0.5, 0.4])).toBeNull();
     expect(faceCoverUrl(BASE, "u", [1.2, 0.2, 1.5, 0.4])).toBeNull();

@@ -23,6 +23,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { photoSpan } from "../lib/albumSpan";
 import { rpc } from "../lib/rpc";
+import { useFollowOpenPhoto } from "../lib/viewerFollow";
 import { downloadMessage, downloadPhotos } from "../lib/download";
 import { useThumbnails } from "../hooks/useThumbnails";
 import { PhotoGrid, PhotoGridSkeleton } from "../components/PhotoGrid";
@@ -32,7 +33,7 @@ import { ShareDialog } from "../components/ShareDialog";
 import { Confirm } from "../components/Confirm";
 import { ContextMenu, type MenuAction, type MenuAt } from "../components/ContextMenu";
 import { DownloadIcon, ShareIcon } from "../components/icons";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { prefetchAfter } from "../lib/previewStore";
 import type { AlbumPhoto } from "./Albums";
 import "../styles/Shared.css";
@@ -66,7 +67,7 @@ export type Invitation = {
 };
 
 /**
- * Sharing, served entirely by the SDK (`iterateSharedNodes` / `...WithMe`).
+ * Sharing, served entirely by the SDK (`iterateSharedNodeUids` / `iterateSharedWithMeNodeUids`).
  * The by-me / with-me toggle lives in the top bar (like the other views), so the
  * active tab is controlled from above and the count is reported back up for it.
  *
@@ -85,6 +86,7 @@ export function Shared({
   onPhotoUids,
   onSpan,
   initial,
+  reloadKey: shellReloadKey = 0,
   onCount,
   onData,
   invitations = [],
@@ -99,8 +101,10 @@ export function Shared({
   onPhotoUids?: (uids: string[]) => void;
   /** The open album's first and last capture time, for its header; null while loading or empty. */
   onSpan?: (span: [number, number] | null) => void;
-  /** What the shell warmed for this tab, for the first paint only. */
+  /** What the shell holds for this tab from an earlier read, for the first paint only. */
   initial?: SharedItem[] | null;
+  /** The shell's refresh count: each bump re-reads the list. */
+  reloadKey?: number;
   onCount?: (n: number | null) => void;
   /** The fresh read, so the shell's snapshot keeps up with this view. */
   onData?: (rows: SharedItem[]) => void;
@@ -109,6 +113,7 @@ export function Shared({
   onInvitationAnswered?: (uid: string) => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const [items, setItems] = useState<SharedItem[]>(initial ?? []);
   const [loading, setLoading] = useState(!initial);
   const [error, setError] = useState("");
@@ -140,10 +145,9 @@ export function Shared({
     // same tab does not, or the photos already on screen would flash away.
     if (shownTab.current !== tab) {
       shownTab.current = tab;
-      setItems([]);
-      setLoading(true);
+      setItems(initial ?? []);
+      setLoading(!initial);
     }
-    setLightboxIdx(null);
     (async () => {
       try {
         const list = await rpc<SharedItem[]>("getShared", { withMe: tab === "with" });
@@ -159,7 +163,10 @@ export function Shared({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, reloadKey]);
+  }, [tab, reloadKey, shellReloadKey]);
+
+  // The shell's refresh re-reads quietly, so it leaves an open viewer alone.
+  useEffect(() => setLightboxIdx(null), [tab, reloadKey]);
 
   const reload = useCallback(() => setReloadKey((k) => k + 1), []);
 
@@ -307,7 +314,7 @@ export function Shared({
         onStart: () => setToast(t("download.running")),
       });
       const message = downloadMessage(result);
-      setToast(message ? t(message.key, message.vars) : "");
+      setToast(!message ? "" : message.n === undefined ? t(message.key, message.vars) : tn(message.key, message.n));
     } catch (e) {
       setToast(String(e));
     } finally {
@@ -320,7 +327,7 @@ export function Shared({
         {
           key: "download",
           label: t("selection.download"),
-          icon: <DownloadIcon size={14} />,
+          icon: <DownloadIcon />,
           onSelect: () => void downloadOne(photoMenu.target),
         },
       ]
@@ -333,7 +340,7 @@ export function Shared({
         {
           key: "manage",
           label: t("shared.manage"),
-          icon: <ShareIcon size={14} />,
+          icon: <ShareIcon />,
           onSelect: () => setManaging(menu.target),
         },
         {
@@ -346,6 +353,7 @@ export function Shared({
       ]
     : [];
 
+  useFollowOpenPhoto(lightboxIdx, setLightboxIdx, photos);
   const current = lightboxIdx !== null ? photos[lightboxIdx] : null;
   const pending = tab === "with" ? invitations : [];
 
@@ -390,6 +398,7 @@ export function Shared({
                   thumbs={thumbs}
                   cellSize={cellSize}
                   onOpen={onOpen}
+                  outlined={photoMenu?.target}
                   onContext={(uid, e) => setPhotoMenu({ x: e.clientX, y: e.clientY, target: uid })}
                 />
               )}
@@ -496,10 +505,7 @@ export function Shared({
                     {a.name || t("albums.untitled")}
                   </div>
                   <div className="g-album-count">
-                    {t(
-                      a.photoCount === 1 ? "common.photoCount.one" : "common.photoCount.other",
-                      { count: a.photoCount ?? 0 },
-                    )}
+                    {tn("common.photoCount", a.photoCount ?? 0)}
                   </div>
                 </button>
               ))}
@@ -517,6 +523,7 @@ export function Shared({
                   thumbs={thumbs}
                   cellSize={cellSize}
                   onOpen={onOpen}
+                  outlined={photoMenu?.target ?? menu?.target.uid}
                   onContext={(uid, e) =>
                     tab === "with"
                       ? setPhotoMenu({ x: e.clientX, y: e.clientY, target: uid })
@@ -576,8 +583,10 @@ export function Shared({
 
       {managing && (
         <ShareDialog
-          uid={managing.uid}
-          title={managing.name}
+          nodeUid={managing.uid}
+          name={managing.name}
+          kind={managing.type === "album" ? "album" : managing.type === "folder" ? "folder" : managing.type === "file" ? "file" : "photo"}
+          mediaType={managing.mediaType}
           onClose={() => setManaging(null)}
           onChanged={reload}
         />

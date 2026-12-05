@@ -26,7 +26,18 @@ vi.mock("./rpc", () => ({ rpc: vi.fn() }));
 vi.mock("./lightboxSignal", () => ({ isLightboxOpen: () => false }));
 
 import { rpc } from "./rpc";
-import { afterStreamFailed, cachedThumbnail, putThumbnail, thumbCacheSize } from "./thumbStore";
+import {
+  afterStreamFailed,
+  cachedThumbnail,
+  previewVersion,
+  previewsKept,
+  putThumbnail,
+  THUMB_MISS_TTL_MS,
+  thumbCacheSize,
+  thumbKnownMissing,
+  thumbMissed,
+  thumbUrlAt,
+} from "./thumbStore";
 
 describe("the grid's thumbnail cache", () => {
   it("keeps thousands of small thumbnails, which a count cap of 500 threw away", () => {
@@ -62,5 +73,66 @@ describe("a streamed video that failed", () => {
     expect(await afterStreamFailed("u", 1, 2)).toBe("again");
     expect(await afterStreamFailed("u", 2, 2)).toBe("whole");
     expect(rpc).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a picture the sidecar made of a photo Drive keeps no preview of", () => {
+  it("makes that photo's grid URL ask again, and no other photo's", () => {
+    previewsKept(["kept-a"]);
+
+    expect(previewVersion("kept-a")).toBe(1);
+    expect(previewVersion("other")).toBe(0);
+    expect(thumbUrlAt("http://127.0.0.1:1/t/tok/", "kept-a", 0, 1)).toBe("http://127.0.0.1:1/t/tok/kept-a?v=1");
+    expect(thumbUrlAt("http://127.0.0.1:1/t/tok/", "other", 0, 0)).toBe("http://127.0.0.1:1/t/tok/other");
+  });
+
+  it("keeps a failed tile's retry in the URL beside it", () => {
+    expect(thumbUrlAt("http://127.0.0.1:1/t/tok/", "u", 2, 3)).toBe("http://127.0.0.1:1/t/tok/u?a=2&v=3");
+  });
+
+  it("drops the remembered answer that the photo had no thumbnail, and only that", () => {
+    putThumbnail("none-yet", null);
+    putThumbnail("has-one", "data:image/jpeg;base64,AA==");
+
+    previewsKept(["none-yet", "has-one"]);
+
+    expect(cachedThumbnail("none-yet")).toBeUndefined();
+    expect(cachedThumbnail("has-one")).toBe("data:image/jpeg;base64,AA==");
+  });
+});
+
+describe("a picture the server had none of", () => {
+  const url = "http://127.0.0.1:1/t/token/miss~one";
+
+  it("is not asked for again soon after", () => {
+    thumbMissed(url, 1_000);
+    expect(thumbKnownMissing(url, 1_000 + THUMB_MISS_TTL_MS - 1)).toBe(true);
+  });
+
+  it("is asked for again once the wait is over", () => {
+    thumbMissed(url, 1_000);
+    expect(thumbKnownMissing(url, 1_000 + THUMB_MISS_TTL_MS)).toBe(false);
+  });
+
+  it("is asked for again once the sidecar keeps a picture of it", () => {
+    thumbMissed(url, 1_000);
+    previewsKept(["miss~one"]);
+    expect(thumbKnownMissing(url, 1_001)).toBe(false);
+  });
+
+  it("is the same picture whatever retry asked for it", () => {
+    thumbMissed("http://127.0.0.1:1/t/token/retry~one?a=3", 1_000);
+    expect(thumbKnownMissing("http://127.0.0.1:1/t/token/retry~one", 1_001)).toBe(true);
+    expect(thumbKnownMissing("http://127.0.0.1:1/t/token/retry~one?a=1", 1_001)).toBe(true);
+  });
+
+  it("is asked for again in a newer version the sidecar made", () => {
+    thumbMissed("http://127.0.0.1:1/t/token/versioned~one?a=3&v=1", 1_000);
+    expect(thumbKnownMissing("http://127.0.0.1:1/t/token/versioned~one?v=1", 1_001)).toBe(true);
+    expect(thumbKnownMissing("http://127.0.0.1:1/t/token/versioned~one?v=2", 1_001)).toBe(false);
+  });
+
+  it("leaves other pictures alone", () => {
+    expect(thumbKnownMissing("http://127.0.0.1:1/t/token/never~asked", 1_000)).toBe(false);
   });
 });

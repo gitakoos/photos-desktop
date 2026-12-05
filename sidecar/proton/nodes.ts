@@ -64,6 +64,35 @@ export function activeRevisionOf(node: any): any {
   return revision;
 }
 
+/** Whether the SDK's own node records can be asked for thumbnail lists at all. */
+export const canReadThumbnailFlags = (client: any): boolean => typeof client?.nodes?.access?.iterateNodes === "function";
+
+/**
+ * Which of `uids` Drive keeps a thumbnail of `type` for, read from the SDK's own records of the
+ * nodes: the nodes it hands out leave the revision's thumbnail list out. An album or a folder has
+ * none; a node it could not tell about is left out of the answer.
+ */
+export async function driveThumbnailFlags(client: any, uids: string[], type: number, stallMs = SDK_STALL_MS): Promise<Map<string, boolean>> {
+  const out = new Map<string, boolean>();
+  if (uids.length === 0 || !canReadThumbnailFlags(client)) return out;
+  const access = client.nodes.access;
+  try {
+    for await (const node of withStallGuard(access.iterateNodes(uids), stallMs, "iterateNodes(thumbnail list)")) {
+      const n = node as any;
+      if (!n || n.missingUid || typeof n.uid !== "string") continue;
+      if (n.type === "album" || n.type === "folder") {
+        out.set(n.uid, false);
+        continue;
+      }
+      const thumbnails = activeRevisionOf(n)?.thumbnails;
+      if (Array.isArray(thumbnails)) out.set(n.uid, thumbnails.some((t: any) => t?.type === type));
+    }
+  } catch {
+    // What was read so far stands; the rest is asked for as before.
+  }
+  return out;
+}
+
 /**
  * `NodeEntity.name` is a `Result<string, Error | InvalidNameError>`. An invalid
  * name still carries a placeholder the client is meant to display.
@@ -103,8 +132,12 @@ export function nodeLocation(node: any): [number, number] | null {
   const extra = revision?.claimedAdditionalMetadata as Record<string, any> | undefined | null;
   const location = extra?.Location ?? extra?.location;
   if (!location) return null;
-  const lat = Number(location.Latitude ?? location.latitude);
-  const lon = Number(location.Longitude ?? location.longitude);
+  return validGeo(Number(location.Latitude ?? location.latitude), Number(location.Longitude ?? location.longitude));
+}
+
+/** A latitude and longitude as a place on Earth, or null for none (0,0 included). */
+export function validGeo(lat: unknown, lon: unknown): [number, number] | null {
+  if (typeof lat !== "number" || typeof lon !== "number") return null;
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
   if (Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) return null;
   return [lat, lon];

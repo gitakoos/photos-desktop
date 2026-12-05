@@ -25,7 +25,7 @@ import { Confirm } from "./Confirm";
 import { FaceCover, type LibraryEntry } from "./Library";
 import { CallMergeIcon, CloseIcon, FaceIcon, PencilIcon, SearchIcon, VisibilityOffIcon } from "./icons";
 import { useThumbnails } from "../hooks/useThumbnails";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { backdropClose } from "../lib/backdrop";
 import "../styles/Confirm.css";
 import "../styles/AlbumDialogs.css";
@@ -240,6 +240,7 @@ export function PersonPicker({
   onCancel: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const shown = useMemo(() => {
@@ -320,7 +321,7 @@ export function PersonPicker({
               </span>
               <span className="ad-card-name">{p.name}</span>
               <span className="ad-card-count">
-                {t(p.uids.length === 1 ? "common.photoCount.one" : "common.photoCount.other", { count: p.uids.length })}
+                {tn("common.photoCount", p.uids.length)}
               </span>
             </button>
           ))}

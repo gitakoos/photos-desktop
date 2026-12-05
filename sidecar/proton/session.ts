@@ -24,8 +24,10 @@
 // Photos client.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { open as openFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { PhotoTag, ProtonDriveClient, ThumbnailType } from "@protontech/drive-sdk";
@@ -54,10 +56,29 @@ import {
   coverGet,
   coverPut,
   isReady,
+  localPreviewGet,
+  openedGet,
+  openedPut,
+  MY_FILES_FILE,
+  MY_FILES_INDEX_FILE,
+  MY_FILES_OFFLINE_FILE,
+  MY_FILES_PENDING_FILE,
+  COMPUTER_SYNC_FILE,
+  COMPUTER_SYNC_EVENTS_FILE,
+  COMPUTER_SYNC_STATE_DIR,
+  decryptOriginalTo,
+  originalDelete,
   originalGet,
+  originalOwnHas,
   originalSize,
+  OriginalSealer,
+  setPendingOriginals,
+  thumbDelete,
+  originalStream,
   metaGet,
   metaPut,
+  placeGet,
+  placePut,
   readSealedOrSetAside,
   rethrowLocked,
   setAsideVault,
@@ -128,7 +149,7 @@ import { themeIndex, type ThemeSnapshot } from "./themes.ts";
 import { deviceLabel, faceScanner } from "./faceScan.ts";
 import { installDeviceId } from "./deviceId.ts";
 import { keepDeviceNames, keepSeenRevisions, newerThanSeen, readBackupFlags, settingsReadBackDone, writeBackupFlags } from "./backupFlags.ts";
-import { labelStore, labelsForDrive, rekeyLabels, takeInLabels } from "./labelStore.ts";
+import { copyLabels, labelStore, labelsForDrive, rekeyLabels, takeInLabels } from "./labelStore.ts";
 import { rekeyPeople } from "./facePeople.ts";
 import { cloudCompressor, type CompressStatus } from "./cloudCompress.ts";
 import { sweepCompressionTemp } from "./compression.ts";
@@ -136,6 +157,7 @@ import { gifBegin, gifCancel, gifFinish, gifFrame } from "./gif.ts";
 import {
   dateEditInfo as readDateEditInfo,
   dateEditor,
+  markHiddenWithRetry,
   metaInfo as readMetaInfo,
   type DateEditInfo,
   type DateEditItem,
@@ -144,38 +166,73 @@ import {
 } from "./dateEdit.ts";
 import {
   editDownloadDir,
+  editFitsRevision,
   EditorDownloads,
+  editUpload,
   saveEditedMedia as runSaveEditedMedia,
+  sameStemName,
+  sourceExtension,
+  stagingRoot,
   videoEditSourceInfo,
+  type MyFilesEditSaved,
   type SaveEditInput,
   type VideoEditSource,
 } from "./videoEdit.ts";
 import { clearSignOutHold, readSignOutHold, writeSignOutHold } from "./signOutHold.ts";
 import { SavedCopies, SharedBackup, type BackupKind, type BackupStatus, type SignOutSave } from "./sharedBackup.ts";
-import { checkMyFolders, listMyFolder, type MyFolderListing } from "./myFilesImport.ts";
+import { checkMyFolders, headCheck, listMyFolder, type ChosenMyFile, type MyFolderListing } from "./myFilesImport.ts";
+import { MyFilesBrowser, playableMediaType, uploadLocalFile, type MyFilesListing } from "./myFilesBrowse.ts";
+import { ComputerSync, downloadNodeTo, type ComputerSyncOverview, type SyncedFolderView } from "./computerSync.ts";
+import { baseFileName } from "./computerSyncState.ts";
+import { SyncedFolderList } from "./computerSyncStore.ts";
+import { COMPUTER_DEVICE_FILE, COMPUTER_FOLDERS_FILE } from "./computerDevice.ts";
+import { READ_ONLY, volumeOf } from "./myFilesShared.ts";
+import { findMotionClip } from "./motionPhoto.ts";
+import { MyFilesMover } from "./myFilesMove.ts";
+import { EDIT_MAX, NOT_EDITABLE, prepareEditedPhoto, TOO_LARGE, type SavedText, type Thumbnail } from "./myFilesContent.ts";
+import { encodeWithExif, exifOf } from "./editExif.ts";
+import { ReadJobs, type ReadStatus } from "./myFilesReads.ts";
 import { diag } from "./diag.ts";
+import { keepFailedShares, readSharedNodes } from "./sharedListing.ts";
 import { tokenTag, withSessionLock } from "./sessionLock.ts";
 import { duplicateFinder, listingSettled, withListingTap, type DuplicateStatus, type ShownGroups } from "./duplicates.ts";
 import { LibraryIndex, photoRootHashKey } from "./importMatch.ts";
 import { ocrModelStatus, readText, type OcrResult, type OcrStage } from "./ocr.ts";
-import { hiddenStore, type HiddenKind, type HiddenState } from "./hidden.ts";
+import { hiddenStore, isGoneOnDrive, type HiddenKind, type HiddenState } from "./hidden.ts";
 import { settingsSyncStore } from "./settingsSync.ts";
 import { albumOrderStore, linkOf as albumLinkOf, type AlbumOrderView } from "./albumOrder.ts";
 import { isTransient, withRetry } from "./transient.ts";
 import { activeRevisionOf, nodeDurationMs, nodeLocation, nodeName, toMillis } from "./nodes.ts";
-import { isStall, SDK_STALL_MS, withStallGuard } from "./stallGuard.ts";
+import { nodeDetails, saveDetails } from "./nodeDetails.ts";
+import { isStall, SDK_STALL_MS, StallError, withStallGuard } from "./stallGuard.ts";
 import { startThumbServer, stopThumbServer } from "./thumbServer.ts";
 import { FaceCovers } from "./faceCover.ts";
-import { MAX_STREAMED_VIDEO, NOT_STREAMABLE, OpenVideos, startVideo, videoFromBytes, type VideoAnswer } from "./videoStream.ts";
+import { MAX_STREAMED_VIDEO, NOT_STREAMABLE, OpenVideos, startVideo, videoFromBytes, type VideoAnswer, type VideoSource } from "./videoStream.ts";
+import { rangedSource } from "./videoConvert.ts";
 import { accountMatch, recordAccountKeys, recordedAccountKeys } from "./accountSwitch.ts";
-import { hostNotice } from "./hostCall.ts";
+import { accountTag, adoptAccountState, forgetStateOwner, setAsideAccountState, stateOwner } from "./accountState.ts";
+import { hostCall, hostNotice } from "./hostCall.ts";
 import { NotReadyError, PhotoEvents, sealedAnchorStore, type FeedEvent } from "./photoEvents.ts";
-import { openDownloader } from "./downloadSlots.ts";
-import { failureOf, missFor, onTheWay, type ScanMiss } from "./scanMisses.ts";
+import { forgetSignedBlockLists, openDownloader, openVerifiedSeekable, UNVERIFIED } from "./downloadSlots.ts";
+import { FilePlaces, LOCAL_READ_MAX, readFileGeo, type Geo } from "./filePlace.ts";
+import { PowerWatch } from "./scanPipeline.ts";
+import { failureOf, missFor, onTheWay, type MissEntry, type ScanMiss } from "./scanMisses.ts";
+import { FrameTool, pictureFromOriginal, type FrameSource } from "./scanFrames.ts";
+import { keepLocalPreview, localPreviews, type Revisions } from "./localPreview.ts";
+import { myFileThumbs, pictureUrl, thumbKey } from "./myFilesThumbs.ts";
+import { KeptListings } from "./myFilesKept.ts";
+import { KeptIndex } from "./myFilesIndex.ts";
+import { isOfflineView, MyFilesOffline, type MyFilesOfflineStatus, type OfflineDrive } from "./myFilesOffline.ts";
+import { editGoesToQueue, MyFilesPendingEdits, type DrainResult, type PendingEditView } from "./myFilesPendingEdits.ts";
+import { exportOfflineFiles, type OfflineExportResult } from "./myFilesOfflineExport.ts";
+import { capOf, type ContentKind, type FileContent } from "./myFilesContent.ts";
+import { bytesRead, listZip, type RangeRead, type ZipListing } from "./zipListing.ts";
 import {
   cancelHydrate as stopHydrate,
   getOriginal as readOriginal,
+  noteHostDecoded,
   getSaveStatus as readSaveStatus,
+  markFromInternet,
   getVideo as readVideo,
   hydrateFile as runHydrateFile,
   hydrateProgress as readHydrateProgress,
@@ -185,12 +242,14 @@ import {
   type MountFate,
   readOriginalBytes as takeOriginalBytes,
   releaseOriginal as dropOriginal,
+  sealedVideo,
   resetDownloadState,
   resolveDurationsBatch,
   resolveMediaTypesBatch,
   resolveMountMetaBatch,
   startHydrate as beginHydrate,
   startSaveOriginals as runSaveOriginals,
+  viewedDecodableOriginal,
   viewedOriginal,
   withMediaExtension,
   type HydratedFile,
@@ -203,15 +262,18 @@ import {
 import { CameraFactsJobs, downloadWhole, localMotionClip, motionClipOf, type CameraFactsReply, type ClipBytes } from "./viewerMeta.ts";
 import {
   cloudEditorSource as runCloudEditorSource,
+  editorSourceOfBytes,
   joinSourceAlbum,
   saveCloudEdit as runSaveCloudEdit,
   type CloudEditMeta,
   type CloudEditorSource,
 } from "./editor.ts";
+import { canReplace, editMetaWith, saveEdit, type EditSaveDeps, type EditSaved, type SaveMode } from "./editSave.ts";
 import {
   addToOfflineAlbum,
   isOfflineReady,
   isPinned,
+  keepOfflineAlso,
   noteOfflineTimes,
   offlineLibrary,
   offlineAlbums as readOfflineAlbums,
@@ -231,6 +293,7 @@ import {
   startImport as runImport,
   startMyFilesImport as runMyFilesImport,
   isMediaName,
+  mediaTypeOf,
   prepareImport as runPrepareImport,
   getImportReview as readImportReview,
   getImportChecks as readImportChecks,
@@ -239,6 +302,8 @@ import {
   discardImport as runDiscardImport,
   startDropUpload as runDropUpload,
   takeDropReplaced,
+  onPhotosUploaded,
+  thumbnailPair,
   type ShellMediaInfo,
   type UploadStatus,
 } from "./upload.ts";
@@ -253,14 +318,20 @@ import {
   type TrashItem,
   type TrashResult,
 } from "./trash.ts";
+import type { DeviceEntry } from "./myFilesDevices.ts";
+import { byVolume, countMyFilesTrashed, deleteMyFilesForever, listMyFilesTrash, restoreMyFiles, type MyFilesTrashKnown } from "./myFilesTrash.ts";
 import {
   acceptInvitation as runAcceptInvitation,
   declineInvitation as runDeclineInvitation,
   getSharingInfo as readSharingInfo,
   invitePeople as runInvitePeople,
   listInvitations as runListInvitations,
+  pickShareClient,
   removePerson as runRemovePerson,
   removePublicLink as runRemovePublicLink,
+  resendInvitation as runResendInvitation,
+  setEditorsCanShare as runSetEditorsCanShare,
+  setPersonRole as runSetPersonRole,
   setPublicLink as runSetPublicLink,
   stopSharing as runStopSharing,
   type Invitation,
@@ -275,6 +346,8 @@ import {
   listAlbumPhotos as readAlbumPhotos,
   listAlbums as readAlbums,
   listAlbumsForMount as readAlbumsForMount,
+  photoAlbumUids,
+  photosOnlyInAlbum,
   removePhotosFromAlbum as runRemoveFromAlbum,
   renameAlbum as runRenameAlbum,
   setAlbumCover as runSetAlbumCover,
@@ -302,19 +375,18 @@ export type MountExtras = {
 // sign-out so the account is fully forgotten.
 const VAULT_META_FILE = "vault.json";
 // Mount state the Rust host keeps in this same directory (names must match
-// cloud_mount.rs). Sealed there under the host's own key, but still per-account,
-// so sign-out takes it with the rest: left behind, one account's uid list makes
-// every photo in the next one look new, which is a whole-library download.
-const HOST_STATE_FILES = [
-  "mount_seen.txt",
-  "synced_albums.txt",
-  "mount_mode.txt",
-  "mount_kept.txt",
-  "mount_freed.txt",
-  "mount_pending.txt",
-  "mount_held.txt",
-  "mount_untrashed.txt",
-];
+// cloud_mount.rs and keep_all.rs). Sealed there under the host's own key, but still
+// per-account: left behind, one account's uid list makes every photo in the next one
+// look new, which is a whole-library download. Sign-out sets the user's keep-on-this-PC
+// choices aside for the same account's next sign-in (`accountState.ts`), each group whole
+// or not at all, and deletes the rest: the library snapshot, the trash requests left and the
+// copies of replaced photos still awaited.
+const HOST_STATE_GROUPS = [
+  ["synced_albums.txt"],
+  [COMPUTER_DEVICE_FILE, COMPUTER_FOLDERS_FILE],
+  ["mount_mode.txt", "mount_kept.txt", "mount_freed.txt", "mount_pending.txt", "mount_held.txt", "mount_removed.txt"],
+] as const;
+const HOST_STATE_FILES: readonly string[] = [...HOST_STATE_GROUPS.flat(), "mount_seen.txt", "mount_untrashed.txt", "mount_replaced.txt"];
 // What an internal-only key lookup answers for an address with no Proton account.
 const NO_SUCH_PROTON_ADDRESS = 33102;
 
@@ -342,12 +414,43 @@ const SCAN_DOWNLOADS_MAX = 8;
 
 /** How long the picker's knowledge of which folders hold photos is kept. */
 const MY_FOLDERS_FRESH_MS = 10 * 60_000;
+const MY_FILES_VIDEOS_KEPT = 64;
+/** How often the files kept offline are read again from Drive while signed in. */
+const MY_FILES_OFFLINE_SYNC_MS = 10 * 60_000;
+/** How soon after a change made here they are. */
+const MY_FILES_OFFLINE_SOON_MS = 3_000;
+
+/** A source that failed a read is opened afresh on the next ask rather than read again. */
+function breaksOnFailure(source: VideoSource): VideoSource {
+  let broken = false;
+  return {
+    ...source,
+    broken: () => broken,
+    async *read(start, end, gone) {
+      try {
+        yield* source.read(start, end, gone);
+      } catch (e) {
+        if (!gone.aborted) broken = true;
+        throw e;
+      }
+    },
+  };
+}
 
 /** The largest original the scan reads into memory; a larger one is read from its preview. */
 const SCAN_ORIGINAL_MAX_BYTES = 200 * 1024 * 1024;
 
 /** An original that grew past `SCAN_ORIGINAL_MAX_BYTES` while it downloaded. */
 class ScanTooLarge extends Error {}
+
+/** How long an original downloading for a frame may go without a byte before it is given up for now. */
+const FRAME_DOWNLOAD_STALL_MS = 60_000;
+
+/** How long a video whose blocks did not match their signed list is refused for conversion without being read again. */
+const CONVERT_REFUSED_MS = 10 * 60_000;
+
+/** One photo in the list of those the scan could not read. */
+type ScanMissRow = MissEntry & { name: string | null; captureTime: number | null; video: boolean };
 
 /** One photo as the scan gets it: its bytes, or why there are none. */
 type ScanPicture = { uid: string; bytes: Buffer | null; miss?: ScanMiss };
@@ -466,7 +569,25 @@ type SharedSummary = {
   lastActivityTime: number | null;
 };
 
+function sharedSummaryOf(node: unknown): SharedSummary {
+  const n = node as any;
+  return {
+    uid: n.uid,
+    name: nodeName(n),
+    type: n.type,
+    mediaType: n.mediaType ?? null,
+    isShared: !!n.isShared,
+    isSharedPublicly: !!(n.isSharedByUrl ?? n.isSharedPublicly),
+    captureTime: n.photo?.captureTime ? toMillis(n.photo.captureTime) : null,
+    coverUid: n.album?.coverPhotoNodeUid ?? null,
+    photoCount: n.album?.photoCount ?? null,
+    lastActivityTime: n.album?.lastActivityTime ? toMillis(n.album.lastActivityTime) : null,
+  };
+}
+
 type NodeMeta = { uid: string; name: string; mediaType: string | null; size?: number | null };
+/** Where a file of My files is and what it is called, as this computer last saw it. */
+type EditPlace = { name: string; parentUid: string; mediaType?: string };
 
 type TimelineItem = { uid: string; captureTime: number; tags: number[] };
 /** One copy-text read: `unavailable` when the models are not on this computer. */
@@ -551,6 +672,36 @@ type LockStatus = {
   protect: boolean;
 };
 
+/** A kept zip's entries: held in memory when small, read in ranges from its decrypted copy past that. */
+async function keptZipListing(uid: string): Promise<ZipListing> {
+  const size = originalSize(uid);
+  if (size !== null && size <= MAX_INMEMORY_VIDEO) {
+    const bytes = originalGet(uid);
+    if (!bytes) throw new Error("NOT_FOUND");
+    return listZip(bytesRead(bytes), bytes.length);
+  }
+  const source = await sealedVideo(uid, "application/zip");
+  const gone = new AbortController();
+  const read: RangeRead = async (offset, length) => {
+    const end = Math.min(source.size, offset + length) - 1;
+    const parts: Uint8Array[] = [];
+    if (end >= offset) for await (const piece of source.read(offset, end, gone.signal)) parts.push(piece);
+    return new Uint8Array(Buffer.concat(parts));
+  };
+  try {
+    return await listZip(read, source.size);
+  } finally {
+    gone.abort();
+    source.close?.();
+  }
+}
+
+/** Who signed a photo's key, name and content, whether each held, and whether Easy Switch brought it in. */
+function signersOf(node: any) {
+  const { keyAuthor, nameAuthor, contentAuthor, imported } = nodeDetails(node);
+  return { keyAuthor, nameAuthor, ...(contentAuthor ? { contentAuthor } : {}), imported };
+}
+
 export class ProtonSession {
   private session: Session | null = null;
   private username = "";
@@ -570,6 +721,8 @@ export class ProtonSession {
   private reloginKeys: string[] | null = null;
   /** Set when a sign-in again turned out to be another account, whose leftovers then went. */
   private switchedAccount = false;
+  /** The tag of the account the last sign-in or resume opened (`accountState.ts`). */
+  private signingTag: string | null = null;
   /** The minute-by-minute session check, started with the first signed-in account. */
   private sessionWatch: ReturnType<typeof setInterval> | null = null;
   /** The signed-in account's http client, which the session check asks through. */
@@ -609,6 +762,8 @@ export class ProtonSession {
   /** Which folders of My files hold photos, as the picker found, and since when. */
   private myFoldersKnown = new Map<string, boolean>();
   private myFoldersAt = 0;
+  /** My files as a file browser, made with the My files client and dropped with it. */
+  private myBrowser: MyFilesBrowser | null = null;
   /** What the shared backup reads from Drive each round: the kinds the window shows. */
   private backupKinds: DriveKinds | null = null;
   /** The kinds a read takes in: the window's, or before it named them, the faces and the labels. */
@@ -685,6 +840,8 @@ export class ProtonSession {
     () => this.anythingNewOnDrive(),
   );
   private photos: any = null;
+  /** The last shared rows of each side, kept for a share that fails on its own next time. */
+  private sharedLast: Record<"by" | "with", Map<string, SharedSummary> | null> = { by: null, with: null };
   /** Which sign-in a pending-step timer belongs to; a newer attempt disarms older ones. */
   private attempt = 0;
 
@@ -785,6 +942,7 @@ export class ProtonSession {
     this.persistSession();
     this.attachFaceScan();
     this.photoEvents.start();
+    this.startComputerSync();
     return { status: "ok", email: this.email };
   }
 
@@ -1062,7 +1220,7 @@ export class ProtonSession {
   setSharedBackup(on: boolean, kinds: DriveKinds): BackupStatus {
     this.backupKinds = kinds;
     // Kept where the lock screen can read it, so a sign-out from there still knows what it would lose.
-    this.backup.setUnsavedListener((unsaved) => writeSignOutHold(unsaved));
+    this.backup.setUnsavedListener((unsaved) => writeSignOutHold([...unsaved, ...this.pendingKinds()]));
     return this.backup.setOn(on && !!this.sdkBase);
   }
 
@@ -1096,6 +1254,7 @@ export class ProtonSession {
   sharedBackupShown(shown: boolean): { ok: true } {
     this.backup.setShown(shown);
     this.photoEvents.setShown(shown);
+    this.computerEvents.setShown(shown);
     return { ok: true };
   }
 
@@ -1105,6 +1264,7 @@ export class ProtonSession {
    * the timeline again itself.
    */
   checkPhotoEvents(): { healthy: boolean } {
+    if (this.compSync) this.computerEvents.check();
     return this.photoEvents.check();
   }
 
@@ -1133,7 +1293,19 @@ export class ProtonSession {
    */
   async signOutSave(waitMs: number, start: boolean): Promise<SignOutSave> {
     if (!isReady()) return { done: true, unsaved: [] };
-    return this.backup.saveForSignOut(waitMs, start);
+    const started = Date.now();
+    const backup = await this.backup.saveForSignOut(waitMs, start);
+    if (this.pendingKinds().length === 0) return backup;
+    if (!this.sdkBase) return { done: backup.done, unsaved: [...backup.unsaved, ...this.pendingKinds()] };
+    if (start) this.myFilesPending().retry();
+    const left = Math.max(0, waitMs - (Date.now() - started));
+    const drained = await Promise.race([
+      this.drainPending().then(() => true),
+      new Promise<boolean>((done) => setTimeout(() => done(false), left).unref?.()),
+    ]);
+    // An edit whose upload failed this round is the user's to decide on; one still uploading is waited for.
+    const failed = this.myFilesPending().list().some((e) => e.state === "failed");
+    return { done: backup.done && (drained || failed), unsaved: [...backup.unsaved, ...this.pendingKinds()] };
   }
 
   /** How the shared backup stands, with when this computer's labels were last saved. */
@@ -1266,11 +1438,46 @@ export class ProtonSession {
       for (const link of links) {
         const uid = `${volume}~${link}`;
         hiddenStore.setAlbumUid(uid);
-        hiddenStore.setMembers(uid, await this.albumMemberUids(uid));
+        await this.readHiddenAlbum(uid);
       }
     } catch (e) {
       if (!isTransient(e)) process.stderr.write(`[hidden] a hidden album could not be read: ${(e as Error)?.name ?? "error"}\n`);
     }
+  }
+
+  /** Reads a hidden album's photos again; one Drive says is gone leaves the list, its photos staying hidden. */
+  private async readHiddenAlbum(uid: string): Promise<void> {
+    try {
+      hiddenStore.setMembers(uid, await this.albumMemberUids(uid));
+    } catch (e) {
+      if (isGoneOnDrive(e) && (await this.hiddenAlbumIsGone(uid).catch(() => false))) {
+        this.hiddenAlbumGone(uid);
+        return;
+      }
+      if (!isTransient(e)) process.stderr.write(`[hidden] an album could not be read: ${(e as Error)?.name ?? "error"}\n`);
+    }
+  }
+
+  /**
+   * Whether an album that Drive answered "does not exist" for is gone, rather than one shared with
+   * me that another device hid and this one looked for in its own volume.
+   */
+  private async hiddenAlbumIsGone(uid: string): Promise<boolean> {
+    const link = albumLinkOf(uid);
+    const feed = this.photos.iterateSharedWithMeNodeUids() as AsyncIterable<unknown>;
+    for await (const shared of withStallGuard(feed, SDK_STALL_MS, "iterateSharedWithMeNodeUids(hidden)")) {
+      if (typeof shared !== "string" || albumLinkOf(shared) !== link) continue;
+      hiddenStore.setAlbumUid(shared);
+      return false;
+    }
+    return true;
+  }
+
+  /** A hidden album that is gone: its photos stay hidden one by one, and the change goes to Drive. */
+  private hiddenAlbumGone(uid: string, destroyed?: ReadonlySet<string>): void {
+    if (!hiddenStore.albumGone(uid, Date.now(), (photo) => destroyed?.has(photo) ?? false)) return;
+    diag.log("hidden", "album_gone", {});
+    this.backup.changed();
   }
 
   /**
@@ -1362,10 +1569,9 @@ export class ProtonSession {
     if (!this.photos) return null;
     try {
       const links = new Set((await readAlbums(this.photos)).map((a) => albumLinkOf(a.uid)));
-      for await (const node of withStallGuard(this.photos.iterateSharedNodesWithMe(), SDK_STALL_MS, "iterateSharedNodes")) {
-        const n = node as any;
-        if (n?.type === "album" && typeof n.uid === "string") links.add(albumLinkOf(n.uid));
-      }
+      const shared = await readSharedNodes(this.photos, true);
+      if (shared.failedUids.length > 0) return null;
+      for (const n of shared.nodes) if (n?.type === "album") links.add(albumLinkOf(n.uid));
       return links.size > 0 ? links : null;
     } catch {
       return null;
@@ -1648,7 +1854,10 @@ export class ProtonSession {
     cloudCompressor.detach();
     // What is not on Drive yet, read while the stores are still open: a sign-out from the lock
     // screen asks before it deletes it.
-    if (isReady() && this.backup.getStatus().on) writeSignOutHold(this.backup.unsaved());
+    if (isReady()) this.writeHold();
+    this.myPending?.reset();
+    this.pendingOutcomes = [];
+    this.stopPendingWake();
     this.backup.stop();
     this.backupKinds = null;
     this.backupAppUid = null;
@@ -1669,7 +1878,14 @@ export class ProtonSession {
     this.thumbWaiting.clear();
     this.faceCovers.clear();
     this.videos.clear();
+    this.myFilesVideos.clear();
+    this.myFilesImage = null;
+    this.convertRefusals.clear();
+    forgetSignedBlockLists();
     this.trash.changed();
+    this.myTrash.changed();
+    this.myTrashKnown = new Map();
+    this.myTrashClient = null;
     lockVault();
     this.offlineResume = null;
     this.retried = null;
@@ -1683,11 +1899,22 @@ export class ProtonSession {
     this.reloginKeys = null;
     this.session = null;
     this.photos = null;
+    this.sharedLast = { by: null, with: null };
     this.sdkBase = null;
     this.myFiles = null;
+    this.myFilesDrawn.clear();
     this.myFilesKeys = null;
+    this.myBrowser?.stop();
+    this.myBrowser = null;
+    this.compSync?.stop();
+    this.compSync = null;
+    this.computerEvents.stop();
+    this.myMover?.cancelMove();
+    this.myMover = null;
+    this.myKept = null;
     this.ocrRead.clear();
     this.cameraJobs.clear();
+    this.filePlaces.clear();
     this.driveCollections = null;
     this.searchCopies = [];
     themeIndex.reset();
@@ -1716,7 +1943,7 @@ export class ProtonSession {
   signOut(discard = false): { ok: boolean; unsaved?: BackupKind[] } {
     if (!discard) {
       // Locked, the backup that knows is closed: the record it left says what is not on Drive.
-      const unsaved = isReady() ? this.backup.unsaved() : readSignOutHold();
+      const unsaved = isReady() ? [...this.backup.unsaved(), ...this.pendingKinds()] : readSignOutHold();
       if (unsaved.length > 0) {
         diag.log("session", "sign_out_held", { unsaved: unsaved.join(","), locked: !isReady() });
         return { ok: false, unsaved };
@@ -1733,20 +1960,17 @@ export class ProtonSession {
     return { ok: true };
   }
 
-  /** What sign-out deletes on disk: the saved session, the vault, the host's mount state, the cache. */
+  /**
+   * What sign-out deletes on disk: the saved session, the vault, the cache. The host's mount
+   * state goes aside for the account it belongs to, or is deleted when that is not known.
+   */
   private removeStoredAccount(): void {
     try {
       rmSync(join(storeDir(), SESSION_FILE), { force: true });
       rmSync(join(storeDir(), VAULT_META_FILE), { force: true });
       rmSync(join(storeDir(), LOCAL_LOCK_FILE), { force: true });
       clearSignOutHold();
-      // The host's mount state lives in this same directory and is plaintext:
-      // the auto-download baseline is a list of this account's photo uids, and
-      // the album list is what it chose to keep offline. Neither survives the
-      // account it belongs to.
-      for (const f of HOST_STATE_FILES) {
-        rmSync(join(storeDir(), f), { force: true });
-      }
+      this.setAsideHostState();
     } catch (e) {
       // Code only: a Node fs error message embeds the full path, and these paths
       // carry the Windows account name.
@@ -1755,6 +1979,35 @@ export class ProtonSession {
       );
     }
     wipeCache();
+  }
+
+  private setAsideHostState(): void {
+    const dir = storeDir();
+    const owner = stateOwner(dir);
+    try {
+      if (owner) setAsideAccountState(dir, owner, HOST_STATE_GROUPS);
+    } finally {
+      for (const f of HOST_STATE_FILES) rmSync(join(dir, f), { force: true });
+      forgetStateOwner(dir);
+    }
+    diag.log("session", "host_state_aside", { kept: owner !== null });
+  }
+
+  /**
+   * The host's mount state becomes the signing-in account's: another account's goes aside,
+   * and what this account's last sign-out set aside comes back. The host is told to read it again.
+   */
+  private adoptHostState(): void {
+    const tag = this.signingTag;
+    if (!tag) return;
+    try {
+      if (adoptAccountState(storeDir(), tag, HOST_STATE_GROUPS)) {
+        diag.log("session", "host_state_adopted");
+        hostNotice("accountStateChanged");
+      }
+    } catch (e) {
+      process.stderr.write(`[sidecar] host state not adopted: ${(e as NodeJS.ErrnoException).code ?? "unknown"}\n`);
+    }
   }
 
   /**
@@ -1794,13 +2047,32 @@ export class ProtonSession {
     this.thumbWaiting.clear();
     this.faceCovers.clear();
     this.videos.clear();
+    this.myFilesVideos.clear();
+    this.myFilesImage = null;
+    this.convertRefusals.clear();
+    forgetSignedBlockLists();
     this.trash.changed();
+    this.myTrash.changed();
+    this.myTrashKnown = new Map();
+    this.myTrashClient = null;
     this.timelineRun = null;
     this.session = null;
     this.photos = null;
+    this.sharedLast = { by: null, with: null };
     this.sdkBase = null;
     this.myFiles = null;
+    this.myFilesDrawn.clear();
     this.myFilesKeys = null;
+    this.myBrowser?.stop();
+    this.myBrowser = null;
+    this.compSync?.stop();
+    this.compSync = null;
+    this.computerEvents.stop();
+    this.myMover?.cancelMove();
+    this.myMover = null;
+    this.myKept = null;
+    this.myPending?.cancel();
+    this.stopPendingWake();
     this.email = "";
     resetDownloadState();
     process.stderr.write("[sidecar] the session was ended on Proton's side\n");
@@ -1812,8 +2084,12 @@ export class ProtonSession {
    * account now signing in stays: what sign-out unloads and deletes, minus the session.
    */
   private forgetPreviousAccount(): void {
+    this.sharedLast = { by: null, with: null };
     void stopThumbServer();
     this.photoEvents.stop();
+    this.computerEvents.stop();
+    this.compSync?.stop();
+    this.compSync = null;
     dateEditor.detach();
     cloudCompressor.detach();
     this.backup.stop();
@@ -1836,10 +2112,18 @@ export class ProtonSession {
     this.thumbWaiting.clear();
     this.faceCovers.clear();
     this.videos.clear();
+    this.myFilesVideos.clear();
+    this.myFilesImage = null;
+    this.convertRefusals.clear();
+    forgetSignedBlockLists();
     this.trash.changed();
+    this.myTrash.changed();
     this.legacySignIn = false;
     this.recordedAccount = "";
     lockVault();
+    this.myPending?.reset();
+    this.pendingOutcomes = [];
+    this.stopPendingWake();
     this.removeStoredAccount();
     resetDownloadState();
     void sweepCompressionTemp();
@@ -2081,12 +2365,15 @@ export class ProtonSession {
         this.switchedAccount = true;
       }
       this.reloginKeys = null;
+      this.adoptHostState();
       this.watchSession();
       // Persist the session (rotated refresh token included) whenever the vault is
       // open, so a cold start can resume without a full re-login.
       if (isReady()) this.persistSession();
       if (isReady()) this.attachFaceScan();
       if (isReady()) this.photoEvents.start();
+      if (isReady()) this.startComputerSync();
+      if (isReady()) void this.drainPending();
       return { status: "ok", email: primary.email };
     } catch (e) {
       if (isTransient(e)) return { status: "offline" };
@@ -2108,6 +2395,7 @@ export class ProtonSession {
     ]);
 
     const user: any = (userRes as any).User ?? {};
+    this.signingTag = accountTag(user.ID);
     const addresses: any[] = ((addrRes as any).Addresses ?? []).slice().sort((a: any, b: any) => a.Order - b.Order);
     const salts: any[] = (saltRes as any).KeySalts ?? [];
     const saltById = new Map<string, string>(salts.map((x: any) => [x.ID, x.KeySalt]));
@@ -2239,6 +2527,8 @@ export class ProtonSession {
 
   /** When the face scan's last listing of the library began, the window's read or its own (ms). */
   private scanListedAt = 0;
+  /** When photos last joined the library: a window's read begun before then lacks them. */
+  private libraryChangedAt = 0;
 
   /**
    * The library for a face scan pass: the window's own read of the timeline when it is newer
@@ -2273,6 +2563,7 @@ export class ProtonSession {
         run.done &&
         !run.error &&
         (run.startedAt ?? 0) > this.scanListedAt &&
+        (run.startedAt ?? 0) > this.libraryChangedAt &&
         Date.now() - (run.startedAt ?? 0) < SCAN_REUSES_TIMELINE_FOR_MS
       ) {
         this.scanListedAt = run.startedAt!;
@@ -2286,16 +2577,24 @@ export class ProtonSession {
     return items;
   }
 
+  /** New photos are in the library: the scan reads them soon, from a listing made after now. */
+  private libraryChanged(): void {
+    this.libraryChangedAt = Date.now();
+    faceScanner.libraryChanged();
+  }
+
   /** Hands the face scan this account's library to read, and the way to its copy on Drive. */
   private attachFaceScan(): void {
     // A new session's library: whatever the scan listed before is not of it.
     this.scanListedAt = 0;
+    onPhotosUploaded(() => this.libraryChanged());
     const photos = this.photos;
     const base = this.sdkBase;
     if (!photos || !base) return;
     faceScanner.setSource({
       listUids: async () => (await this.timelineForScan()).map((item) => item.uid),
-      pictures: (uids, ahead) => this.scanPictures(photos, uids, ahead),
+      pictures: (uids, ahead, signal) => this.scanPictures(photos, uids, ahead, signal),
+      frameReady: () => this.frameTool.ready(),
       listTrashed: async () => {
         const links = new Set<string>();
         for await (const uid of withStallGuard(photos.iterateTrashedNodeUids(), SDK_STALL_MS, "iterateTrashedNodeUids")) {
@@ -2360,12 +2659,14 @@ export class ProtonSession {
       addToAlbum: (albumUid, uids) => this.addPhotosToAlbum(albumUid, uids),
       trash: (uids) => this.trashPhotos(uids),
       carry: (oldUid, newUid) => this.carryToCopy(oldUid, newUid),
+      keepHidden: (oldUid, newUid) => markHiddenWithRetry(() => hiddenStore.rekeyPhoto(oldUid, newUid)),
     });
     cloudCompressor.attach({
       photos,
       addToAlbum: (albumUid, uids) => this.addPhotosToAlbum(albumUid, uids),
       trash: (uids) => this.trashPhotos(uids),
       carry: (oldUid, newUid) => this.carryToCopy(oldUid, newUid),
+      keepHidden: (oldUid, newUid) => markHiddenWithRetry(() => hiddenStore.rekeyPhoto(oldUid, newUid)),
       isHidden: (uid) => hiddenStore.hiddenPhotoTest()(uid),
     });
   }
@@ -2373,8 +2674,9 @@ export class ProtonSession {
   // ---- Compress on Drive (cloudCompress.ts) ----
 
   /** Queues photos to be replaced by lighter copies; answers at once, the window follows `cloudCompressStatus`. */
-  startCloudCompress(uids: string[]): CompressStatus {
+  async startCloudCompress(uids: string[]): Promise<CompressStatus> {
     if (!this.photos) throw new Error("Not signed in");
+    await this.refuseOnComputers(uids);
     return cloudCompressor.start(uids);
   }
 
@@ -2422,8 +2724,9 @@ export class ProtonSession {
   }
 
   /** Queues photos for a new capture date or place; answers at once, the window follows `dateEditStatus`. */
-  startDateEdit(items: DateEditItem[]): DateEditStatus {
+  async startDateEdit(items: DateEditItem[]): Promise<DateEditStatus> {
     if (!this.photos) throw new Error("Not signed in");
+    await this.refuseOnComputers(items.map((i) => i.uid));
     return dateEditor.start(items);
   }
 
@@ -2437,8 +2740,9 @@ export class ProtonSession {
 
   /**
    * Moves what this computer keeps by a photo to the copy that replaced it: hidden, labels, faces,
-   * the search index, kept offline, and an album cover. Each part on its own, so one that fails
-   * costs that part and never the date change, as on the phone.
+   * the search index and the photo's text, kept offline, and an album cover. Each part on its own, so one that fails
+   * costs that part and never the date change, as on the phone; but the hidden mark is tried again and, failing
+   * still, fails the replacement with CopyNotHidden, so the original is kept rather than a hidden photo shown.
    */
   private async carryToCopy(oldUid: string, newUid: string): Promise<void> {
     const step = async (what: string, run: () => unknown) => {
@@ -2449,7 +2753,7 @@ export class ProtonSession {
       }
     };
     const link = (uid: string) => uid.slice(uid.indexOf("~") + 1);
-    await step("hidden mark", () => hiddenStore.rekeyPhoto(oldUid, newUid));
+    await markHiddenWithRetry(() => hiddenStore.rekeyPhoto(oldUid, newUid));
     await step("labels", () =>
       labelStore.change((state) => rekeyLabels(state, link(oldUid), link(newUid), Date.now()), (moved) => moved),
     );
@@ -2464,6 +2768,9 @@ export class ProtonSession {
     });
     await step("search index", () => {
       if (faceScanner.search.move(oldUid, newUid)) faceScanner.search.flush();
+    });
+    await step("photo text", () => {
+      if (faceScanner.text.move(oldUid, newUid)) faceScanner.text.flush();
     });
     await step("scan record", () => {
       if (!faceScanner.misses.isLoaded()) faceScanner.misses.load();
@@ -2485,17 +2792,710 @@ export class ProtonSession {
   }
 
   /** The Drive client for My files, made the first time it is needed. */
+  /** The nodes the viewer's client holds, dropped when a file's revision changes here. */
+  private myFilesNodes: BoundedCache<any> | null = null;
+
   private myFilesClient(): any {
     if (!this.sdkBase) throw new Error("Not signed in");
     if (!this.myFiles) {
       this.myFilesKeys = new BoundedCache(CRYPTO_CACHE_LIMIT);
+      this.myFilesNodes = new BoundedCache(ENTITY_CACHE_LIMIT);
       this.myFiles = new ProtonDriveClient({
         ...this.sdkBase,
-        entitiesCache: new BoundedCache(ENTITY_CACHE_LIMIT),
+        entitiesCache: this.myFilesNodes,
         cryptoCache: this.myFilesKeys,
       } as any);
     }
     return this.myFiles;
+  }
+
+  /** The My files browser over the current My files client. */
+  myFilesBrowser(): MyFilesBrowser {
+    const client = this.myFilesClient();
+    if (this.myBrowser && this.myBrowser.client === client) return this.myBrowser;
+    this.myBrowser?.stop();
+    const kept = new KeptListings({
+      read: () => (isReady() ? readSealedOrSetAside(join(storeDir(), MY_FILES_FILE)) : null),
+      write: (plain) => {
+        if (isReady()) writeSealedAtomic(join(storeDir(), MY_FILES_FILE), plain);
+      },
+    });
+    this.myKept = kept;
+    const browser = new MyFilesBrowser(client, {
+      mediaTypeOf,
+      check: headCheck(client),
+      saved: markFromInternet,
+      fresh: () => this.backupClient(),
+      kept,
+      index: new KeptIndex({
+        read: () => (isReady() ? readSealedOrSetAside(join(storeDir(), MY_FILES_INDEX_FILE)) : null),
+        write: (plain) => {
+          if (isReady()) writeSealedAtomic(join(storeDir(), MY_FILES_INDEX_FILE), plain);
+        },
+      }),
+      opened: { get: openedGet, put: openedPut },
+      log: (line) => process.stderr.write(line),
+      changed: () => {
+        this.myTrash.changed();
+        this.syncOfflineSoon();
+      },
+    });
+    this.myBrowser = browser;
+    this.startOfflineSync();
+    return browser;
+  }
+
+  private myKept: KeptListings | null = null;
+  private myMover: MyFilesMover | null = null;
+  private compSync: ComputerSync | null = null;
+
+  /** This computer's folders kept in sync with folders on Drive, over the My files client; started once built. */
+  computerSync(): ComputerSync {
+    const browser = this.myFilesBrowser();
+    if (this.compSync && this.compSync.client === browser.client) return this.compSync;
+    this.compSync?.stop();
+    const listPath = () => join(storeDir(), COMPUTER_SYNC_FILE);
+    const devicePath = () => join(storeDir(), COMPUTER_DEVICE_FILE);
+    const originsPath = () => join(storeDir(), COMPUTER_FOLDERS_FILE);
+    const basePath = (id: string) => join(storeDir(), COMPUTER_SYNC_STATE_DIR, baseFileName(id));
+    this.compSync = new ComputerSync({
+      client: browser.client,
+      folders: new SyncedFolderList({
+        read: () => (isReady() ? readSealedOrSetAside(listPath()) : undefined),
+        write: (plain) => {
+          if (isReady()) writeSealedAtomic(listPath(), plain);
+        },
+      }),
+      device: {
+        read: () => {
+          try {
+            return readFileSync(devicePath(), "utf8");
+          } catch {
+            return null;
+          }
+        },
+        write: (uid) => writeFileSync(devicePath(), uid, "utf8"),
+      },
+      origins: {
+        read: () => {
+          try {
+            return readFileSync(originsPath(), "utf8");
+          } catch {
+            return null;
+          }
+        },
+        write: (text) => writeFileSync(originsPath(), text, "utf8"),
+      },
+      devices: (signal) => browser.devices(signal),
+      upload: (parentUid, file, signal, progress, replaceUid) =>
+        uploadLocalFile(browser.client, mediaTypeOf, parentUid, file, { exact: true, revisionOf: replaceUid, signal, progress }),
+      download: (uid, path, signal, progress) => downloadNodeTo(browser.client, uid, path, signal, progress),
+      recycle: (path) => hostCall("recyclePath", { path }).then(() => {}),
+      base: {
+        read: (id) => (isReady() ? readSealedOrSetAside(basePath(id)) : undefined),
+        write: (id, plain) => {
+          if (!isReady()) return;
+          mkdirSync(join(storeDir(), COMPUTER_SYNC_STATE_DIR), { recursive: true });
+          writeSealedAtomic(basePath(id), plain);
+        },
+        remove: (id) => {
+          if (isReady()) rmSync(basePath(id), { force: true });
+        },
+      },
+      changed: () => browser.invalidate(),
+      attention: (what) => hostNotice("computerSyncAttention", what),
+      hostName: hostname(),
+      platform: process.platform,
+      log: (line) => process.stderr.write(line),
+    });
+    this.compSync.start();
+    this.computerEvents.start();
+    return this.compSync;
+  }
+
+  /** Starts the synced folders after a sign-in or an unlock, when this computer has any. */
+  private startComputerSync(): void {
+    try {
+      if (isReady() && existsSync(join(storeDir(), COMPUTER_SYNC_FILE))) this.computerSync();
+    } catch (e) {
+      process.stderr.write(`[computer-sync] could not start: ${e instanceof Error ? e.name : "unknown"}\n`);
+    }
+  }
+
+  /**
+   * The event feed of the volume the synced folders lie in. An event about none of their nodes
+   * passes as a fast-forward, so the anchor moves on without a run.
+   */
+  private computerEvents = new PhotoEvents(
+    (scope, lastEventId, signal) => {
+      const client = this.compSync?.client;
+      const sync = this.compSync;
+      if (!client || !sync) throw new NotReadyError();
+      return (async function* () {
+        for await (const e of client.iterateEvents(scope, lastEventId, signal) as AsyncIterable<any>) {
+          const about = e?.type === "node_created" || e?.type === "node_updated" || e?.type === "node_deleted";
+          yield about && !sync.concerns(e.nodeUid, e.parentNodeUid) ? { type: "fast_forward", eventId: e.eventId } : e;
+        }
+      })() as AsyncIterable<FeedEvent>;
+    },
+    async () => {
+      const sync = this.compSync;
+      const first = sync?.status()[0];
+      if (!sync || !first) throw new NotReadyError();
+      const node: any = await sync.client.getNode(first.driveFolderUid);
+      if (typeof node?.treeEventScopeId !== "string") throw new NotReadyError();
+      return node.treeEventScopeId;
+    },
+    sealedAnchorStore(COMPUTER_SYNC_EVENTS_FILE),
+    () => this.compSync?.driveChanged(),
+  );
+
+  computerSyncOverview(signal?: AbortSignal): Promise<ComputerSyncOverview> {
+    return this.computerSync().overview(signal);
+  }
+
+  computerSyncStatus(): SyncedFolderView[] {
+    return this.compSync?.status() ?? [];
+  }
+
+  /** Moves and copies inside My files, over the browser's client; a new client cancels the old one's job. */
+  myFilesMover(): MyFilesMover {
+    const browser = this.myFilesBrowser();
+    if (this.myMover && this.myMover.client === browser.client) return this.myMover;
+    this.myMover?.cancelMove();
+    this.myMover = new MyFilesMover(browser.client, {
+      sharedChain: (uid) => browser.sharedChain(uid),
+      invalidate: () => {
+        browser.invalidate();
+        this.syncOfflineSoon();
+      },
+      kept: this.myKept ?? undefined,
+      log: (line) => process.stderr.write(line),
+      isDeviceRoot: async (uid) => (await browser.devices()).some((d) => d.rootFolderUid === uid),
+    });
+    return this.myMover;
+  }
+
+  /** Copies what a computer holds at its top into a folder of My files, the top when none; it runs on as a My files copy. */
+  async computerCopyToMyFiles(deviceUid: string, targetUid: string | undefined): Promise<{ started: true }> {
+    const browser = this.myFilesBrowser();
+    const device = (await browser.devices()).find((d) => d.uid === deviceUid);
+    if (!device?.rootFolderUid) throw new Error("NOT_FOUND");
+    const uids: string[] = [];
+    for await (const node of withStallGuard(browser.client.iterateFolderChildren(device.rootFolderUid), SDK_STALL_MS, "iterateFolderChildren(computer top)")) {
+      const n: any = node;
+      if (n && typeof n.uid === "string" && !n.trashTime) uids.push(n.uid);
+    }
+    if (uids.length === 0) throw new Error("COMPUTER_EMPTY");
+    return this.myFilesMover().copyItems({ uids, ...(targetUid ? { targetUid } : {}) });
+  }
+
+  private myOffline: MyFilesOffline | null = null;
+  private myOfflineTimer: ReturnType<typeof setInterval> | null = null;
+  private myOfflineSoon: ReturnType<typeof setTimeout> | null = null;
+
+  /** The files and folders of My files kept offline, their copies sealed beside the photos kept offline. */
+  myFilesOffline(): MyFilesOffline {
+    if (this.myOffline) return this.myOffline;
+    const listPath = () => join(storeDir(), MY_FILES_OFFLINE_FILE);
+    const offline = new MyFilesOffline({
+      file: {
+        read: () => (isReady() ? readSealedOrSetAside(listPath()) : null),
+        write: (plain) => {
+          if (isReady()) writeSealedAtomic(listPath(), plain);
+        },
+      },
+      blobs: {
+        has: originalOwnHas,
+        open: (uid) => new OriginalSealer(uid),
+        remove: (uid) => void originalDelete(uid),
+        describe: (uid, e) => metaPut(uid, { name: e.name, mediaType: e.mediaType ?? null, ...(e.size ? { size: e.size } : {}) }),
+      },
+      drive: () => (this.sdkBase ? this.offlineDrive() : null),
+      log: (line) => process.stderr.write(line),
+      ready: isReady,
+    });
+    this.readPendingFirst();
+    keepOfflineAlso({
+      holds: (uid) => isReady() && (offline.has(uid) || this.hasPending(uid)),
+      count: () => (isReady() ? offline.keptCount() : 0),
+      clear: () => offline.clear(),
+      reset: () => offline.reset(),
+    });
+    this.myOffline = offline;
+    return offline;
+  }
+
+  /** Drive as the files kept offline read it: through the My files browser, each revision by its own uid. */
+  private offlineDrive(): OfflineDrive {
+    return {
+      entry: (uid) => this.myFilesBrowser().offlineEntry(uid),
+      children: async (uid, signal) => (await this.myFilesBrowser().browse(uid, signal, true)).items,
+      picture: async (uid) => {
+        const entry = this.myFilesOffline().entry(uid);
+        if (entry?.isMedia) await this.myFilesThumbs([uid]);
+      },
+      download: async (uid, revisionUid, sink, signal) => {
+        const client = this.backupClient();
+        const byRevision = { getFileDownloader: (_uid: string, s?: AbortSignal) => client.getFileRevisionDownloader(revisionUid, s) };
+        // A download that brings nothing for a while, its slot wait included, is given up so the next file gets its turn.
+        const stop = new AbortController();
+        let last = Date.now();
+        let stall: ReturnType<typeof setInterval> | undefined;
+        const stalled = new Promise<never>((_, fail) => {
+          stall = setInterval(() => {
+            if (Date.now() - last <= SDK_STALL_MS) return;
+            stop.abort();
+            fail(new StallError("a file kept offline", SDK_STALL_MS));
+          }, 5000);
+        });
+        try {
+          const opening = openDownloader(byRevision, uid, AbortSignal.any([signal, stop.signal]));
+          const { downloader, unused } = await Promise.race([opening, stalled]).catch((e) => {
+            void opening.then((late) => late.unused(), () => undefined);
+            throw e;
+          });
+          last = Date.now();
+          try {
+            const stream = new WritableStream<Uint8Array>({
+              write(chunk) {
+                if (signal.aborted || stop.signal.aborted) throw new Error("cancelled");
+                last = Date.now();
+                return sink.write(chunk);
+              },
+            });
+            await Promise.race([downloader.downloadToStream(stream as any).completion(), stalled]);
+          } catch (e) {
+            unused();
+            throw e;
+          }
+        } finally {
+          clearInterval(stall);
+          stalled.catch(() => undefined);
+        }
+      },
+    };
+  }
+
+  /** Reads the files kept offline again now and then while signed in, as Drive may change them elsewhere. */
+  private startOfflineSync(): void {
+    if (!this.myOfflineTimer) {
+      this.myOfflineTimer = setInterval(() => {
+        if (this.sdkBase && isReady()) void this.myFilesOffline().sync();
+      }, MY_FILES_OFFLINE_SYNC_MS);
+      this.myOfflineTimer.unref?.();
+    }
+    this.syncOfflineSoon();
+  }
+
+  /** A change made here reaches the files kept offline shortly after, once for a run of changes. */
+  private syncOfflineSoon(): void {
+    if (this.myOfflineSoon) return;
+    this.myOfflineSoon = setTimeout(() => {
+      this.myOfflineSoon = null;
+      if (this.sdkBase && isReady()) void this.myFilesOffline().sync();
+    }, MY_FILES_OFFLINE_SOON_MS);
+    this.myOfflineSoon.unref?.();
+  }
+
+  /** A file of My files whose copy is kept offline here, or null. */
+  private keptOffline(uid: string) {
+    return isReady() ? this.myFilesOffline().kept(uid) : null;
+  }
+
+  /**
+   * What this computer shows of a file: an edit waiting to upload always, else a kept copy, any with
+   * no Drive to ask, otherwise only one of the revision Drive was last seen at.
+   */
+  private keptToServe(uid: string, known?: string): { mediaType?: string; kept?: string } | null {
+    if (!isReady()) return null;
+    const edit = this.hasPending(uid) ? this.myFilesPending().pending(uid) : null;
+    if (edit) return { mediaType: edit.mediaType, kept: edit.baseRevisionUid };
+    if (!isOfflineReady(uid)) return null;
+    return this.myFilesOffline().servable(uid, this.sdkBase !== null, known ?? this.myBrowser?.revisionOf(uid));
+  }
+
+  /** What this computer holds of a file for an editor to open: its waiting edit, else its kept copy. */
+  private localSource(uid: string): { name: string; mediaType: string; revisionUid: string } | null {
+    if (!isReady()) return null;
+    const entry = this.myFilesOffline().entry(uid);
+    const edit = this.hasPending(uid) ? this.myFilesPending().pending(uid) : null;
+    if (edit) return { name: entry?.name ?? edit.name, mediaType: edit.mediaType, revisionUid: edit.baseRevisionUid };
+    const kept = this.myFilesOffline().kept(uid);
+    if (!kept?.kept) return null;
+    return { name: kept.name, mediaType: kept.mediaType || mediaTypeOf(kept.name) || "", revisionUid: kept.kept };
+  }
+
+  private keptContent(uid: string, kind: ContentKind, revisionUid: string): ReadStatus<FileContent> | null {
+    const size = originalSize(uid);
+    if (size !== null && size > capOf(kind)) return null;
+    const bytes = originalGet(uid);
+    if (!bytes || bytes.length > capOf(kind)) return null;
+    return { state: "ready", value: { base64: bytes.toString("base64"), revisionUid, size: bytes.length, checked: false } };
+  }
+
+  myFilesOfflinePin(uids: string[]): MyFilesOfflineStatus {
+    if (!this.sdkBase) throw new Error("Not signed in");
+    this.myFilesBrowser();
+    return this.myFilesOffline().pin(uids);
+  }
+
+  myFilesOfflineUnpin(uids: string[]): MyFilesOfflineStatus {
+    return this.myFilesOffline().unpin(uids);
+  }
+
+  myFilesOfflineStatus(): MyFilesOfflineStatus {
+    return this.myFilesOffline().status();
+  }
+
+  myFilesOfflineCancel(): MyFilesOfflineStatus {
+    return this.myFilesOffline().cancel();
+  }
+
+  private myPending: MyFilesPendingEdits | null = null;
+  private myPendingWake: ReturnType<typeof setTimeout> | null = null;
+  /** What the queue's runs ended with, handed to the window once by `myFilesPendingList`. */
+  private pendingOutcomes: DrainResult[] = [];
+
+  /** Every read of a file's stored bytes gets its edit waiting to upload, when it has one. */
+  private readPendingFirst(): void {
+    setPendingOriginals((uid) => (isReady() && this.hasPending(uid) ? (this.myFilesPending().pending(uid)?.key ?? null) : null));
+  }
+
+  /** Edits of files kept offline made with no network, sealed beside the kept copies until Drive takes them. */
+  myFilesPending(): MyFilesPendingEdits {
+    if (this.myPending) return this.myPending;
+    this.readPendingFirst();
+    const path = () => join(storeDir(), MY_FILES_PENDING_FILE);
+    this.myPending = new MyFilesPendingEdits({
+      file: {
+        read: () => (isReady() ? readSealedOrSetAside(path()) : null),
+        write: (plain) => {
+          if (isReady()) writeSealedAtomic(path(), plain);
+        },
+      },
+      blobs: {
+        open: (key) => new OriginalSealer(key),
+        has: originalOwnHas,
+        read: (key, signal) => originalStream(key, signal),
+        copyTo: (key, dest, cancelled) => decryptOriginalTo(key, dest, cancelled),
+        remove: (key) => {
+          originalDelete(key);
+          // A key is "pending:<uid>:<seq>": its pictures go with it.
+          const uid = key.slice(key.indexOf(":") + 1, key.lastIndexOf(":"));
+          thumbDelete(thumbKey(uid, key), [ThumbnailType.Type1, ThumbnailType.Type2]);
+        },
+      },
+      client: () => (this.sdkBase && isReady() ? this.backupClient() : null),
+      ready: isReady,
+      log: (line) => process.stderr.write(line),
+      wake: (ms) => this.wakePending(ms),
+      thumbnails: async (edit) => {
+        const held = this.heldPictures(edit);
+        if (held.length > 0 || !edit.mediaType.startsWith("image/") || edit.size > EDIT_MAX) return held;
+        const bytes = originalGet(edit.key);
+        return bytes ? thumbnailPair(sharp(bytes, { failOn: "none" }).rotate()) : [];
+      },
+      adopt: async (edit, revisionUid) => {
+        const adopted = await this.myFilesOffline().adopt(edit.uid, revisionUid, originalStream(edit.key), {
+          size: edit.size,
+          modifiedMs: edit.modifiedMs,
+          mediaType: edit.mediaType,
+        });
+        if (!adopted) return;
+        for (const p of this.heldPictures(edit)) thumbPut(thumbKey(edit.uid, revisionUid), p.type, Buffer.from(p.thumbnail));
+      },
+    });
+    return this.myPending;
+  }
+
+  /** "offlineEdits" while an edit made with no network waits here: sign-out would delete it. */
+  private pendingKinds(): BackupKind[] {
+    return isReady() && this.myFilesPending().list().length > 0 ? ["offlineEdits"] : [];
+  }
+
+  /** Records what a sign-out from the lock screen would lose, read while the stores are open. */
+  private writeHold(): void {
+    const backup = this.backup.getStatus().on ? this.backup.unsaved() : [];
+    const pending = this.pendingKinds();
+    if (backup.length > 0 || pending.length > 0 || this.backup.getStatus().on) writeSignOutHold([...backup, ...pending]);
+    else if (readSignOutHold().includes("offlineEdits")) writeSignOutHold([]);
+  }
+
+  private wakePending(ms: number): void {
+    this.stopPendingWake();
+    this.myPendingWake = setTimeout(() => {
+      this.myPendingWake = null;
+      void this.drainPending();
+    }, Math.max(1000, ms));
+    this.myPendingWake.unref?.();
+  }
+
+  private stopPendingWake(): void {
+    if (this.myPendingWake) clearTimeout(this.myPendingWake);
+    this.myPendingWake = null;
+  }
+
+  /** Uploads the waiting edits whose time has come; each landed one shows as the file's new state here. */
+  private async drainPending(): Promise<void> {
+    if (!isReady() || !this.sdkBase) return;
+    const pending = this.myFilesPending();
+    let results: DrainResult[];
+    try {
+      results = await pending.drain();
+    } catch {
+      return;
+    }
+    for (const done of results) {
+      if (done.kind === "uploaded") {
+        this.myKept?.update(done.uid, { revisionUid: done.revisionUid, size: done.size, modifiedMs: done.modifiedMs });
+        await this.forgetMyFile(done.uid);
+      }
+    }
+    if (results.some((r) => r.kind !== "failed")) {
+      this.myBrowser?.invalidate();
+      this.syncOfflineSoon();
+    }
+    this.pendingOutcomes = [...this.pendingOutcomes, ...results.filter((r) => r.kind !== "failed")].slice(-50);
+    if (isReady()) this.writeHold();
+  }
+
+  private hasPending(uid: string): boolean {
+    return isReady() && this.myFilesPending().has(uid);
+  }
+
+  /** Whether a change of `uid` goes into the queue: see `editGoesToQueue`. A save passes the place it captured. */
+  private queues(uid: string, tried: boolean, e?: unknown, place?: EditPlace | null): boolean {
+    // An item someone else shares is never kept here, so its edits go to Drive or fail.
+    if (!isReady() || this.myBrowser?.isOthers(uid)) return false;
+    return editGoesToQueue({
+      pending: this.hasPending(uid),
+      kept: !!this.myFilesOffline().kept(uid),
+      saving: place !== undefined,
+      placeKnown: !!place,
+      error: e,
+      tried,
+    });
+  }
+
+  /** A file's name, type and folder as this computer has them, without asking Drive: kept offline, its waiting edit, or a folder read here. */
+  private editPlace(uid: string): EditPlace | null {
+    if (!isReady()) return null;
+    const entry = this.myFilesOffline().entry(uid);
+    if (entry?.kind === "file") return { name: entry.name, parentUid: entry.parentUid, ...(entry.mediaType ? { mediaType: entry.mediaType } : {}) };
+    const edit = this.hasPending(uid) ? this.myFilesPending().pending(uid) : null;
+    if (edit) return { name: edit.name, parentUid: edit.parentUid, mediaType: edit.mediaType };
+    return this.myBrowser?.placeOf(uid) ?? null;
+  }
+
+  /**
+   * Seals an edit for upload once Drive is back; answered as a save is. `place` is where the file was
+   * when the save began. A path is read whole before this returns. `pictures` are what its tile and
+   * preview show meanwhile.
+   */
+  private async queueEdit(
+    uid: string,
+    place: EditPlace | null,
+    content: Buffer | string,
+    baseRevisionUid: string,
+    extra: { mediaType?: string; additionalMetadata?: object; pictures?: Thumbnail[]; durationMs?: number } = {},
+  ): Promise<SavedText & { pending: true }> {
+    const known = place ?? this.editPlace(uid);
+    const before = this.myFilesPending().pending(uid);
+    const name = known?.name;
+    const parentUid = known?.parentUid;
+    if (!name || !parentUid) throw new Error("NOT_FOUND");
+    const modifiedMs = Date.now();
+    const view = await this.myFilesPending().enqueue({
+      uid,
+      name,
+      parentUid,
+      baseRevisionUid,
+      content: typeof content === "string" ? content : (async function* () {
+        yield new Uint8Array(content);
+      })(),
+      mediaType: extra.mediaType ?? before?.mediaType ?? known?.mediaType ?? "application/octet-stream",
+      modificationTime: modifiedMs,
+      ...(extra.additionalMetadata ? { additionalMetadata: extra.additionalMetadata } : {}),
+      ...(extra.durationMs ? { durationMs: extra.durationMs } : {}),
+    });
+    const key = this.myFilesPending().pending(uid)?.key;
+    if (key) for (const p of extra.pictures ?? []) thumbPut(thumbKey(uid, key), p.type, Buffer.from(p.thumbnail));
+    await this.forgetMyFile(uid);
+    this.writeHold();
+    if (this.sdkBase) void this.drainPending();
+    return { revisionUid: baseRevisionUid, size: view.size, modifiedMs, pending: true };
+  }
+
+  /** The pictures kept for a waiting edit, as Drive takes them with its upload. */
+  private heldPictures(edit: { uid: string; key: string }): Thumbnail[] {
+    return [ThumbnailType.Type1, ThumbnailType.Type2].flatMap((type) => {
+      const bytes = thumbGet(thumbKey(edit.uid, edit.key), type);
+      return bytes ? [{ type, thumbnail: new Uint8Array(bytes) }] : [];
+    });
+  }
+
+  /** The pictures of the files with an edit waiting, as data URLs: kept when queued, or made from a photo's bytes. */
+  private async pendingPictures(uids: string[], types: ThumbnailType[]): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    if (!isReady()) return out;
+    for (const uid of uids) {
+      const edit = this.hasPending(uid) ? this.myFilesPending().pending(uid) : null;
+      if (!edit) continue;
+      const key = thumbKey(uid, edit.key);
+      if (!thumbGet(key, ThumbnailType.Type1) && edit.mediaType.startsWith("image/") && edit.size <= EDIT_MAX) {
+        const bytes = originalGet(edit.key);
+        const pair: Thumbnail[] = bytes ? await thumbnailPair(sharp(bytes, { failOn: "none" }).rotate()).catch(() => []) : [];
+        for (const p of pair) thumbPut(key, p.type, Buffer.from(p.thumbnail));
+      }
+      for (const type of types) {
+        const got = thumbGet(key, type);
+        if (got) {
+          out[uid] = pictureUrl(got);
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * A change of a file made with Drive when it can be reached, else from this computer into the queue,
+   * as `queues` allows. A save gives the `place` it captured before Drive was asked.
+   */
+  private async driveOrQueue<T>(uid: string, drive: () => Promise<T>, local: () => Promise<T>, place?: EditPlace | null): Promise<T> {
+    if (this.sdkBase && !this.hasPending(uid)) {
+      try {
+        return await drive();
+      } catch (e) {
+        if (!this.queues(uid, true, e, place)) throw e;
+      }
+    } else if (!this.queues(uid, false, undefined, place)) throw new Error("Not signed in");
+    return local();
+  }
+
+  /** A text written back: to Drive, or into the queue when Drive cannot be reached. */
+  async myFilesSaveText(uid: string, bytes: Buffer, baseRevisionUid: string): Promise<SavedText & { pending?: true }> {
+    const place = this.editPlace(uid);
+    return this.driveOrQueue(
+      uid,
+      () => this.myFilesBrowser().saveText(uid, bytes, baseRevisionUid),
+      () => this.queueEdit(uid, place, bytes, baseRevisionUid),
+      place,
+    );
+  }
+
+  /** A photo of My files as the editor opens it, with the revision it is: its waiting edit or kept copy when Drive cannot give it. */
+  async myFilesEditorSource(uid: string, maxEdge?: number, maxPixels?: number) {
+    return this.driveOrQueue(
+      uid,
+      () => this.myFilesBrowser().editorSource(uid, maxEdge, maxPixels),
+      async () => {
+        const source = this.localSource(uid);
+        const bytes = source && originalGet(uid);
+        if (!source || !bytes) throw new Error("NOT_FOUND");
+        return { ...(await editorSourceOfBytes(bytes, source.mediaType, source.name, maxEdge, maxPixels)), revisionUid: source.revisionUid };
+      },
+    );
+  }
+
+  /** The edits waiting to upload, and what the runs since the last call ended with. */
+  myFilesPendingList(): { edits: PendingEditView[]; outcomes: DrainResult[] } {
+    if (!isReady()) return { edits: [], outcomes: [] };
+    const outcomes = this.pendingOutcomes;
+    this.pendingOutcomes = [];
+    return { edits: this.myFilesPending().list(), outcomes };
+  }
+
+  /** Gives up a file's waiting edit; its kept copy is what shows again. */
+  async myFilesPendingDiscard(uid: string): Promise<{ discarded: boolean }> {
+    if (!isReady()) return { discarded: false };
+    const discarded = this.myFilesPending().discard(uid);
+    await this.forgetMyFile(uid);
+    this.writeHold();
+    return { discarded };
+  }
+
+  /** Tries a waiting edit, or every one, again now, as when the network comes back. */
+  myFilesPendingRetry(uid?: string): { edits: PendingEditView[] } {
+    if (!isReady()) return { edits: [] };
+    if (this.myFilesPending().retry(uid)) void this.drainPending();
+    return { edits: this.myFilesPending().list() };
+  }
+
+  private offlineExports = new ReadJobs<OfflineExportResult[]>(2, 10 * 60_000);
+
+  /** Files kept offline copied into `destDir` from this computer: each one's waiting edit, else its kept copy. Polled. */
+  myFilesOfflineExport(uids: string[], destDir: string): ReadStatus<OfflineExportResult[]> {
+    if (!isReady()) throw new Error("Not signed in");
+    return this.offlineExports.poll(`${destDir}\n${uids.join(",")}`, (signal) =>
+      exportOfflineFiles(
+        uids,
+        destDir,
+        {
+          pending: this.myFilesPending(),
+          kept: (uid) => this.keptOffline(uid),
+          copyKept: (uid, dest, cancelled) => decryptOriginalTo(uid, dest, cancelled),
+          folder: (uid) => {
+            const entry = this.myFilesOffline().entry(uid);
+            return entry?.kind === "folder" ? entry : null;
+          },
+          children: (uid) => this.myFilesOffline().children(uid),
+        },
+        () => signal.aborted,
+      ).then((results) => {
+        for (const r of results) if ("path" in r) markFromInternet(r.path);
+        return results;
+      }),
+    );
+  }
+
+  /** A folder of My files, or of its Offline folder, each entry marked when it is kept offline. */
+  async myFilesBrowse(folderUid: string | undefined, signal?: AbortSignal, fresh = false): Promise<MyFilesListing> {
+    if (isOfflineView(folderUid)) return this.myFilesOffline().listing(folderUid!);
+    if (!this.sdkBase && this.offlineOnly && !folderUid) return { folderUid: "", path: [{ uid: "", name: "" }], items: [] };
+    const listing = await this.myFilesBrowser().browse(folderUid, signal, fresh);
+    return { ...listing, items: this.myFilesOffline().mark(listing.items) };
+  }
+
+  /** A folder as last read, marked as `myFilesBrowse` marks it; the Offline folder as kept. */
+  myFilesKept(folderUid: string | undefined): MyFilesListing | null {
+    if (isOfflineView(folderUid)) return this.myFilesOffline().listing(folderUid!);
+    if (!this.sdkBase) return null;
+    const listing = this.myFilesBrowser().kept(folderUid);
+    return listing && { ...listing, items: this.myFilesOffline().mark(listing.items) };
+  }
+
+  /** A file's content for the viewer: the kept copy when it is current, read from Drive otherwise, and kept when Drive fails. */
+  myFilesContent(uid: string, kind: ContentKind, known?: string): ReadStatus<FileContent> {
+    const edit = this.hasPending(uid) ? this.myFilesPending().pending(uid) : null;
+    if (edit) {
+      const bytes = edit.size <= capOf(kind) ? originalGet(edit.key) : null;
+      if (!bytes) throw new Error(TOO_LARGE);
+      return { state: "ready", value: { base64: bytes.toString("base64"), revisionUid: edit.baseRevisionUid, size: bytes.length, checked: true } };
+    }
+    const current = this.keptToServe(uid, known);
+    const served = current && this.keptContent(uid, kind, current.kept!);
+    if (served) return served;
+    try {
+      return this.myFilesBrowser().content(uid, kind, known);
+    } catch (e) {
+      const kept = this.keptOffline(uid);
+      const fallback = kept && isOfflineReady(uid) && this.keptContent(uid, kind, kept.kept!);
+      if (fallback) return fallback;
+      throw e;
+    }
+  }
+
+  /** A zip's entries: from its kept copy when that is current, from Drive in ranges otherwise, the kept one when Drive fails. */
+  async myFilesZip(uid: string, signal?: AbortSignal): Promise<ZipListing> {
+    if (this.keptToServe(uid)) return keptZipListing(uid);
+    try {
+      return await this.myFilesBrowser().zip(uid, signal);
+    } catch (e) {
+      if (this.keptOffline(uid) && isOfflineReady(uid)) return keptZipListing(uid);
+      throw e;
+    }
   }
 
   /**
@@ -2523,6 +3523,7 @@ export class ProtonSession {
     photos: any,
     uids: string[],
     ahead = SCAN_DOWNLOADS_AHEAD,
+    signal?: AbortSignal,
   ): AsyncGenerator<ScanPicture> {
     ahead = Math.max(1, Math.min(SCAN_DOWNLOADS_MAX, Math.floor(ahead) || SCAN_DOWNLOADS_AHEAD));
     let types = new Map<string, string | null>();
@@ -2533,10 +3534,12 @@ export class ProtonSession {
     }
     const previewOnly: string[] = [];
     const originals: string[] = [];
+    const videos = new Set<string>();
     for (const uid of uids) {
       const type = (types.get(uid) ?? metaGet(uid)?.mediaType ?? "").toLowerCase();
       if (type.startsWith("image/") && !PREVIEW_ONLY_TYPES.has(type)) originals.push(uid);
       else previewOnly.push(uid);
+      if (type.startsWith("video/")) videos.add(uid);
     }
     // Why an original was passed over for its preview: the cause of a photo with no preview either.
     const passedOver = new Map<string, ScanMiss>();
@@ -2591,7 +3594,80 @@ export class ProtonSession {
       }
       previewOnly.push(uid);
     }
-    if (previewOnly.length) yield* this.scanPreviews(photos, previewOnly, passedOver);
+    if (previewOnly.length) yield* this.scanPreviews(photos, previewOnly, passedOver, videos, signal);
+  }
+
+  /** The current revision of each photo, as `photos` knows its node: see `localPreviews`. */
+  private revisionsFrom(photos: any): Revisions {
+    return async (uids) => {
+      const out = new Map<string, string>();
+      for await (const node of withStallGuard(photos.iterateNodes(uids), SDK_STALL_MS, "iterateNodes(revisions)")) {
+        const revision = activeRevisionOf(node)?.uid;
+        if (!(node as any).missingUid && revision) out.set((node as any).uid, String(revision));
+      }
+      return out;
+    };
+  }
+
+  /** Where a photo with no preview is read from its original: the decrypted file, kept only while its frame is drawn. */
+  private frameSource(photos: any, uid: string): FrameSource {
+    return {
+      tool: this.frameTool,
+      dir: join(stagingRoot(), "pfp-frame"),
+      download: (path, cap, signal) => this.downloadOriginalTo(photos, uid, path, cap, signal),
+      readWholeMax: SCAN_ORIGINAL_MAX_BYTES,
+      decodable,
+    };
+  }
+
+  /**
+   * Writes a photo's decrypted original to `path`, answering "tooLarge" once it is past `cap`. A
+   * download that goes `FRAME_DOWNLOAD_STALL_MS` without a byte is stopped and throws as a timeout.
+   */
+  private async downloadOriginalTo(
+    photos: any,
+    uid: string,
+    path: string,
+    cap: number,
+    signal?: AbortSignal,
+  ): Promise<"ok" | "tooLarge"> {
+    const stall = new AbortController();
+    let timer = setTimeout(() => stall.abort(), FRAME_DOWNLOAD_STALL_MS);
+    const stop = signal ? AbortSignal.any([signal, stall.signal]) : stall.signal;
+    const file = await openFile(path, "w", 0o600);
+    try {
+      const { downloader, unused } = await openDownloader(photos, uid, stop);
+      if ((downloader.getClaimedSizeInBytes?.() ?? 0) > cap) {
+        unused();
+        return "tooLarge";
+      }
+      let total = 0;
+      const sink = new WritableStream<Uint8Array>({
+        async write(chunk) {
+          total += chunk.byteLength;
+          if (total > cap) throw new ScanTooLarge();
+          clearTimeout(timer);
+          timer = setTimeout(() => stall.abort(), FRAME_DOWNLOAD_STALL_MS);
+          await file.write(chunk);
+        },
+      });
+      // A download the SDK does not end when the signal fires is let go here all the same.
+      const stopped = new Promise<never>((_, reject) => {
+        const fail = () => reject(Object.assign(new Error("stopped"), { name: stall.signal.aborted ? "TimeoutError" : "AbortError" }));
+        if (stop.aborted) fail();
+        else stop.addEventListener("abort", fail, { once: true });
+      });
+      stopped.catch(() => {});
+      await Promise.race([downloader.downloadToStream(sink as any).completion(), stopped]);
+      return "ok";
+    } catch (e) {
+      if (e instanceof ScanTooLarge) return "tooLarge";
+      if (stall.signal.aborted && !signal?.aborted) throw Object.assign(new Error("stalled"), { name: "TimeoutError" });
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      await file.close().catch(() => {});
+    }
   }
 
   /**
@@ -2635,12 +3711,16 @@ export class ProtonSession {
    * falls back to its small one. One a fetch did not answer (a stall, a network error) comes back
    * with its miss, so the scan asks for it again later instead of taking it for a photo without
    * faces; one with neither size comes back with the miss of its original when that was passed
-   * over first (`passedOver`), else of its preview.
+   * over first (`passedOver`), else of its preview, unless Drive answered it has none: that one's
+   * picture is drawn from its original, a moment into it for one of `videos`, and a preview of it
+   * is kept for the window to show (`keepLocalPreview`).
    */
   private async *scanPreviews(
     photos: any,
     uids: string[],
     passedOver: Map<string, ScanMiss> = new Map(),
+    videos: Set<string> = new Set(),
+    signal?: AbortSignal,
   ): AsyncGenerator<ScanPicture> {
     const missing: string[] = [];
     for (const uid of uids) {
@@ -2694,8 +3774,20 @@ export class ProtonSession {
       for (const uid of ask) if (!answered.has(uid)) yield { uid, bytes: null, miss: missFor("metadata:unanswered") };
       ask = without;
     }
-    // Neither size there: a photo the scan has nothing to read in.
-    for (const uid of ask) yield { uid, bytes: null, miss: causes.get(uid) ?? missFor("metadata") };
+    // Neither size there: Drive answered it has no preview, so the picture is drawn from the original.
+    for (const uid of ask) {
+      const cause = causes.get(uid) ?? missFor("metadata");
+      if (passedOver.has(uid) || cause.cause !== "metadata") {
+        yield { uid, bytes: null, miss: cause };
+        continue;
+      }
+      // Read before the download: a file changed meanwhile keeps its picture under the older revision, never shown.
+      const revision = (await this.revisionsFrom(photos)([uid]).catch(() => null))?.get(uid);
+      const got = await pictureFromOriginal(videos.has(uid), this.frameSource(photos, uid), signal);
+      // Kept before the scan reads it, so a face found in it has a picture for its circle.
+      if (Buffer.isBuffer(got) && revision) await keepLocalPreview(uid, revision, got);
+      yield Buffer.isBuffer(got) ? { uid, bytes: got } : { uid, bytes: null, miss: got };
+    }
   }
 
   /** The whole timeline in one answer, for callers that need it complete. */
@@ -2742,6 +3834,9 @@ export class ProtonSession {
   isOfflineOnly(): boolean {
     return this.offlineOnly;
   }
+
+  /** The app's ffmpeg, which draws a frame of a photo with no preview. */
+  private frameTool = FrameTool.fromEnv();
 
   /** The timeline read in progress, which `timelinePage` answers from. */
   private timelineRun: TimelineRun | null = null;
@@ -2810,8 +3905,18 @@ export class ProtonSession {
   );
   /** Videos the window is playing, for the thumbnail server: see `videoSource`. */
   private videos = new OpenVideos((uid, signal) => this.videoSource(uid, signal));
+  /** Videos whose blocks did not match their signed list, by uid, with when that is forgotten. */
+  private convertRefusals = new Map<string, number>();
+  /** Videos of My files the window was let play, by uid: see `myFilesVideo`. */
+  private myFilesVideos = new Map<string, { mime: string; durationMs: number | null }>();
+  /** The photo of My files the viewer was last let open in full. */
+  private myFilesImage: { uid: string; mediaType: string } | null = null;
   /** The trash as last read, shared by the window and the drive's listing: see `TrashListing`. */
   private trash = new TrashListing();
+  /** The trash of My files, read like the photos one, and what each trashed uid was found to be. */
+  private myTrash = new TrashListing();
+  private myTrashKnown: MyFilesTrashKnown = new Map();
+  private myTrashClient: any = null;
   /**
    * The photos volume's event feed, read from the last event taken in: a change made on another
    * device tells the window to read the timeline again. Runs while signed in with the vault open.
@@ -2828,7 +3933,10 @@ export class ProtonSession {
       return (await photos.getMyPhotosRootFolder()).treeEventScopeId;
     },
     sealedAnchorStore(),
-    () => hostNotice("timelineChanged"),
+    () => {
+      hostNotice("timelineChanged");
+      this.libraryChanged();
+    },
   );
   private thumbFlush: ReturnType<typeof setTimeout> | null = null;
   private thumbFetching = 0;
@@ -2844,6 +3952,7 @@ export class ProtonSession {
         (uid, gone) => this.thumbnailFor(uid, gone),
         (uid, box, gone, side) => this.faceCovers.get(uid, box, gone, side),
         (uid) => this.videos.get(uid),
+        (uid, gone) => this.convertSource(uid, gone),
       ),
     };
   }
@@ -2858,7 +3967,7 @@ export class ProtonSession {
     if (gone.aborted) return Promise.resolve(null);
     const cached = thumbGet(uid, ThumbnailType.Type1);
     if (cached) return Promise.resolve(cached);
-    if (!this.photos) return Promise.resolve(null);
+    if (!this.photos) return this.ownPreviews([uid], ThumbnailType.Type1).then((own) => own.get(uid) ?? null);
     return new Promise((resolve) => {
       const waiting = this.thumbWaiting.get(uid);
       if (waiting) waiting.push(resolve);
@@ -2876,6 +3985,12 @@ export class ProtonSession {
       );
       if (!this.thumbFlush) this.thumbFlush = setTimeout(() => this.fetchWaitingThumbs(), 15);
     });
+  }
+
+  /** The previews made here of photos Drive answered it keeps none of: see `localPreviews`. */
+  private ownPreviews(uids: string[], type: ThumbnailType): Promise<Map<string, Buffer>> {
+    const photos = this.photos;
+    return localPreviews(uids, type, photos ? this.revisionsFrom(photos) : null);
   }
 
   /**
@@ -2903,6 +4018,7 @@ export class ProtonSession {
     }
     try {
       if (!photos) throw new Error("locked");
+      const none: string[] = [];
       for await (const r of withStallGuard(
         photos.iterateThumbnails(batch, ThumbnailType.Type1),
         THUMBNAIL_STALL_MS,
@@ -2913,10 +4029,13 @@ export class ProtonSession {
           const bytes = Buffer.from((r as any).thumbnail);
           thumbPut(uid, ThumbnailType.Type1, bytes);
           answer(uid, bytes);
+        } else if (hasNoPreview((r as any).error)) {
+          none.push(uid);
         } else {
           answer(uid, null);
         }
       }
+      for (const [uid, bytes] of await this.ownPreviews(none, ThumbnailType.Type1)) answer(uid, bytes);
     } catch {
       /* a failed or stalled batch answers nothing for what is left; the cell keeps its placeholder */
     } finally {
@@ -2943,9 +4062,11 @@ export class ProtonSession {
     signal?: AbortSignal,
   ): Promise<{ uid: string; dataUrl: string | null }[]> {
     if (!this.photos && this.offlineOnly) {
+      const cached = new Map(uids.map((uid) => [uid, thumbGet(uid, ThumbnailType.Type1)]));
+      const own = await this.ownPreviews(uids.filter((uid) => !cached.get(uid)), ThumbnailType.Type1);
       return uids.map((uid) => {
-        const cached = thumbGet(uid, ThumbnailType.Type1);
-        return { uid, dataUrl: cached ? toDataUrl(cached) : null };
+        const bytes = cached.get(uid) ?? own.get(uid);
+        return { uid, dataUrl: bytes ? toDataUrl(bytes) : null };
       });
     }
     if (!this.photos) throw new Error("Not signed in");
@@ -2965,6 +4086,7 @@ export class ProtonSession {
     // -- the uids left out carry no entry, which is exactly what the caller already
     // sees when a whole batch fails (useThumbnails.ts swallows that and moves on), so
     // this needs no new handling there and the next pass asks for them again.
+    const none: string[] = [];
     try {
       for await (const r of withStallGuard(
         this.photos.iterateThumbnails(missing, ThumbnailType.Type1, signal),
@@ -2976,6 +4098,8 @@ export class ProtonSession {
           const bytes = Buffer.from((r as any).thumbnail);
           thumbPut(uid, ThumbnailType.Type1, bytes);
           out.push({ uid, dataUrl: toDataUrl(bytes) });
+        } else if (hasNoPreview((r as any).error)) {
+          none.push(uid);
         } else {
           out.push({ uid, dataUrl: null });
         }
@@ -2984,6 +4108,11 @@ export class ProtonSession {
       // A real SDK failure is still the caller's to see; only a stall is absorbed.
       if (!isStall(e)) throw e;
       process.stderr.write(`[sidecar] getThumbnails stalled after ${out.length}/${uids.length}\n`);
+    }
+    const own = await this.ownPreviews(none, ThumbnailType.Type1);
+    for (const uid of none) {
+      const bytes = own.get(uid);
+      out.push({ uid, dataUrl: bytes ? toDataUrl(bytes) : null });
     }
     return out;
   }
@@ -3014,7 +4143,7 @@ export class ProtonSession {
   private async previewBytes(uid: string, signal?: AbortSignal): Promise<Buffer | null> {
     const cached = thumbGet(uid, ThumbnailType.Type2);
     if (cached) return cached;
-    if (!this.photos) return null;
+    if (!this.photos) return (await this.ownPreviews([uid], ThumbnailType.Type2)).get(uid) ?? null;
 
     // The same guard as the grid's thumbnails above, for the same reason: this is the
     // identical SDK call, and the viewer holds the channel while it runs.
@@ -3029,7 +4158,8 @@ export class ProtonSession {
           thumbPut(uid, ThumbnailType.Type2, bytes);
           return bytes;
         }
-        return null;
+        if (!hasNoPreview((r as any).error)) return null;
+        return (await this.ownPreviews([uid], ThumbnailType.Type2)).get(uid) ?? null;
       }
     } catch (e) {
       if (!isStall(e)) throw e;
@@ -3042,23 +4172,30 @@ export class ProtonSession {
 
   /**
    * A video for the window to play over the thumbnail server, a range at a time. A copy
-   * kept offline plays from the disk, with or without Proton, when it is small enough to
-   * hold (the sealed copy is decrypted whole), and is never downloaded again when it is not;
-   * otherwise it is downloaded from Proton. NOT_STREAMABLE when it never can be: kept offline
-   * over MAX_INMEMORY_VIDEO, not a video, Proton does not say how large it is (which ranges
-   * need), or it is over MAX_STREAMED_VIDEO. Null when it cannot be had just now, or `signal`
+   * kept offline plays from the disk, with or without Proton: held in memory when small,
+   * decrypted to the staging folder past MAX_INMEMORY_VIDEO; otherwise it is downloaded
+   * from Proton. NOT_STREAMABLE when it never can be: the kept copy does not decrypt, not
+   * a video, Proton does not say how large it is (which ranges need), or it is over
+   * MAX_STREAMED_VIDEO. Null when it cannot be had just now, or `signal`
    * fired. The window falls back to `getVideo` for both.
    */
   private async videoSource(uid: string, signal: AbortSignal): Promise<VideoAnswer> {
+    const fromMyFiles = this.myFilesVideos.get(uid);
+    if (fromMyFiles) {
+      // A file of My files read from Drive; its kept copy plays when Drive gives nothing.
+      const fromDrive = await this.myFilesVideoSource(uid, fromMyFiles.mime, signal).catch((e) => {
+        if (!isOfflineReady(uid)) throw e;
+        return null;
+      });
+      if (fromDrive || signal.aborted || !isOfflineReady(uid)) return fromDrive;
+    }
     if (isOfflineReady(uid)) {
-      // The same cap as `getVideo`, measured before the sealed copy is read.
+      const meta = metaGet(uid);
+      const mime = playableMediaType(meta?.name ?? "", mediaTypeOf) ?? (meta?.mediaType || "video/mp4");
       const size = originalSize(uid);
-      if (size !== null && size > MAX_INMEMORY_VIDEO) return NOT_STREAMABLE;
+      if (size !== null && size > MAX_INMEMORY_VIDEO) return sealedVideo(uid, mime).catch(() => NOT_STREAMABLE);
       const stored = originalGet(uid);
-      if (stored) {
-        if (stored.length > MAX_INMEMORY_VIDEO) return NOT_STREAMABLE;
-        return videoFromBytes(stored, metaGet(uid)?.mediaType || "video/mp4");
-      }
+      if (stored) return videoFromBytes(stored, mime);
     }
     if (!this.photos) return null;
     const node = await this.photos.getNode(uid);
@@ -3079,6 +4216,141 @@ export class ProtonSession {
       return NOT_STREAMABLE;
     }
     return startVideo(opened, size, mime, signal);
+  }
+
+  /**
+   * A video for the conversion route, read from Proton in ranges for that one answer, so a video
+   * of any size converts as it arrives, each block checked against the file's signed list before
+   * it is played. One whose list or block did not check out is refused for a while. A copy kept
+   * offline small enough to hold, or a revision that cannot be read in ranges, takes the player's
+   * own route, with its limits; the source given for it is not the answer's to close.
+   */
+  private async convertSource(uid: string, gone: AbortSignal): Promise<VideoAnswer> {
+    const refusedUntil = this.convertRefusals.get(uid);
+    if (refusedUntil !== undefined && Date.now() < refusedUntil) return NOT_STREAMABLE;
+    this.convertRefusals.delete(uid);
+    const fromMyFiles = this.myFilesVideos.get(uid);
+    if (fromMyFiles) return this.convertRanged(this.myFilesClient(), uid, fromMyFiles.mime, fromMyFiles.durationMs ?? 0, gone);
+    if (isOfflineReady(uid) || !this.photos) {
+      const kept = await this.sharedVideo(uid);
+      if (kept !== NOT_STREAMABLE || !this.photos) return kept;
+    }
+    const node = await this.photos.getNode(uid);
+    if (gone.aborted) return null;
+    const mime = (node as any)?.mediaType || "video/mp4";
+    if (!String(mime).startsWith("video/")) return NOT_STREAMABLE;
+    const durationMs = nodeDurationMs(node) ?? metaGet(uid)?.durationMs ?? 0;
+    return this.convertRanged(this.photos, uid, mime, durationMs, gone);
+  }
+
+  /** `convertSource` read through `client`: see there. */
+  private async convertRanged(client: any, uid: string, mime: string, durationMs: number, gone: AbortSignal): Promise<VideoAnswer> {
+    const opened = await openVerifiedSeekable(client, uid, gone);
+    if (opened === UNVERIFIED) {
+      this.refuseConversion(uid);
+      return NOT_STREAMABLE;
+    }
+    if (!opened) return this.sharedVideo(uid);
+    if (opened.size <= 0) {
+      opened.close();
+      return NOT_STREAMABLE;
+    }
+    const close = () => {
+      if (opened.refused()) this.refuseConversion(uid);
+      opened.close();
+    };
+    return rangedSource({ ...opened, close }, mime, durationMs > 0 ? durationMs / 1000 : undefined);
+  }
+
+  /** Lets the window play a video of My files over the thumbnail server by its uid, and gives its length. */
+  async myFilesVideo(uid: string): Promise<{ durationMs: number | null }> {
+    const fromKept = () => {
+      this.myFilesVideos.delete(uid);
+      const edit = this.hasPending(uid) ? this.myFilesPending().pending(uid) : null;
+      return { durationMs: edit ? (edit.durationMs ?? null) : (metaGet(uid)?.durationMs ?? null) };
+    };
+    if (this.keptToServe(uid)) return fromKept();
+    let found: { mediaType: string; durationMs: number | null };
+    try {
+      found = await this.myFilesBrowser().video(uid);
+    } catch (e) {
+      if (this.keptOffline(uid) && isOfflineReady(uid)) return fromKept();
+      throw e;
+    }
+    const { mediaType, durationMs } = found;
+    this.myFilesVideos.delete(uid);
+    this.myFilesVideos.set(uid, { mime: mediaType, durationMs });
+    while (this.myFilesVideos.size > MY_FILES_VIDEOS_KEPT) this.myFilesVideos.delete(this.myFilesVideos.keys().next().value!);
+    return { durationMs };
+  }
+
+  /** The full-size original of a photo of My files, through the viewer's one slot as `getOriginal`. */
+  async myFilesOriginal(uid: string, noCodec?: unknown): Promise<OriginalStatus> {
+    const formats = Array.isArray(noCodec) ? noCodec.filter((f): f is string => typeof f === "string") : [];
+    const current = this.keptToServe(uid);
+    if (current) return readOriginal(this.photos, uid, formats, current.mediaType);
+    if (!this.sdkBase) throw new Error("Not signed in");
+    const kept = isOfflineReady(uid) ? this.keptOffline(uid) : null;
+    // The viewer polls this: a kept copy already being read is answered as it stands, a failed read is let go first.
+    const fromKept = async () => {
+      const status = await readOriginal(this.photos, uid, formats, kept!.mediaType);
+      if (status.state !== "error") return status;
+      dropOriginal();
+      return readOriginal(this.photos, uid, formats, kept!.mediaType);
+    };
+    try {
+      // The viewer polls this until the original is in, so the photo is let in once.
+      const known = this.myFilesImage?.uid === uid ? this.myFilesImage : null;
+      const { mediaType } = known ?? (await this.myFilesBrowser().image(uid));
+      this.myFilesImage = { uid, mediaType };
+      const status = await readOriginal(this.myFilesClient(), uid, formats, mediaType, kept !== null);
+      return status.state === "error" && kept ? fromKept() : status;
+    } catch (e) {
+      if (kept) return fromKept();
+      throw e;
+    }
+  }
+
+  /** Over MAX_STREAMED_VIDEO a video of My files is read in ranges, each block checked against its signed list. */
+  private async myFilesVideoSource(uid: string, mime: string, signal: AbortSignal): Promise<VideoAnswer> {
+    const client = this.myFilesClient();
+    const opened = await openDownloader(client, uid, signal);
+    if (signal.aborted) {
+      opened.unused();
+      return null;
+    }
+    const size = opened.downloader.getClaimedSizeInBytes?.() ?? 0;
+    if (size > 0 && size <= MAX_STREAMED_VIDEO) return startVideo(opened, size, mime, signal);
+    opened.unused();
+    if (!size) return NOT_STREAMABLE;
+    const ranged = await openVerifiedSeekable(client, uid, signal);
+    if (!ranged || ranged === UNVERIFIED) return NOT_STREAMABLE;
+    if (signal.aborted || ranged.size <= 0) {
+      ranged.close();
+      return signal.aborted ? null : NOT_STREAMABLE;
+    }
+    return breaksOnFailure(rangedSource(ranged, mime));
+  }
+
+  private refuseConversion(uid: string): void {
+    const now = Date.now();
+    for (const [old, until] of this.convertRefusals) if (now >= until) this.convertRefusals.delete(old);
+    this.convertRefusals.set(uid, now + CONVERT_REFUSED_MS);
+  }
+
+  /** The player's own video for `uid`, without the `close` that belongs to the player. */
+  private async sharedVideo(uid: string): Promise<VideoAnswer> {
+    const found = await this.videos.get(uid);
+    if (!found || found === NOT_STREAMABLE) return found;
+    const durationMs = metaGet(uid)?.durationMs ?? 0;
+    const shared: VideoSource = {
+      size: found.size,
+      mime: found.mime,
+      durationS: durationMs > 0 ? durationMs / 1000 : undefined,
+      read: (start, end, gone) => found.read(start, end, gone),
+      refused: () => found.refused?.() ?? false,
+    };
+    return shared;
   }
 
   /** True for a video the window should play the older way at once, without streaming it again. */
@@ -3103,6 +4375,42 @@ export class ProtonSession {
     return this.photos ? downloadWhole(this.photos, uid) : null;
   }
 
+  private filePlaces = new FilePlaces((uid, signal) => this.readPlaceFromFile(uid, signal), { get: placeGet, put: placePut });
+  private placePower = new PowerWatch();
+
+  /** Whether a file may be downloaded for its place now: the host has answered, unmetered and not saving power. */
+  private async mayDownloadForPlace(): Promise<boolean> {
+    await this.placePower.refresh();
+    const power = this.placePower.peek();
+    return this.placePower.known() && !power.metered && !power.saving;
+  }
+
+  /** Where a photo's own file says it was taken, read from what this computer holds before Drive. */
+  private async readPlaceFromFile(uid: string, signal: AbortSignal): Promise<Geo | null> {
+    let known: { name?: string; mediaType?: string | null } | null = metaGet(uid);
+    if (!known?.mediaType && this.photos) {
+      const node: any = await this.photos.getNode(uid);
+      known = { name: nodeName(node), mediaType: node?.mediaType ?? null };
+    }
+    // A record from a client that set no media type is taken by its name, as the upload takes it.
+    const mediaType = known?.mediaType || mediaTypeOf(known?.name ?? "");
+    const local = async (id: string): Promise<Buffer | null> => {
+      const viewed = await viewedOriginal(id);
+      if (viewed) return viewed;
+      const size = originalSize(id);
+      return size !== null && size <= LOCAL_READ_MAX ? originalGet(id) : null;
+    };
+    return readFileGeo({ client: this.photos, local, mayDownload: () => this.mayDownloadForPlace() }, uid, String(mediaType ?? ""), signal);
+  }
+
+  /** For the viewer, when Drive's record has no place: what the photo's file records, asked again until `done`. */
+  filePlace(uid: string): { state: "working" | "held" } | { state: "done"; place: { lat: number; lon: number } | null } {
+    if (!this.photos && !(this.offlineOnly && isOfflineReady(uid))) throw new Error("Not signed in");
+    const reply = this.filePlaces.ask(uid);
+    if (reply.state !== "done") return reply;
+    return { state: "done", place: reply.geo ? { lat: reply.geo[0], lon: reply.geo[1] } : null };
+  }
+
   /** The camera facts of a photo, read in the background: asked again until `done`. */
   cameraFacts(uid: string): CameraFactsReply {
     if (!this.photos && !(this.offlineOnly && isOfflineReady(uid))) throw new Error("Not signed in");
@@ -3123,36 +4431,104 @@ export class ProtonSession {
     return localMotionClip(path);
   }
 
-  /** The editor's source for a cloud photo: same-origin pixels plus the metadata a saved
-   *  copy keeps. */
-  async cloudEditorSource(uid: string): Promise<CloudEditorSource> {
+  /** The editor's source for a cloud photo: same-origin pixels, full size unless `maxEdge`
+   *  caps them, and the metadata a saved copy keeps. `forEditor`: the photo editor's own open,
+   *  which also keeps the photo's EXIF for the save and says whether the edit can take its place. */
+  async cloudEditorSource(
+    uid: string,
+    maxEdge?: number,
+    maxPixels?: number,
+    forEditor = false,
+  ): Promise<CloudEditorSource & { replaceable?: boolean }> {
     if (!this.photos) throw new Error("Not signed in");
-    return runCloudEditorSource(this.photos, uid);
+    if (!forEditor) return runCloudEditorSource(this.photos, uid, maxEdge, maxPixels);
+    let node: any = null;
+    let kept: Promise<void> = Promise.resolve();
+    const source = await runCloudEditorSource(this.photos, uid, maxEdge, maxPixels, (original, read) => {
+      node = read;
+      const clip = findMotionClip(original) !== null;
+      kept = exifOf(original).then((exif) => this.keepEditorOriginal(uid, { exif, clip }));
+    });
+    await kept;
+    return { ...source, replaceable: await canReplace(this.editSaveDeps(), uid, node) };
   }
 
-  /** Save an edited cloud photo as a new timeline node carrying the source's date, place
-   *  and camera, and into `albumUid` when the editor was opened from that album. Returns the
-   *  new node's uid; `albumFailed` says the copy is saved but not in the album. */
+  /** What the photos the editor opened lately hold that their edits need: the EXIF to carry, whether a motion clip is in the file. */
+  private editorOriginals = new Map<string, { exif: Buffer | null; clip: boolean }>();
+
+  private keepEditorOriginal(uid: string, original: { exif: Buffer | null; clip: boolean }): void {
+    this.editorOriginals.delete(uid);
+    this.editorOriginals.set(uid, original);
+    if (this.editorOriginals.size > 4) this.editorOriginals.delete(this.editorOriginals.keys().next().value as string);
+  }
+
+  /** What saving an edit of a Drive photo asks of the session, as the date editor's replacement does. */
+  private editSaveDeps(): EditSaveDeps {
+    return {
+      photos: this.photos,
+      addToAlbum: (albumUid, uids) => this.addPhotosToAlbum(albumUid, uids),
+      trash: (uids) => this.trashPhotos(uids),
+      carry: (oldUid, newUid) => this.carryToCopy(oldUid, newUid),
+      keepHidden: (oldUid, newUid) => markHiddenWithRetry(() => hiddenStore.rekeyPhoto(oldUid, newUid)),
+      copyLabels: (fromUid, toUid) => {
+        const link = (uid: string) => uid.slice(uid.indexOf("~") + 1);
+        labelStore.change((state) => copyLabels(state, link(fromUid), link(toUid), Date.now()), (changed) => changed);
+        this.backup.changed();
+      },
+      ownVolume: async () => volumeOf(String((await this.photos.getMyPhotosRootFolder()).uid ?? "")),
+      onComputers: async (uid) => (await this.onComputers([uid])).size > 0,
+    };
+  }
+
+  /**
+   * Save an edited cloud photo as a new timeline node carrying the source's date, place and
+   * camera. With `sourceUid` the edit takes over everything else the original has and, for
+   * `mode` "replace", takes its place (`editSave.ts`); without one (a collage) it joins
+   * `albumUid` only. `albumFailed` says an album would not take it.
+   */
   async saveCloudEdit(
     jpegBase64: string,
     meta: CloudEditMeta,
     albumUid?: string | null,
-  ): Promise<{ uid: string; albumFailed?: true }> {
+    sourceUid?: string | null,
+    mode: SaveMode = "copy",
+  ): Promise<EditSaved | { uid: string; albumFailed?: true }> {
     if (!this.photos) throw new Error("Not signed in");
-    const saved = await runSaveCloudEdit(this.photos, jpegBase64, meta);
-    return joinSourceAlbum((album, uids) => this.addPhotosToAlbum(album, uids), saved, albumUid);
+    const photos = this.photos;
+    if (!sourceUid) {
+      const saved = await runSaveCloudEdit(photos, jpegBase64, meta);
+      return joinSourceAlbum((album, uids) => this.addPhotosToAlbum(album, uids), saved, albumUid);
+    }
+    const original = this.editorOriginals.get(sourceUid);
+    return saveEdit(
+      this.editSaveDeps(),
+      sourceUid,
+      mode,
+      async (carry) =>
+        (
+          await runSaveCloudEdit(photos, jpegBase64, editMetaWith(meta, carry), {
+            ...(carry.asOriginal ? { name: sameStemName(meta.name || "photo", carry.format === "jpeg" ? "jpg" : carry.format) } : {}),
+            tags: carry.tags,
+            exif: original?.exif ?? null,
+            format: carry.format,
+          })
+        ).uid,
+      albumUid,
+      { kind: "photo", clip: original?.clip ?? false },
+    );
   }
 
   private editorDownloads = new EditorDownloads({ progress: readHydrateProgress, cancel: stopHydrate });
 
   /** What the video editor needs of a Drive video, and the start of its download into the editor's
    *  staging folder (polled with `videoEditProgress`, then handed to `videoEditStage`). */
-  async videoEditSource(uid: string): Promise<VideoEditSource> {
+  async videoEditSource(uid: string): Promise<VideoEditSource & { replaceable: boolean }> {
     if (!this.photos) throw new Error("Not signed in");
     const info = await videoEditSourceInfo(this.photos, uid);
+    const replaceable = await canReplace(this.editSaveDeps(), uid, await this.photos.getNode(uid), "video");
     const started = beginHydrate(this.photos, uid, editDownloadDir());
     this.editorDownloads.add(started.path);
-    return { ...info, ...started };
+    return { ...info, ...started, replaceable };
   }
 
   /** How far a download the editor started has got; any other path is refused. */
@@ -3170,15 +4546,30 @@ export class ProtonSession {
     return this.editorDownloads.stage(path, ext);
   }
 
-  /** Uploads what the editor made as a new node carrying the source's capture time, and into
-   *  `albumUid` when the editor was opened from that album. */
+  /** Uploads what the editor made of the Drive video `sourceUid` as a new node that takes over what
+   *  the original has, and for `mode` "replace" takes its place, as `saveCloudEdit` does. */
   async saveEditedMedia(
     input: SaveEditInput,
-    albumUid?: string | null,
-  ): Promise<{ uid: string; size: number; albumFailed?: true }> {
+    albumUid: string | null,
+    sourceUid: string,
+    mode: SaveMode = "copy",
+  ): Promise<EditSaved & { size: number }> {
     if (!this.photos) throw new Error("Not signed in");
-    const saved = await runSaveEditedMedia(this.photos, input);
-    return joinSourceAlbum((album, uids) => this.addPhotosToAlbum(album, uids), saved, albumUid);
+    const photos = this.photos;
+    let size = 0;
+    const saved = await saveEdit(
+      this.editSaveDeps(),
+      sourceUid,
+      mode,
+      async (carry) => {
+        const sent = await runSaveEditedMedia(photos, editMetaWith(input, carry), { asOriginal: carry.asOriginal, tags: carry.tags });
+        size = sent.size;
+        return sent.uid;
+      },
+      albumUid,
+      { kind: "video" },
+    );
+    return { ...saved, size };
   }
 
   /** Kicks the save off and returns at once; the UI polls `saveStatus`. */
@@ -3317,10 +4708,141 @@ export class ProtonSession {
    * The viewer's full-resolution upgrade: starts the transfer on the first call for a
    * photo and reports it on every later one, so the viewer polls this single method.
    */
-  async getOriginal(uid: string): Promise<OriginalStatus> {
+  async getOriginal(uid: string, noCodec?: unknown): Promise<OriginalStatus> {
     // A copy kept offline opens from the disk, with or without Proton.
     if (!this.photos && !(this.offlineOnly && isOfflineReady(uid))) throw new Error("Not signed in");
-    return readOriginal(this.photos, uid);
+    const formats = Array.isArray(noCodec) ? noCodec.filter((f): f is string => typeof f === "string") : [];
+    return readOriginal(this.photos, uid, formats);
+  }
+
+  /** The host's JPEG of a staged original, by its name in the staging folder, or null when it could not decode it. */
+  originalDecoded(uid: string, name: string | null): { noted: true } {
+    noteHostDecoded(uid, name);
+    return { noted: true };
+  }
+
+  /** An older version of a file in My files made the current one; the viewer's copies of the other go. */
+  async myFilesRestoreVersion(uid: string, revisionUid: string): Promise<{ revisionUid: string }> {
+    const done = await this.myFilesBrowser().restoreVersion(uid, revisionUid);
+    await this.forgetMyFile(uid);
+    return done;
+  }
+
+  /** The viewer's copies of a file whose content changed here: the staged original and the nodes held. */
+  private async forgetMyFile(uid: string): Promise<void> {
+    dropOriginal(uid);
+    this.myFilesImage = null;
+    this.videos.forget(uid);
+    await this.myFilesNodes?.clear();
+  }
+
+  /**
+   * An edit of a photo in My files saved as its next revision. The viewer's copies of the old
+   * one go with it: the staged original, and the nodes the viewer's client holds.
+   */
+  async myFilesSaveEditedPhoto(uid: string, jpeg: Buffer, baseRevisionUid: string): Promise<SavedText & { pending?: true }> {
+    const place = this.editPlace(uid);
+    return this.driveOrQueue(
+      uid,
+      async () => {
+        const saved = await this.myFilesBrowser().saveEditedPhoto(uid, jpeg, baseRevisionUid);
+        await this.forgetMyFile(uid);
+        return saved;
+      },
+      async () => {
+        const source = this.savedSource(uid, place);
+        if (!source) throw new Error("NOT_FOUND");
+        const original = originalGet(uid);
+        const exif = original ? await exifOf(original) : (this.myBrowser?.heldExif(uid, baseRevisionUid) ?? null);
+        const edit = await prepareEditedPhoto(source.name, jpeg, {
+          encode: (picture, format) => encodeWithExif(picture, format, exif),
+          thumbnails: (picture) => thumbnailPair(sharp(picture, { failOn: "none" }).rotate()),
+        });
+        return this.queueEdit(uid, place, edit.bytes, baseRevisionUid, { mediaType: edit.mediaType, pictures: edit.thumbnails });
+      },
+      place,
+    );
+  }
+
+  /** An edit of a My files photo saved as a new file beside it; Drive only, as a new file has no place in the queue. */
+  async myFilesSaveEditedPhotoCopy(uid: string, jpeg: Buffer, baseRevisionUid: string): Promise<{ uid: string; size: number; modifiedMs: number }> {
+    if (!this.sdkBase) throw new Error("Not signed in");
+    return this.myFilesBrowser().saveEditedPhotoCopy(uid, jpeg, baseRevisionUid);
+  }
+
+  /** The name and type an edit saved into the queue goes under: what this computer holds of the file, else where it was seen. */
+  private savedSource(uid: string, place: EditPlace | null): { name: string; mediaType: string } | null {
+    const held = this.localSource(uid);
+    if (held) return held;
+    return place ? { name: place.name, mediaType: place.mediaType ?? mediaTypeOf(place.name) ?? "" } : null;
+  }
+
+  /**
+   * A My files video for the video editor, its download going the way `videoEditSource`'s does; with
+   * no Drive, its waiting edit or kept copy, whose edit can only become its next revision (`offline`).
+   */
+  async myFilesVideoEditSource(uid: string): Promise<VideoEditSource & { revisionUid: string; fitsRevision: boolean; offline?: true }> {
+    return this.driveOrQueue<VideoEditSource & { revisionUid: string; fitsRevision: boolean; offline?: true }>(
+      uid,
+      () =>
+        this.myFilesBrowser().videoEditSource(uid, (client) => {
+          const started = beginHydrate(client, uid, editDownloadDir());
+          this.editorDownloads.add(started.path);
+          return started;
+        }),
+      async () => {
+        const source = this.localSource(uid);
+        if (!source) throw new Error("NOT_FOUND");
+        const type = source.mediaType.toLowerCase().startsWith("video/") ? source.mediaType : (mediaTypeOf(source.name) ?? "");
+        if (!type.toLowerCase().startsWith("video/")) throw new Error("NOT_A_VIDEO");
+        mkdirSync(editDownloadDir(), { recursive: true });
+        const path = join(editDownloadDir(), `pfp-hyd-${randomUUID()}.bin`);
+        this.editorDownloads.addLocal(path, (cancelled) => decryptOriginalTo(uid, path, cancelled));
+        return {
+          path,
+          name: source.name,
+          ext: sourceExtension(type, source.name),
+          captureTime: null,
+          camera: null,
+          latitude: null,
+          longitude: null,
+          revisionUid: source.revisionUid,
+          fitsRevision: editFitsRevision("mp4", source.name),
+          offline: true,
+        };
+      },
+    );
+  }
+
+  /**
+   * An edit of a My files video, as its next revision or a new file beside it: see `saveEditedVideo`.
+   * A next revision Drive cannot take now goes into the queue as a text's does; a new file needs Drive.
+   */
+  async myFilesSaveEditedVideo(uid: string, input: SaveEditInput, baseRevisionUid?: string): Promise<MyFilesEditSaved & { pending?: true }> {
+    const toDrive = async (): Promise<MyFilesEditSaved> => {
+      const saved = await this.myFilesBrowser().saveEditedVideo(uid, input, baseRevisionUid);
+      if (saved.revisionUid) await this.forgetMyFile(uid);
+      return saved;
+    };
+    if (!baseRevisionUid) {
+      if (!this.sdkBase) throw new Error("Not signed in");
+      return toDrive();
+    }
+    const place = this.editPlace(uid);
+    return this.driveOrQueue<MyFilesEditSaved & { pending?: true }>(uid, toDrive, async () => {
+      const source = this.savedSource(uid, place);
+      if (!source) throw new Error("NOT_FOUND");
+      const edit = await editUpload({ ...input, name: source.name }, new Date());
+      if (!editFitsRevision(edit.ext, source.name)) throw new Error(NOT_EDITABLE);
+      const mediaType = source.mediaType.toLowerCase().startsWith("video/") ? source.mediaType : (mediaTypeOf(source.name) ?? edit.type.mediaType);
+      const saved = await this.queueEdit(uid, place, edit.path, baseRevisionUid, {
+        mediaType,
+        additionalMetadata: edit.attributes,
+        pictures: edit.thumbnails,
+        ...(input.durationMs ? { durationMs: input.durationMs } : {}),
+      });
+      return { uid, size: saved.size, revisionUid: saved.revisionUid, modifiedMs: saved.modifiedMs, pending: true };
+    }, place);
   }
 
   /** Drop the staged original once the viewer steps away from it or closes. */
@@ -3352,11 +4874,13 @@ export class ProtonSession {
 
   /** The Settings panel's "free up" for offline photos: all of them at once. */
   unpinAllOffline(): OfflineStatus {
+    this.myFilesOffline();
     return runUnpinAllOffline();
   }
 
   /** What is pinned, how much of it has landed, and what it costs. */
   offlineStatus(): OfflineStatus {
+    this.myFilesOffline();
     return readOfflineStatus();
   }
 
@@ -3468,16 +4992,62 @@ export class ProtonSession {
     options: { force?: boolean; saveToTimeline?: boolean },
   ): Promise<DeleteAlbumOutcome> {
     if (!this.photos) throw new Error("Not signed in");
+    const hidden = hiddenStore.isHiddenAlbum(uid);
+    let destroyed: Set<string> | undefined;
     try {
-      return await runDeleteAlbum(this.photos, uid, options);
+      if (hidden) {
+        await this.readHiddenAlbum(uid);
+        if (options.force) {
+          const stranded = await this.deleteAlbumOrNameStranded(uid);
+          if (!stranded) {
+            this.hiddenAlbumGone(uid);
+            return { status: "deleted" };
+          }
+          destroyed = stranded;
+        }
+      }
+      const outcome = await runDeleteAlbum(this.photos, uid, options);
+      if (outcome.status === "deleted") this.hiddenAlbumGone(uid, destroyed);
+      return outcome;
+    } catch (e) {
+      // A photo saved to the timeline on the way can answer "does not exist" too; only the album's own answer counts.
+      if (!isGoneOnDrive(e) || !(await this.albumAnswersGone(uid))) throw e;
+      this.hiddenAlbumGone(uid, destroyed);
+      return { status: "deleted" };
     } finally {
       // A deleted album goes to the trash, and may take its photos with it.
       this.trash.changed();
+      this.myTrash.changed();
+    }
+  }
+
+  /**
+   * Deletes an album the plain way, keeping every photo; when Drive refuses because some photos
+   * are on no timeline, answers those, the ones a forced delete destroys. Null once deleted.
+   */
+  private async deleteAlbumOrNameStranded(uid: string): Promise<Set<string> | null> {
+    try {
+      await this.photos.deleteAlbum(uid, {});
+      return null;
+    } catch (e) {
+      const stranded = photosOnlyInAlbum(e);
+      if (!stranded) throw e;
+      return new Set(stranded);
+    }
+  }
+
+  private async albumAnswersGone(uid: string): Promise<boolean> {
+    try {
+      await this.albumMemberUids(uid);
+      return false;
+    } catch (e) {
+      return isGoneOnDrive(e);
     }
   }
 
   async addPhotosToAlbum(albumUid: string, uids: string[]): Promise<AlbumResult[]> {
     if (!this.photos) throw new Error("Not signed in");
+    await this.refuseOnComputers(uids);
     const results = await runAddToAlbum(this.photos, albumUid, uids);
     const added = results.filter((r) => r.ok).map((r) => r.uid);
     hiddenStore.addMembers(albumUid, added);
@@ -3490,35 +5060,22 @@ export class ProtonSession {
     return runRemoveFromAlbum(this.photos, albumUid, uids);
   }
 
-  // ---- Sharing (SDK: iterateSharedNodes / iterateSharedNodesWithMe) ----
+  // ---- Sharing (SDK: iterateSharedNodeUids / iterateSharedWithMeNodeUids) ----
 
-  /** What I share out (`withMe: false`) or what others shared with me (`withMe: true`). */
+  /**
+   * What I share out (`withMe: false`) or what others shared with me (`withMe: true`), read fresh.
+   * A share that fails on its own keeps the row it had last time; any other failure throws.
+   */
   async getShared(withMe: boolean): Promise<SharedSummary[]> {
     if (!this.photos) throw new Error("Not signed in");
-    const nodes = withMe
-      ? this.photos.iterateSharedNodesWithMe()
-      : this.photos.iterateSharedNodes();
-
-    const out: SharedSummary[] = [];
+    const side = withMe ? "with" : "by";
+    const { nodes, failedUids } = await readSharedNodes(this.photos, withMe);
+    const rows = keepFailedShares(nodes.map(sharedSummaryOf), failedUids, this.sharedLast[side]);
+    if (failedUids.length > 0) diag.log("drive", "shared_partial", { side, failed: failedUids.length });
+    this.sharedLast[side] = new Map(rows.map((r) => [r.uid, r]));
     // What is hidden here stays hidden from what is shared too.
     const hidden = hiddenStore.hiddenPhotoTest();
-    for await (const node of withStallGuard(nodes, SDK_STALL_MS, "iterateSharedNodes")) {
-      const n = node as any;
-      if (hidden(n.uid) || hiddenStore.isHiddenAlbum(n.uid)) continue;
-      out.push({
-        uid: n.uid,
-        name: nodeName(n),
-        type: n.type,
-        mediaType: n.mediaType ?? null,
-        isShared: !!n.isShared,
-        isSharedPublicly: !!(n.isSharedByUrl ?? n.isSharedPublicly),
-        captureTime: n.photo?.captureTime ? toMillis(n.photo.captureTime) : null,
-        coverUid: n.album?.coverPhotoNodeUid ?? null,
-        photoCount: n.album?.photoCount ?? null,
-        lastActivityTime: n.album?.lastActivityTime ? toMillis(n.album.lastActivityTime) : null,
-      });
-    }
-    return out;
+    return rows.filter((r) => !hidden(r.uid) && !hiddenStore.isHiddenAlbum(r.uid));
   }
 
   // ---- Invitations to someone else's photos (SDK: iterateInvitations / accept / reject) ----
@@ -3538,36 +5095,82 @@ export class ProtonSession {
     return runDeclineInvitation(this.photos, uid);
   }
 
+  // The Drive client walks only invitations to files and folders, the photos client only those to photos and albums.
+
+  async myFilesInvitations(): Promise<Invitation[]> {
+    return runListInvitations(this.myFilesClient(), (walk) => withStallGuard(walk, SDK_STALL_MS, "iterateInvitations(my files)"));
+  }
+
+  /** The computers that sync folders to Drive, for the Computers page; My files then opens their folders. */
+  async myFilesDevices(signal?: AbortSignal): Promise<DeviceEntry[]> {
+    return this.myFilesBrowser().devices(signal);
+  }
+
+  async myFilesTrash(uids: string[]): Promise<{ uid: string; ok: boolean; error?: string }[]> {
+    const out = await this.myFilesBrowser().trash(uids);
+    // An item trashed inside a synced folder leaves this computer at the folder's next run.
+    if (out.some((r) => r.ok)) this.compSync?.runAll();
+    return out;
+  }
+
+  async myFilesInvitationAnswer(uid: string, accept: boolean): Promise<void> {
+    const client = this.myFilesClient();
+    try {
+      await (accept ? runAcceptInvitation(client, uid) : runDeclineInvitation(client, uid));
+    } finally {
+      this.myBrowser?.invalidate();
+    }
+  }
+
   // ---- Sharing a node out (SDK: getSharingInfo / shareNode / unshareNode) ----
 
-  async getSharingInfo(uid: string): Promise<SharingInfo> {
+  /** The client a node is shared through: the photos client, or the Drive client for My files. */
+  private async shareClient(uid: string): Promise<any> {
     if (!this.photos) throw new Error("Not signed in");
-    return readSharingInfo(this.photos, uid);
+    return pickShareClient(this.photos, () => this.myFilesClient(), uid);
+  }
+
+  async getSharingInfo(uid: string): Promise<SharingInfo> {
+    return readSharingInfo(await this.shareClient(uid), uid);
+  }
+
+  /** The client to change a node's sharing through; READ_ONLY for one on a computer, which is shared from nowhere here. */
+  private async shareWriteClient(uid: string): Promise<any> {
+    const client = await this.shareClient(uid);
+    await this.refuseOnComputers([uid]);
+    return client;
   }
 
   async setPublicLink(uid: string, options?: PublicLinkOptions): Promise<SharingInfo> {
-    if (!this.photos) throw new Error("Not signed in");
-    return runSetPublicLink(this.photos, uid, options);
+    return runSetPublicLink(await this.shareWriteClient(uid), uid, options);
   }
 
   async removePublicLink(uid: string): Promise<SharingInfo> {
-    if (!this.photos) throw new Error("Not signed in");
-    return runRemovePublicLink(this.photos, uid);
+    return runRemovePublicLink(await this.shareWriteClient(uid), uid);
   }
 
-  async invitePeople(uid: string, emails: string[], role: string): Promise<SharingInfo> {
-    if (!this.photos) throw new Error("Not signed in");
-    return runInvitePeople(this.photos, uid, emails, role);
+  async invitePeople(uid: string, emails: unknown, role: unknown, message?: unknown): Promise<SharingInfo> {
+    return runInvitePeople(await this.shareWriteClient(uid), uid, emails, role, message);
   }
 
-  async removePerson(uid: string, email: string): Promise<SharingInfo> {
-    if (!this.photos) throw new Error("Not signed in");
-    return runRemovePerson(this.photos, uid, email);
+  async setPersonRole(uid: string, email: unknown, role: unknown): Promise<SharingInfo> {
+    return runSetPersonRole(await this.shareWriteClient(uid), uid, email, role);
+  }
+
+  async resendInvitation(uid: string, invitationUid: unknown): Promise<SharingInfo> {
+    return runResendInvitation(await this.shareWriteClient(uid), uid, invitationUid);
+  }
+
+  async setEditorsCanShare(uid: string, on: unknown): Promise<SharingInfo> {
+    return runSetEditorsCanShare(await this.shareWriteClient(uid), uid, on);
+  }
+
+  async removePerson(uid: string, email: unknown): Promise<SharingInfo> {
+    return runRemovePerson(await this.shareWriteClient(uid), uid, email);
   }
 
   async stopSharing(uid: string): Promise<SharingInfo> {
-    if (!this.photos) throw new Error("Not signed in");
-    return runStopSharing(this.photos, uid);
+    return runStopSharing(await this.shareWriteClient(uid), uid);
   }
 
   // ---- Search index ----
@@ -3629,14 +5232,27 @@ export class ProtonSession {
    * Cache-first, so a library read once answers from disk; the rest are read once, in
    * batches, and kept, with the name and the rest of the record beside the place.
    */
-  async getLocations(uids: string[]): Promise<{ points: { uid: string; lat: number; lon: number }[]; read: number }> {
+  async getLocations(
+    uids: string[],
+  ): Promise<{ points: { uid: string; lat: number; lon: number }[]; read: number; pending: string[] }> {
     if (!this.photos) throw new Error("Not signed in");
     const out: { uid: string; lat: number; lon: number }[] = [];
     const missing: string[] = [];
+    const pending: string[] = [];
+    const fromFile = (uid: string) => {
+      const geo = this.filePlaces.stored(uid);
+      if (geo) out.push({ uid, lat: geo[0], lon: geo[1] });
+      else if (geo === undefined && this.filePlaces.want(uid)) pending.push(uid);
+    };
     for (const uid of uids) {
+      if (this.filePlaces.busy(uid)) {
+        pending.push(uid);
+        continue;
+      }
       const cached = metaGet(uid);
       if (cached && cached.geo !== undefined) {
         if (cached.geo) out.push({ uid, lat: cached.geo[0], lon: cached.geo[1] });
+        else fromFile(uid);
       } else {
         missing.push(uid);
       }
@@ -3652,10 +5268,11 @@ export class ProtonSession {
         const meta = { name: nodeName(n), mediaType: n.mediaType ?? null, durationMs: nodeDurationMs(n) ?? 0, geo };
         metaPut(n.uid, size > 0 ? { ...meta, size } : meta);
         if (geo) out.push({ uid: n.uid, lat: geo[0], lon: geo[1] });
+        else fromFile(n.uid);
       }
     }
     // `read`: how many had to come from Drive, so the map says it is looking only when it is.
-    return { points: out, read: missing.length };
+    return { points: out, read: missing.length, pending };
   }
 
   /**
@@ -3745,35 +5362,120 @@ export class ProtonSession {
     return checkMyFolders(this.myFilesClient(), uids, isMediaName, this.myFoldersKnown);
   }
 
-  /** Small previews of photos in My files, for the picker, as data URLs by uid. */
+  /** Small pictures of photos and videos in My files, as data URLs by uid: see `myFileThumbs`. */
   async myFilesThumbs(uids: string[]): Promise<Record<string, string>> {
-    if (!this.sdkBase) throw new Error("Not signed in");
+    const own = await this.pendingPictures(uids, [ThumbnailType.Type1]);
+    const rest = uids.filter((uid) => !(uid in own));
+    return { ...(rest.length > 0 ? await this.drivePictures(rest) : {}), ...own };
+  }
+
+  private async drivePictures(uids: string[]): Promise<Record<string, string>> {
+    if (!this.sdkBase) return this.offlineThumbs(uids, [ThumbnailType.Type1]);
+    return myFileThumbs(
+      {
+        client: () => this.backupClient(),
+        cached: (uid, revision) => thumbGet(thumbKey(uid, revision), ThumbnailType.Type1),
+        keep: (uid, revision, bytes) => thumbPut(thumbKey(uid, revision), ThumbnailType.Type1, bytes),
+        local: (uid, revision) => localPreviewGet(uid, ThumbnailType.Type1, revision),
+        draw: (uid, revision, video) => this.drawMyFile(uid, revision, video),
+        drawable: (node) => {
+          const type = String(node?.mediaType ?? "");
+          return type.startsWith("image/") || type.startsWith("video/") || mediaTypeOf(nodeName(node) || "") !== null;
+        },
+        known: (uid) => this.myFilesBrowser().revisionOf(uid) ?? (isReady() ? this.myFilesOffline().entry(uid)?.revisionUid : undefined),
+        log: (line) => process.stderr.write(line),
+        stallMs: THUMBNAIL_STALL_MS,
+      },
+      uids,
+    );
+  }
+
+  /** The pictures of files kept offline as this computer holds them, for when Drive cannot be asked. */
+  private offlineThumbs(uids: string[], types: ThumbnailType[]): Record<string, string> {
     const out: Record<string, string> = {};
-    try {
-      for await (const r of withStallGuard(
-        this.myFilesClient().iterateThumbnails(uids, ThumbnailType.Type1),
-        THUMBNAIL_STALL_MS,
-        "iterateThumbnails(my files)",
-      )) {
-        if ((r as any).ok) out[(r as any).nodeUid] = `data:image/jpeg;base64,${Buffer.from((r as any).thumbnail).toString("base64")}`;
+    if (!isReady()) return out;
+    for (const uid of uids) {
+      const revision = this.myFilesOffline().entry(uid)?.revisionUid;
+      if (!revision) continue;
+      for (const type of types) {
+        const got = thumbGet(thumbKey(uid, revision), type) ?? localPreviewGet(uid, type, revision);
+        if (got) {
+          out[uid] = pictureUrl(got);
+          break;
+        }
       }
-    } catch {
-      /* what came is shown; the rest keep their placeholder */
     }
     return out;
   }
 
+  /** Revisions of My files already drawn here this session, or being drawn, so none is downloaded twice. */
+  private myFilesDrawn = new Set<string>();
+  private myFilesDrawing: Promise<void> = Promise.resolve();
+
+  /**
+   * Makes the pictures of a file in My files Drive keeps none of from its original, one file at
+   * a time, as the scan does for a photo with no preview, and keeps them under its revision.
+   */
+  private drawMyFile(uid: string, revision: string, video: boolean): void {
+    const key = `${uid}:${revision}`;
+    if (this.myFilesDrawn.has(key)) return;
+    this.myFilesDrawn.add(key);
+    const owner = this.myFilesClient();
+    this.myFilesDrawing = this.myFilesDrawing
+      .then(async () => {
+        if (this.myFiles !== owner) return;
+        // The revision named is the one read, so the picture is kept under the revision it shows.
+        const fresh = this.backupClient();
+        const byRevision = { getFileDownloader: (_uid: string, s?: AbortSignal) => fresh.getFileRevisionDownloader(revision, s) };
+        const got = await pictureFromOriginal(video, this.frameSource(byRevision, uid));
+        if (Buffer.isBuffer(got)) await keepLocalPreview(uid, revision, got);
+        else {
+          if (got.kind === "transient") this.myFilesDrawn.delete(key);
+          process.stderr.write(`[myfiles] no picture drawn: ${got.cause}\n`);
+        }
+      })
+      .catch(() => {});
+  }
+
+  /** The largest preview Drive keeps of one file in My files, as a data URL; null for none. */
+  async myFilesPreview(uid: string): Promise<string | null> {
+    const own = (await this.pendingPictures([uid], [ThumbnailType.Type2, ThumbnailType.Type1]))[uid];
+    if (own) return own;
+    if (!this.sdkBase) return this.offlineThumbs([uid], [ThumbnailType.Type2, ThumbnailType.Type1])[uid] ?? null;
+    for (const type of [ThumbnailType.Type2, ThumbnailType.Type1]) {
+      try {
+        for await (const r of withStallGuard(
+          this.myFilesClient().iterateThumbnails([uid], type),
+          THUMBNAIL_STALL_MS,
+          "iterateThumbnails(my files preview)",
+        )) {
+          if ((r as any).ok) return `data:image/jpeg;base64,${Buffer.from((r as any).thumbnail).toString("base64")}`;
+        }
+      } catch {
+        /* the smaller one is tried next */
+      }
+    }
+    // Drive keeps none: the picture made here, as the tile shows it.
+    const revision = this.myFilesBrowser().revisionOf(uid) ?? null;
+    const made = localPreviewGet(uid, ThumbnailType.Type2, revision) ?? localPreviewGet(uid, ThumbnailType.Type1, revision);
+    return made ? pictureUrl(made) : null;
+  }
+
   /**
    * Starts bringing the photos and videos of folders in My files into Photos, through the
-   * import's review; with `move`, the originals go to the Drive trash once they are in.
+   * import's review unless `direct`; with `move`, the originals go to the Drive trash once they are in.
    */
-  startMyFilesImport(
+  async startMyFilesImport(
     folders: { uid: string; name: string }[],
-    files: { uid: string; folder: string }[],
+    files: ChosenMyFile[],
     move: boolean,
-  ): { started: boolean } {
+    direct = false,
+  ): Promise<{ started: boolean }> {
     if (!this.photos || !this.sdkBase) throw new Error("Not signed in");
-    runMyFilesImport(this.myFilesClient(), folders, files, move);
+    // A move would trash the originals, and what someone else shares or a computer syncs never leaves its place.
+    if (move && [...folders, ...files].some((f) => this.myBrowser?.isOthers(f.uid))) throw new Error(READ_ONLY);
+    if (move) await this.refuseOnComputers([...folders, ...files].map((f) => f.uid));
+    runMyFilesImport(this.myFilesClient(), folders, files, move, direct);
     return { started: true };
   }
 
@@ -3875,6 +5577,31 @@ export class ProtonSession {
   // ---- Single-photo actions (SDK: getNode / renameNode / trashNodes / updatePhotos) ----
 
   /**
+   * A page of the photos the scan could not read, each with its name and when it was taken as this
+   * computer last read them, and whether it is a video; with how many there are in all.
+   */
+  scanMissList(offset: number, limit: number): { total: number; entries: ScanMissRow[] } {
+    const all = faceScanner.missEntries();
+    const listed = new Set(all.map((e) => e.uid));
+    const taken = new Map<string, number>();
+    for (const item of this.timelineRun?.items ?? []) {
+      if (listed.has(item.uid) && Number.isFinite(item.captureTime)) taken.set(item.uid, item.captureTime);
+    }
+    // Newest first, in an order a skip does not change, so the pages read one after another fit together.
+    all.sort((a, b) => (taken.get(b.uid) ?? -Infinity) - (taken.get(a.uid) ?? -Infinity) || (a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0));
+    const entries = all.slice(offset, offset + limit).map((e) => {
+      const meta = metaGet(e.uid);
+      return {
+        ...e,
+        name: meta?.name ?? null,
+        captureTime: taken.get(e.uid) ?? null,
+        video: (meta?.mediaType ?? "").toLowerCase().startsWith("video/"),
+      };
+    });
+    return { total: all.length, entries };
+  }
+
+  /**
    * The names this computer already holds for these photos, from the sealed cache (the
    * drive's listing and the search index fill it), with nothing fetched or decrypted: a
    * photo with no cached name is left out. What lets the viewer put a photo's name in its
@@ -3918,14 +5645,23 @@ export class ProtonSession {
       extra: revision?.claimedAdditionalMetadata ?? null,
       tags: n.photo?.tags ?? [],
       albumCount: (n.photo?.albums ?? []).length,
+      albumUids: photoAlbumUids(n),
       isShared: !!n.isShared,
       isSharedPublicly: !!(n.isSharedByUrl ?? n.isSharedPublicly),
       owner: n.ownedBy?.email ?? null,
+      ...signersOf(n),
     };
+  }
+
+  /** The photo's details written as JSON to the file the user picked; without `sensitive`, no names or addresses. */
+  async photoDetailsSave(uid: string, path: string, sensitive: boolean): Promise<{ path: string }> {
+    if (!this.photos) throw new Error("Not signed in");
+    return saveDetails(await this.photos.getNode(uid), path, sensitive);
   }
 
   async renamePhoto(uid: string, newName: string): Promise<{ uid: string; name: string }> {
     if (!this.photos) throw new Error("Not signed in");
+    await this.refuseOnComputers([uid]);
     const n: any = await this.photos.renameNode(uid, newName);
     const name = nodeName(n) || newName;
     // The cached name is what the Explorer folder and the search index list a photo
@@ -3941,9 +5677,11 @@ export class ProtonSession {
     if (!this.photos) throw new Error("Not signed in");
     // Read afresh in the trash: kept from an earlier stay there, they may have changed since.
     forgetTrashItems(uids);
-    const out: { uid: string; ok: boolean; error?: string }[] = [];
+    const refused = await this.onComputers(uids);
+    const out: { uid: string; ok: boolean; error?: string }[] = [...refused].map((uid) => ({ uid, ok: false, error: READ_ONLY }));
+    const allowed = uids.filter((uid) => !refused.has(uid));
     try {
-      for await (const r of withStallGuard(this.photos.trashNodes(uids), SDK_STALL_MS, "trashNodes")) {
+      for await (const r of withStallGuard(allowed.length > 0 ? this.photos.trashNodes(allowed) : (async function* () {})(), SDK_STALL_MS, "trashNodes")) {
         const result = r as any;
         out.push(
           result.ok
@@ -3953,6 +5691,7 @@ export class ProtonSession {
       }
     } finally {
       this.trash.changed();
+      this.myTrash.changed();
     }
     duplicateFinder.removed(out.filter((r) => r.ok).map((r) => r.uid));
     return out;
@@ -3981,12 +5720,7 @@ export class ProtonSession {
   async hiddenRefresh(): Promise<HiddenState> {
     if (!this.photos) throw new Error("Not signed in");
     for (const uid of hiddenStore.hiddenAlbumUids()) {
-      if (!uid.includes("~")) continue;
-      try {
-        hiddenStore.setMembers(uid, await this.albumMemberUids(uid));
-      } catch (e) {
-        if (!isTransient(e)) process.stderr.write(`[hidden] an album could not be read: ${(e as Error)?.name ?? "error"}\n`);
-      }
+      if (uid.includes("~")) await this.readHiddenAlbum(uid);
     }
     return hiddenStore.snapshot();
   }
@@ -4134,7 +5868,7 @@ export class ProtonSession {
     if (source.path) bytes = await readPictureFile(source.path);
     else if (source.uid && this.photos) {
       // The original the viewer is showing is read as it is, not fetched a second time.
-      bytes = await viewedOriginal(source.uid);
+      bytes = await viewedDecodableOriginal(source.uid);
       if (!bytes) for await (const got of this.scanPictures(this.photos, [source.uid])) bytes = got.bytes;
     }
     return bytes;
@@ -4197,10 +5931,13 @@ export class ProtonSession {
    * read a few seconds old; without it the read is the trash as it is now (one still under
    * way is shared, as it started after anything this app changed).
    */
-  async listTrashed(ahead = false): Promise<TrashItem[]> {
+  async listTrashed(ahead = false, withFiles = false): Promise<TrashItem[]> {
     if (!this.photos) throw new Error("Not signed in");
     const photos = this.photos;
-    return this.trash.get(() => readTrash(photos), !ahead);
+    const rows = await this.trash.get(() => readTrash(photos), !ahead);
+    // Read ahead in this same background call, so the Trash view's own read of My files finds it done.
+    if (ahead && withFiles && this.sdkBase) await this.myFilesTrashed(true).catch(() => undefined);
+    return rows;
   }
 
   /**
@@ -4209,39 +5946,99 @@ export class ProtonSession {
    */
   async trashCount(uids?: string[]): Promise<{ count: number }> {
     if (!this.photos) throw new Error("Not signed in");
-    const count = await countTrashed(this.photos, uids);
+    const { photos, files } = uids ? await this.splitTrash(uids) : { photos: undefined, files: [] };
+    const count =
+      (photos?.length === 0 ? 0 : await countTrashed(this.photos, photos)) +
+      (files.length > 0 ? await countMyFilesTrashed(this.myFilesClient(), files) : 0);
     // Proton is still emptying it: the kept listing is read afresh next time.
     this.trash.changed();
+    this.myTrash.changed();
     return { count };
+  }
+
+  /**
+   * Which of `uids` lie on one of the account's computers: what they sync changes there and comes
+   * up through their sync, so no change of this app's reaches them on Drive.
+   */
+  private async onComputers(uids: readonly string[]): Promise<Set<string>> {
+    if (!this.sdkBase || !this.photos || uids.length === 0) return new Set();
+    const photosVolume = volumeOf(String((await this.photos.getMyPhotosRootFolder()).uid ?? ""));
+    return this.myFilesBrowser().onComputers(uids, photosVolume || undefined);
+  }
+
+  /** READ_ONLY when any of `uids` lies on one of the account's computers. */
+  private async refuseOnComputers(uids: readonly string[]): Promise<void> {
+    if ((await this.onComputers(uids)).size > 0) throw new Error(READ_ONLY);
+  }
+
+  /** The Trash view's uids split into the photos trash and the trash of My files, which each client reaches alone. */
+  private async splitTrash(uids: string[]): Promise<{ photos: string[]; files: string[] }> {
+    const split = byVolume(uids, String((await this.photos.getMyPhotosRootFolder()).uid ?? ""));
+    return this.sdkBase ? split : { photos: uids, files: [] };
+  }
+
+  /** Everything trashed out of My files, for the Trash view while My files is on. */
+  async myFilesTrashed(ahead = false): Promise<TrashItem[]> {
+    const client = this.myFilesClient();
+    if (client !== this.myTrashClient) {
+      this.myTrashClient = client;
+      this.myTrashKnown = new Map();
+      this.myTrash.changed();
+    }
+    const known = this.myTrashKnown;
+    return this.myTrash.get(() => listMyFilesTrash(client, undefined, known), !ahead);
+  }
+
+  /** Trash results of My files, after which its folders are read again. */
+  private async inMyFilesTrash(files: string[], run: (client: any, uids: string[]) => Promise<TrashResult[]>): Promise<TrashResult[]> {
+    if (files.length === 0) return [];
+    // An item put back and trashed again later is read afresh, with its new trash time.
+    for (const uid of files) this.myTrashKnown.delete(uid);
+    try {
+      return await run(this.myFilesClient(), files);
+    } finally {
+      this.myBrowser?.invalidate();
+    }
   }
 
   async restorePhotos(uids: string[]): Promise<TrashResult[]> {
     if (!this.photos) throw new Error("Not signed in");
+    const { photos, files } = await this.splitTrash(uids);
     try {
-      const results = await runRestore(this.photos, uids);
+      const results = photos.length > 0 ? await runRestore(this.photos, photos) : [];
       duplicateFinder.restored(results.filter((r) => r.ok).map((r) => r.uid));
-      return results;
+      const back = await this.inMyFilesTrash(files, restoreMyFiles);
+      // An item put back into a synced folder comes down to this computer at the folder's next run.
+      if (back.some((r) => r.ok)) this.compSync?.runAll();
+      return [...results, ...back];
     } finally {
       this.trash.changed();
+      this.myTrash.changed();
     }
   }
 
   async deletePhotosForever(uids: string[]): Promise<TrashResult[]> {
     if (!this.photos) throw new Error("Not signed in");
+    const { photos, files } = await this.splitTrash(uids);
     try {
-      return await runDeleteForever(this.photos, uids);
+      const results = photos.length > 0 ? await runDeleteForever(this.photos, photos) : [];
+      return [...results, ...(await this.inMyFilesTrash(files, deleteMyFilesForever))];
     } finally {
       this.trash.changed();
+      this.myTrash.changed();
     }
   }
 
-  /** Empty trash over what the window listed: see `emptyTrash` in `trash.ts`. */
+  /** Empty trash over what the window listed: see `emptyTrash` in `trash.ts` and `deleteMyFilesForever`. */
   async emptyTrash(listed: string[]): Promise<TrashResult[]> {
     if (!this.photos) throw new Error("Not signed in");
+    const { photos, files } = await this.splitTrash(listed);
     try {
-      return await runEmptyTrash(this.photos, listed);
+      const results = await runEmptyTrash(this.photos, photos);
+      return [...results, ...(await this.inMyFilesTrash(files, deleteMyFilesForever))];
     } finally {
       this.trash.changed();
+      this.myTrash.changed();
     }
   }
 
@@ -4255,6 +6052,7 @@ export class ProtonSession {
     favorite: boolean,
   ): Promise<{ uid: string; ok: boolean; error?: string }[]> {
     if (!this.photos) throw new Error("Not signed in");
+    await this.refuseOnComputers(uids);
     const updates = uids.map((uid) => ({
       nodeUid: uid,
       tagsToAdd: favorite ? [PhotoTag.Favorites] : [],
@@ -4278,6 +6076,11 @@ export class ProtonSession {
 }
 
 export const session = new ProtonSession();
+
+/** Whether a thumbnail read failed because Drive keeps no preview of that size for the photo. */
+function hasNoPreview(error: unknown): boolean {
+  return failureOf(error).cause === "metadata";
+}
 
 /** What a read of the phone's copies answers: the people and labels, and how many photos the
  *  search reaches (its vectors stay here). */

@@ -31,6 +31,7 @@ import { ResizeEdges } from "./components/ResizeEdges";
 import { TrayPopup } from "./views/TrayPopup";
 import { ViewerWindow } from "./views/ViewerWindow";
 import { LangProvider } from "./lib/i18n";
+import { playOneAtATime } from "./lib/singlePlayback";
 import { applyTheme, type ThemeMode } from "./lib/theme";
 import { isMac, isWindows } from "./lib/platform";
 
@@ -102,6 +103,8 @@ if (isWindows || macChrome) {
   window.addEventListener("load", follow);
   setTimeout(follow, 1500);
 }
+
+playOneAtATime();
 
 // Outside the language provider on purpose: it has to survive a fault in the very
 // thing that would translate its message.

@@ -26,6 +26,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { rpc } from "../lib/rpc";
 import { sameStatus } from "../lib/sameStatus";
+import { reviewShown } from "../lib/importProgress";
 
 export type ItemStatus = "pending" | "uploading" | "done" | "skipped" | "failed";
 export type UploadItem = {
@@ -54,6 +55,12 @@ export type ImportState = {
   already?: number;
   /** Whether the check reads the library's content hashes; false is Proton's name-and-bytes check only. */
   byContent?: boolean;
+  /** While reviewing: photos and videos of the zips that could not be read and are left out. */
+  unreadable?: number;
+  /** While reviewing: a zip ends early (a download cut short), so the photos after that point are not in it. */
+  cutShort?: boolean;
+  /** Chosen before it started: it uploads once checked, and no review is shown. */
+  direct?: true;
 };
 
 /** One item of an export under review; see the sidecar's `ReviewItem`. */
@@ -91,11 +98,20 @@ export type UploadStatus = {
   saved?: number;
   /** How many drops held nothing to upload. */
   emptyDrops?: number;
+  /** How many files dropped or picked by name were not a photo or video, over every drop. */
+  notMedia?: number;
   /** The album being filled after the files went up, which can take a while on a big import. */
   albumStep?: { album: string; added: number; total: number };
   /** Albums the server found full, whose rest went on in "Name (2)", or that missed photos. */
   albumNotes?: AlbumNote[];
 };
+
+/** The sidecar's `importError` for an export or chosen folders with no photo or video in them. */
+export const IMPORT_NOTHING_FOUND = "nothingFound";
+export const IMPORT_STORAGE_FULL = "storageFull";
+export const IMPORT_ARCHIVE_DAMAGED = "archiveDamaged";
+export const IMPORT_SOURCE_UNREADABLE = "sourceUnreadable";
+export const IMPORT_FAILED = "failed";
 
 export type AlbumNote =
   | { kind: "split"; album: string; part: string; moved: number }
@@ -150,8 +166,15 @@ export function useUploads(onFinished: () => void) {
   const [error, setError] = useState("");
   // The last drop held no photo or video, so nothing was uploaded.
   const [nothingFound, setNothingFound] = useState(false);
+  // How many files of the last drop, dropped or picked by name, were not a photo or video.
+  const [notMedia, setNotMedia] = useState(0);
   /** The last reading, so a new drop can tell what was already in the record. */
   const latest = useRef<UploadStatus>(EMPTY);
+  /** Where a drop goes instead of Photos while a page that takes files of its own is shown. */
+  const dropTo = useRef<((paths: string[]) => void) | null>(null);
+  const divertDrops = useCallback((to: ((paths: string[]) => void) | null) => {
+    dropTo.current = to;
+  }, []);
 
   /**
    * Starts an upload, into `album` when one is given. A refusal is reported here rather than thrown: a drop is
@@ -162,6 +185,7 @@ export function useUploads(onFinished: () => void) {
     if (paths.length === 0) return;
     setError("");
     setNothingFound(false);
+    setNotMedia(0);
     try {
       // The record as it stands before this drop is added to it. Read rather than
       // assumed: reloading the window throws away this side's copy of it and not the
@@ -198,6 +222,8 @@ export function useUploads(onFinished: () => void) {
   const startImport = useCallback(async (paths: string[]) => {
     if (paths.length === 0) return;
     setError("");
+    setNothingFound(false);
+    setNotMedia(0);
     try {
       latest.current = await rpc<UploadStatus>("uploadStatus").catch(() => latest.current);
       await rpc("startImport", { paths });
@@ -209,15 +235,23 @@ export function useUploads(onFinished: () => void) {
 
   /**
    * Starts bringing in the photos of folders in My files. They download first; then, like an
-   * export, the host makes their video frames and they come up for review.
+   * export, the host makes their video frames and they come up for review, or with `direct`
+   * (the albums were chosen already) upload once checked against the library.
    */
   const startMyFilesImport = useCallback(
-    async (folders: { uid: string; name: string }[], files: { uid: string; folder: string }[], move: boolean) => {
+    async (
+      folders: { uid: string; name: string }[],
+      files: { uid: string; folder: string; album?: string | null; albumUid?: string }[],
+      move: boolean,
+      direct = false,
+    ) => {
     if (folders.length === 0 && files.length === 0) return;
     setError("");
+    setNothingFound(false);
+    setNotMedia(0);
     try {
       latest.current = await rpc<UploadStatus>("uploadStatus").catch(() => latest.current);
-      await rpc("startMyFilesImport", { folders, files, move });
+      await rpc("startMyFilesImport", { folders, files, move, direct });
       setPolling(true);
     } catch (e) {
       setError(String(e));
@@ -287,7 +321,9 @@ export function useUploads(onFinished: () => void) {
         else if (p.type === "leave") setDragging(false);
         else if (p.type === "drop") {
           setDragging(false);
-          void start(p.paths);
+          const to = dropTo.current;
+          if (to) to(p.paths);
+          else void start(p.paths);
         }
       })
       .then((stop) => {
@@ -334,6 +370,8 @@ export function useUploads(onFinished: () => void) {
       try {
         const next = await rpc<UploadStatus>("uploadStatus");
         latest.current = next;
+        const leftOut = (next.notMedia ?? 0) - (before.notMedia ?? 0);
+        if (leftOut > 0) setNotMedia(leftOut);
         // The same answer again keeps the old object, so the views reading it do not draw again.
         setStatus((before) => (sameStatus(before, next) ? before : next));
         // An export on disk: the host makes frames for its videos, then it is queued.
@@ -355,7 +393,7 @@ export function useUploads(onFinished: () => void) {
           })();
         }
         // Under review: the items once, then the library check's marks until it is done.
-        if (next.importing?.phase === "review") {
+        if (reviewShown(next.importing)) {
           const checked = next.importing.checked ?? 0;
           if (!loadingReview.current && (!reviewLoaded.current || marksAt.current !== checked)) {
             loadingReview.current = true;
@@ -388,7 +426,8 @@ export function useUploads(onFinished: () => void) {
         }
         if ((next.emptyDrops ?? 0) > (before.emptyDrops ?? 0) && next.total === before.total) {
           setPolling(false);
-          setNothingFound(true);
+          // A drop of files that are none of them photos says that instead.
+          if (leftOut <= 0) setNothingFound(true);
           return;
         }
 
@@ -423,6 +462,8 @@ export function useUploads(onFinished: () => void) {
     setStatus(EMPTY);
     latest.current = EMPTY;
     setError("");
+    setNothingFound(false);
+    setNotMedia(0);
     // Clearing the queue leaves nothing to report, so the poll goes with it. Resetting
     // the status alone left it running against a record that would never move again.
     setPolling(false);
@@ -435,9 +476,11 @@ export function useUploads(onFinished: () => void) {
     dragging,
     error,
     nothingFound,
+    notMedia,
     start,
     startImport,
     startMyFilesImport,
+    divertDrops,
     review,
     checks,
     confirmImport,

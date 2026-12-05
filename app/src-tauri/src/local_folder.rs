@@ -513,6 +513,7 @@ pub async fn local_thumbnails(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_path::TestPath;
 
     fn entry(name: &str) -> FolderEntry {
         FolderEntry { name: name.to_string(), size: 0, video: false }
@@ -578,7 +579,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn only_media_files_are_listed_and_the_order_is_the_shells() {
-        let dir = std::env::temp_dir().join(format!("pfp-folder-test-{}", local_file::staged_name()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-folder-test-{}", local_file::staged_name())));
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["IMG_2.jpg", "IMG_10.HEIC", "notes.txt", "clip.mp4", "keys.pem"] {
             std::fs::write(dir.join(name), b"x").unwrap();
@@ -594,7 +595,7 @@ mod tests {
 
     #[test]
     fn a_video_is_marked_as_one() {
-        let dir = std::env::temp_dir().join(format!("pfp-folder-test-{}", local_file::staged_name()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-folder-test-{}", local_file::staged_name())));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.jpg"), b"x").unwrap();
         std::fs::write(dir.join("b.mov"), b"xx").unwrap();
@@ -631,7 +632,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn an_ordinary_file_is_not_treated_as_a_placeholder() {
-        let dir = std::env::temp_dir().join(format!("pfp-folder-test-{}", local_file::staged_name()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-folder-test-{}", local_file::staged_name())));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.jpg");
         std::fs::write(&file, b"x").unwrap();

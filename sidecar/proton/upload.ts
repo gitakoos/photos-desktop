@@ -45,7 +45,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readdir, rm, stat } from "node:fs/promises";
 import { fileHasMotionClip } from "./motionPhoto.ts";
-import { basename, dirname, extname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { Readable } from "node:stream";
 
 import exifr from "exifr";
@@ -68,7 +68,7 @@ import {
   type ExportItem,
 } from "./importer.ts";
 import { folderAlbum, type SidecarMeta } from "./takeout.ts";
-import { downloadMyFiles, planMyFiles, sourcesToTrash } from "./myFilesImport.ts";
+import { downloadMyFiles, headCheck, planMyFiles, readDriveHead, sourcesToTrash, type ChosenMyFile } from "./myFilesImport.ts";
 import { dateFromName } from "./nameDate.ts";
 import { diag } from "./diag.ts";
 import { readMp4CreationTime } from "./mp4Date.ts";
@@ -78,32 +78,7 @@ import { contentHashOf, photoRootHashKey, type LibraryIndex } from "./importMatc
 import { freshNode } from "./dateEdit.ts";
 import { watchSlowUploads } from "./api.ts";
 import { PhotoTag, ThumbnailType } from "@protontech/drive-sdk";
-
-const IMAGE_TYPES: Record<string, string> = {
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".png": "image/png",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".avif": "image/avif",
-  ".tif": "image/tiff",
-  ".tiff": "image/tiff",
-  ".heic": "image/heic",
-  ".heif": "image/heif",
-  ".dng": "image/x-adobe-dng",
-};
-
-const VIDEO_TYPES: Record<string, string> = {
-  ".mp4": "video/mp4",
-  ".mov": "video/quicktime",
-  ".m4v": "video/x-m4v",
-  ".webm": "video/webm",
-  ".mkv": "video/x-matroska",
-  ".3gp": "video/3gpp",
-};
-
-/** sharp cannot decode these, so they upload without a thumbnail. */
-const SHARP_CANNOT_DECODE = new Set([".heic", ".heif", ".dng"]);
+import { SHARP_DECODES, extensionOf, fileMediaType, importMediaType, isImportMediaFile, isMediaFile, isRawName } from "./fileTypes.ts";
 
 /**
  * Drive photo tag ids. The server rejects anything outside 0..9, so these are the only
@@ -113,25 +88,6 @@ const TAG_SCREENSHOT = 1;
 const TAG_VIDEO = 2;
 const TAG_BURST = 7;
 const TAG_RAW = 9;
-
-/**
- * Raw stills, by extension, matching the set the Android client tags. Only `.dng` can
- * reach this today because the rest are not in `IMAGE_TYPES` and so cannot be uploaded
- * at all; listing them costs nothing and keeps the two clients agreeing if that list
- * ever grows.
- */
-const RAW_EXTENSIONS = new Set([
-  ".dng",
-  ".cr2",
-  ".cr3",
-  ".nef",
-  ".arw",
-  ".raf",
-  ".orf",
-  ".rw2",
-  ".pef",
-  ".srw",
-]);
 
 const THUMB_SMALL_PX = 512;
 const THUMB_PREVIEW_PX = 1920;
@@ -190,6 +146,12 @@ export type ImportState = {
   already?: number;
   /** Whether the check reads the library's content hashes; false is Proton's name-and-bytes check only. */
   byContent?: boolean;
+  /** While reviewing: photos and videos of the zips that could not be read and are left out. */
+  unreadable?: number;
+  /** While reviewing: a zip ends early (a download cut short), so the photos after that point are not in it. */
+  cutShort?: boolean;
+  /** The choices were made before it started: no review is shown, and it uploads once checked. */
+  direct?: true;
 };
 
 /** What happened to an album at the end of an upload, beyond the files themselves. */
@@ -220,7 +182,39 @@ export type UploadStatus = {
   saved?: number;
   /** How many drops held nothing to upload, so the window can say so rather than wait. */
   emptyDrops?: number;
+  /** How many files dropped or picked by name were left out as not a photo or video, over every drop. */
+  notMedia?: number;
 };
+
+/** The import's answer when the export or the chosen folders hold no photo or video; the window words it. */
+export const IMPORT_NOTHING_FOUND = "nothingFound";
+export const IMPORT_STORAGE_FULL = "storageFull";
+export const IMPORT_ARCHIVE_DAMAGED = "archiveDamaged";
+export const IMPORT_SOURCE_UNREADABLE = "sourceUnreadable";
+export const IMPORT_FAILED = "failed";
+
+const STORAGE_FULL_CODES = new Set(["ENOSPC", "EDQUOT"]);
+const SOURCE_UNREADABLE_CODES = new Set(["ENOENT", "EACCES", "EPERM", "EIO", "EBUSY", "ENODEV", "EISDIR"]);
+const ZIP_FAULT = /damaged, cut off or oversized zip entry|central directory|invalid .*signature|signature not found|unexpected eof/i;
+
+/** Sorts a failed import into one of the codes the window words; never carries the error's own text. */
+export function importFailureCode(e: unknown): string {
+  const chain: { code?: unknown; message?: unknown }[] = [];
+  for (let cur: unknown = e; cur && typeof cur === "object" && chain.length < 8; cur = (cur as { cause?: unknown }).cause) {
+    chain.push(cur as { code?: unknown; message?: unknown });
+  }
+  const codeOf = (x: { code?: unknown }) => (typeof x.code === "string" ? x.code : "");
+  if (chain.some((x) => STORAGE_FULL_CODES.has(codeOf(x)))) return IMPORT_STORAGE_FULL;
+  const archive = (x: { code?: unknown; message?: unknown }) =>
+    codeOf(x) === "Z_DATA_ERROR" ||
+    codeOf(x) === "Z_BUF_ERROR" ||
+    codeOf(x).startsWith("ERR_ZLIB") ||
+    (typeof x.message === "string" && ZIP_FAULT.test(x.message));
+  if (chain.some(archive)) return IMPORT_ARCHIVE_DAMAGED;
+  if (chain.some((x) => SOURCE_UNREADABLE_CODES.has(codeOf(x)))) return IMPORT_SOURCE_UNREADABLE;
+  if (chain.some((x) => x.message === IMPORT_NOTHING_FOUND)) return IMPORT_NOTHING_FOUND;
+  return IMPORT_FAILED;
+}
 
 type Group = {
   album: string | null;
@@ -404,6 +398,12 @@ const status: UploadStatus = {
 let queue: Group[] = [];
 let draining = false;
 let abort = new AbortController();
+let photosUploaded: (() => void) | null = null;
+
+/** Told after each batch that put at least one photo on Drive. */
+export function onPhotosUploaded(listener: (() => void) | null): void {
+  photosUploaded = listener;
+}
 
 export function getUploadStatus(): UploadStatus {
   return status;
@@ -495,9 +495,9 @@ export function isMediaName(name: string): boolean {
   return !!mediaTypeOf(name);
 }
 
-function mediaTypeOf(path: string): string | null {
-  const ext = extname(path).toLowerCase();
-  return IMAGE_TYPES[ext] ?? VIDEO_TYPES[ext] ?? null;
+/** The media type a file name stands for, or null for one the upload does not take. */
+export function mediaTypeOf(path: string): string | null {
+  return fileMediaType(path);
 }
 
 /**
@@ -523,7 +523,6 @@ export function photoTagsFor(mediaType: string, name: string, folder = ""): numb
   const mime = mediaType.toLowerCase();
   const lower = name.toLowerCase();
   const bucket = folder.toLowerCase();
-  const ext = extname(lower);
 
   if (
     mime.startsWith("image/") &&
@@ -533,7 +532,7 @@ export function photoTagsFor(mediaType: string, name: string, folder = ""): numb
   }
   if (mime.startsWith("video/")) tags.push(TAG_VIDEO);
   if (bucket.includes("burst") || lower.startsWith("burst")) tags.push(TAG_BURST);
-  if (RAW_EXTENSIONS.has(ext)) tags.push(TAG_RAW);
+  if (isRawName(lower)) tags.push(TAG_RAW);
 
   return tags;
 }
@@ -564,7 +563,7 @@ async function walkMedia(dir: string, out: string[], depth: number): Promise<voi
     const full = join(dir, e.name);
     if (e.isDirectory()) {
       await walkMedia(full, out, depth + 1);
-    } else if (e.isFile() && mediaTypeOf(e.name)) {
+    } else if (e.isFile() && isMediaFile(full)) {
       out.push(full);
     }
   }
@@ -584,7 +583,7 @@ function sha1Of(path: string): Promise<string> {
 /** Whether sharp can open this file itself, which is also what decides where its
  *  dimensions come from: its own reading of the file, or what the shell said. */
 function sharpCanDecode(path: string, mediaType: string): boolean {
-  return mediaType.startsWith("image/") && !SHARP_CANNOT_DECODE.has(extname(path).toLowerCase());
+  return mediaType.startsWith("image/") && SHARP_DECODES.has(extensionOf(path));
 }
 
 /**
@@ -783,7 +782,7 @@ async function videoFactsOf(path: string): Promise<ExifFacts> {
  * video reaches sharp at all. Without one the rule is exactly what it has always been:
  * stills sharp can decode get thumbnails, and anything else uploads without.
  */
-async function makeThumbnails(
+export async function makeThumbnails(
   path: string,
   mediaType: string,
   framePath?: string,
@@ -881,7 +880,7 @@ async function uploadOne(
   } = {},
 ): Promise<{ uid: string | null; duplicates: string[]; saved?: number; lighter?: boolean }> {
   const name = basename(path);
-  const mediaType = mediaTypeOf(path);
+  const mediaType = isImportMediaFile(path) ? importMediaType(path) : null;
   if (!mediaType) throw new Error("unsupported file type");
   // Already found in the library by the import's review: no second hash of the file.
   if (options.known) return { uid: null, duplicates: [options.known] };
@@ -1096,10 +1095,13 @@ async function stillInLibrary(photos: any, uid: string): Promise<boolean> {
 
 /**
  * Turns dropped paths into groups, one per album: each folder's own photos go into an album
- * named after that folder, so a folder of folders makes one album per folder.
+ * named after that folder, so a folder of folders makes one album per folder. `notMedia` counts
+ * the files dropped by name that are not a photo or video; what a folder holds besides its
+ * photos (sidecars, system files) is left out without a word.
  */
-async function planGroups(paths: string[]): Promise<Group[]> {
+export async function planGroups(paths: string[]): Promise<{ groups: Group[]; notMedia: number }> {
   const dropped: { path: string; files: string[] }[] = [];
+  let notMedia = 0;
   for (const path of paths) {
     let info;
     try {
@@ -1108,15 +1110,17 @@ async function planGroups(paths: string[]): Promise<Group[]> {
       continue;
     }
     if (info.isDirectory()) dropped.push({ path, files: await listMedia(path) });
-    else if (mediaTypeOf(path)) dropped.push({ path, files: [path] });
+    else if (isMediaFile(path)) dropped.push({ path, files: [path] });
+    else if (info.isFile()) notMedia++;
   }
-  return albumGroups(dropped).map(({ album, files }) => ({
+  const groups = albumGroups(dropped).map(({ album, files }) => ({
     album,
     files,
     startIndex: 0,
     frames: new Map(),
     media: new Map(),
   }));
+  return { groups, notMedia };
 }
 
 /**
@@ -1688,6 +1692,7 @@ async function drain(photos: any): Promise<void> {
         process.stderr.write(
           `[upload] done ${group.album ? "album" : "timeline"}: ${uploaded.length}/${group.files.length} uploaded\n`,
         );
+        if (uploaded.length > 0) photosUploaded?.();
       } finally {
         await discardFrames(group);
         if (group.staging) await releaseStaging(group.staging);
@@ -1725,7 +1730,8 @@ export function startUpload(
 ): void {
   const frames = ownFrames(given);
   void (async () => {
-    const planned = await planGroups(paths);
+    const { groups: planned, notMedia } = await planGroups(paths);
+    if (notMedia > 0) status.notMedia = (status.notMedia ?? 0) + notMedia;
     // Picked from inside an album, everything goes into that one album, the files of a
     // folder included, rather than each folder making an album of its own.
     const groups: Group[] =
@@ -1786,7 +1792,7 @@ export function startDropUpload(
   const frames = ownFrames(given);
   // Only the host's staging folder is ever consumed, so a path from anywhere else is
   // not part of a drive drop at all and is refused rather than uploaded.
-  const files = paths.filter((p) => isStagedDrop(p) && mediaTypeOf(p));
+  const files = paths.filter((p) => isStagedDrop(p) && isMediaFile(p));
   for (const p of paths) if (!files.includes(p)) void discardStaged(p);
   if (files.length === 0) return;
 
@@ -1819,10 +1825,24 @@ export function startDropUpload(
  * Folders brought in from My files: the Drive file each downloaded copy came from, the album
  * each goes into, and whether the originals go to the Drive trash once they are in Photos.
  */
-type MyFilesJob = { client: any; move: boolean; sourceOf: Map<string, string>; albumOf: Map<string, string | null> };
+type MyFilesJob = {
+  client: any;
+  move: boolean;
+  sourceOf: Map<string, string>;
+  albumOf: Map<string, string | null>;
+  albumUidOf: Map<string, string>;
+  /** Uploads as soon as the library check ends, with the albums chosen, without a review. */
+  direct: boolean;
+};
 
 /** The export made ready and waiting for the host's frames, if one is. */
-let pendingImport: { roots: string[]; staged: string[]; myFiles?: MyFilesJob } | null = null;
+let pendingImport: {
+  roots: string[];
+  staged: string[];
+  myFiles?: MyFilesJob;
+  unreadable?: number;
+  cutShort?: boolean;
+} | null = null;
 let importAbort: AbortController | null = null;
 
 /**
@@ -1844,6 +1864,8 @@ export function startImport(paths: string[]): void {
   void (async () => {
     const roots: string[] = [];
     const staged: string[] = [];
+    let unreadable = 0;
+    let cutShort = false;
     try {
       let part = 0;
       for (const path of paths) {
@@ -1852,24 +1874,26 @@ export function startImport(paths: string[]): void {
           continue;
         }
         part++;
-        const root = await unpackZip(
+        const unpacked = await unpackZip(
           path,
-          (name) => !!mediaTypeOf(name),
+          (name) => !!importMediaType(name),
           (done, total) => {
             status.importing = { phase: "unpacking", done, total, part, parts: zips.length };
           },
           controller.signal,
         );
-        staged.push(root);
-        roots.push(root);
+        staged.push(unpacked.root);
+        roots.push(unpacked.root);
+        unreadable += unpacked.unreadable;
+        cutShort ||= unpacked.cutShort;
       }
       if (controller.signal.aborted) throw new Error("cancelled");
-      pendingImport = { roots, staged };
+      pendingImport = { roots, staged, unreadable, cutShort };
       status.importing = { phase: "ready", done: 0, total: 0, part, parts: zips.length, roots };
     } catch (e) {
       for (const root of staged) await discardStagedImport(root);
       status.importing = undefined;
-      if (!controller.signal.aborted) status.importError = (e as Error).message;
+      if (!controller.signal.aborted) status.importError = importFailureCode(e);
     } finally {
       if (importAbort === controller) importAbort = null;
     }
@@ -1880,13 +1904,14 @@ export function startImport(paths: string[]): void {
  * Starts bringing in the photos and videos of folders in My files: they download into the
  * staging folder, keeping the folders, and the import then reads them as it reads an export,
  * each folder's own photos as an album named after it, through the same review. With `move`, each original goes
- * to the Drive trash once its photo is in the library. Returns at once.
+ * to the Drive trash once its photo is in the library; with `direct`, it uploads once checked, unreviewed. Returns at once.
  */
 export function startMyFilesImport(
   client: any,
   folders: { uid: string; name: string }[],
-  files: { uid: string; folder: string }[],
+  files: ChosenMyFile[],
   move: boolean,
+  direct = false,
 ): void {
   if (status.importing) throw new Error("An import is already being prepared.");
   if (folders.length === 0 && files.length === 0) return;
@@ -1900,14 +1925,16 @@ export function startMyFilesImport(
   void (async () => {
     let root: string | null = null;
     try {
-      const items = await planMyFiles(client, folders, (name) => !!mediaTypeOf(name), controller.signal, files);
-      if (items.length === 0) throw new Error("No photos or videos were found in the chosen folders.");
+      const firstBytes = headCheck(client, new Map(), (c, uid) => readDriveHead(c, uid, controller.signal));
+      const items = await planMyFiles(client, folders, (name) => !!mediaTypeOf(name), controller.signal, files, firstBytes);
+      if (items.length === 0) throw new Error(IMPORT_NOTHING_FOUND);
       const total = items.reduce((sum, item) => sum + item.size, 0);
       diag.log("myfiles", "plan", { folders: folders.length, files_chosen: files.length, items: items.length, mb: Math.round(total / 1048576), move });
       await ensureFreeSpace(total);
       root = join(importStagingDir(), `myfiles-${Date.now().toString(36)}`);
       const sourceOf = new Map<string, string>();
       const albumOf = new Map<string, string | null>();
+      const albumUidOf = new Map<string, string>();
       let done = 0;
       let fetched = 0;
       status.importing = { phase: "downloading", done: 0, total, part: 0, parts: items.length };
@@ -1918,6 +1945,7 @@ export function startMyFilesImport(
         (item, path) => {
           sourceOf.set(path, item.nodeUid);
           albumOf.set(path, item.album);
+          if (item.albumUid) albumUidOf.set(path, item.albumUid);
           done += item.size;
           fetched++;
           status.importing = { phase: "downloading", done, total, part: fetched, parts: items.length };
@@ -1927,14 +1955,14 @@ export function startMyFilesImport(
         controller.signal,
       );
       if (controller.signal.aborted) throw new Error("cancelled");
-      pendingImport = { roots: [root], staged: [root], myFiles: { client, move, sourceOf, albumOf } };
+      pendingImport = { roots: [root], staged: [root], myFiles: { client, move, sourceOf, albumOf, albumUidOf, direct } };
       status.importing = { phase: "ready", done: 0, total: 0, part: 0, parts: 0, roots: [root] };
     } catch (e) {
-      process.stderr.write(`[import] my files stopped: ${(e as Error).name}: ${(e as Error).message}
+      process.stderr.write(`[import] my files stopped: ${(e as Error).name}: ${importFailureCode(e)}
 `);
       if (root) await discardStagedImport(root);
       status.importing = undefined;
-      if (!controller.signal.aborted) status.importError = (e as Error).message;
+      if (!controller.signal.aborted) status.importError = importFailureCode(e);
     } finally {
       if (importAbort === controller) importAbort = null;
     }
@@ -1948,7 +1976,7 @@ export function startMyFilesImport(
 async function capturedAt(path: string): Promise<number> {
   const exif = await exifFactsOf(path);
   if (exif.captureTime) return exif.captureTime.getTime();
-  if ((mediaTypeOf(path) ?? "").startsWith("video/")) {
+  if ((importMediaType(path) ?? "").startsWith("video/")) {
     const recorded = await readMp4CreationTime(path).catch(() => null);
     if (recorded) return recorded.getTime();
   }
@@ -2047,15 +2075,15 @@ export function prepareImport(
 
   void (async () => {
     try {
-      const plan = await planExport(job.roots, (name) => !!mediaTypeOf(name));
+      const plan = await planExport(job.roots, (path) => isImportMediaFile(path));
+      if (job.myFiles) myFilesAlbums(plan.items, job.myFiles.albumOf, job.myFiles.albumUidOf);
       for (const item of plan.items) {
-        if (job.myFiles) item.album = job.myFiles.albumOf.get(item.file) ?? null;
         if (!item.sidecar?.takenMs) item.sidecar = { favorited: false, ...item.sidecar, takenMs: await capturedAt(item.file) };
       }
       if (plan.items.length === 0) {
         for (const frame of Object.values(frames)) await rm(frame, { force: true }).catch(() => {});
         for (const root of job.staged) await discardStagedImport(root);
-        status.importError = "No photos or videos were found in this export.";
+        status.importError = IMPORT_NOTHING_FOUND;
         status.importing = undefined;
         return;
       }
@@ -2064,7 +2092,7 @@ export function prepareImport(
         path: p.file,
         name: basename(p.file),
         album: p.album,
-        video: (mediaTypeOf(p.file) ?? "").startsWith("video/"),
+        video: (importMediaType(p.file) ?? "").startsWith("video/"),
         takenMs: p.sidecar?.takenMs,
         latitude: p.sidecar?.latitude,
         longitude: p.sidecar?.longitude,
@@ -2099,11 +2127,22 @@ export function prepareImport(
         items: items.length,
         checked: 0,
         already: 0,
+        unreadable: job.unreadable || undefined,
+        cutShort: job.cutShort || undefined,
+        ...(job.myFiles?.direct ? { direct: true as const } : {}),
       };
-      void checkReview(photos, current, library);
+      void checkReview(photos, current, library)
+        .then(() => {
+          if (job.myFiles?.direct && review === current) confirmImport(photos, [], true, true);
+        })
+        .catch((e) => {
+          if (review !== current) return;
+          discardImport();
+          status.importError = importFailureCode(e);
+        });
     } catch (e) {
       for (const root of job.staged) await discardStagedImport(root);
-      status.importError = (e as Error).message;
+      status.importError = importFailureCode(e);
       status.importing = undefined;
     }
   })();
@@ -2118,8 +2157,9 @@ const HASH_CONCURRENCY = 3;
 /**
  * Marks each reviewed item new or already in the library, by its bytes only: the library's
  * content hashes find the same file under any name, and Proton's own check by name and bytes
- * covers the rest. The same bytes twice in the export go up once. A file whose check fails
- * counts as new, and is asked about again when it uploads.
+ * covers the rest, then a lighter copy of the file this computer uploaded. The same bytes twice
+ * in the export go up once. A file whose check fails counts as new, and is asked about again
+ * when it uploads.
  */
 async function checkReview(
   photos: any,
@@ -2143,6 +2183,21 @@ async function checkReview(
   /** The library photo with these bytes: by content under any name, else by name and bytes. */
   const inLibrary = async (path: string, sha1: string): Promise<string | null> =>
     index?.sameFile(sha1) ?? (await findInLibrary(photos, path, signal, sha1));
+  // As at upload: a My files move and a Live Photo's still never go up as a lighter copy.
+  const lighterCopyCounts = !current.myFiles?.move;
+  /** The library photo a lighter copy of this file went up as from here, if still there. */
+  const lighterCopyOf = async (item: ExportItem, sha1: string): Promise<string | null> => {
+    if (!lighterCopyCounts || item.liveVideo) return null;
+    let uid: string | null;
+    try {
+      uid = compressedUploadOf(sha1);
+    } catch {
+      return null;
+    }
+    if (!uid) return null;
+    const there = index ? index.has(uid) : await stillInLibrary(photos, uid);
+    return there ? uid : null;
+  };
   /** The first item with these bytes, and what the library check found for it. */
   const firstOf = new Map<string, { index: number; found: Promise<string | null> }>();
   /** The SHA-1 of each Live video a kept still has, by its item. */
@@ -2220,7 +2275,7 @@ async function checkReview(
           // Videos of copies of this still that the export's listing merged into it, taken again below.
           const merged = item.moreVideos ?? [];
           item.moreVideos = undefined;
-          const lookup = inLibrary(item.file, sha1);
+          const lookup = inLibrary(item.file, sha1).then(async (found) => found ?? (await lighterCopyOf(item, sha1)));
           firstOf.set(sha1, { index: i, found: lookup.catch(() => null) });
           const exact = await lookup;
           if (exact) {
@@ -2373,7 +2428,7 @@ export function confirmImport(
   }
   const byAlbum = new Map<string, ExportItem[]>();
   for (const item of kept) {
-    const key = albums && item.album !== null ? `a:${item.album}` : "";
+    const key = albumGroupKey(item, albums);
     const list = byAlbum.get(key);
     if (list) list.push(item);
     else byAlbum.set(key, [item]);
@@ -2409,6 +2464,7 @@ export function confirmImport(
 
   for (const [key, list] of byAlbum) {
     const album = key ? list[0].album : null;
+    const albumUid = key ? list[0].albumUid : undefined;
     const files: string[] = [];
     const related = new Map<string, string[]>();
     const itemOf = new Map<string, number>();
@@ -2444,6 +2500,7 @@ export function confirmImport(
       fresh,
       // A move from My files trashes each original once it is in: what is kept is what went up.
       compress: !job?.move,
+      ...(albumUid ? { albumUid } : {}),
     });
   }
   // The other albums a photo was copied into, once every photo has gone up: by then each
@@ -2472,6 +2529,32 @@ export function confirmImport(
   }
   status.total = status.items.length;
   if (!draining) void drain(photos);
+}
+
+/**
+ * Puts on each staged item of a My files import the album chosen for it, in place of the one its
+ * staging folder names; a copy merged into it from another folder adds that folder's album.
+ */
+export function myFilesAlbums(
+  items: ExportItem[],
+  albumOf: ReadonlyMap<string, string | null>,
+  albumUidOf: ReadonlyMap<string, string>,
+): void {
+  const chosenFor = new Map<string, string | null>();
+  for (const item of items) if (item.album !== null) chosenFor.set(item.album, albumOf.get(item.file) ?? null);
+  for (const item of items) {
+    item.album = albumOf.get(item.file) ?? null;
+    const albumUid = albumUidOf.get(item.file);
+    if (albumUid && item.album !== null) item.albumUid = albumUid;
+    const also = (item.alsoIn ?? []).map((a) => chosenFor.get(a)).filter((a): a is string => !!a && a !== item.album);
+    item.alsoIn = also.length > 0 ? [...new Set(also)] : undefined;
+  }
+}
+
+/** Two albums of one name stay apart when each was chosen by its uid. */
+export function albumGroupKey(item: { album: string | null; albumUid?: string }, albums: boolean): string {
+  if (!albums || item.album === null) return "";
+  return item.albumUid ? `u:${item.albumUid}` : `a:${item.album}`;
 }
 
 /** A Live Photo's videos: its own, then the other ones copies of its still in the export had. */

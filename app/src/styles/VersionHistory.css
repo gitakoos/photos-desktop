@@ -1,0 +1,136 @@
+/*
+ * Photos for Proton
+ * Copyright (C) 2026 Akoos <https://akoos.eu>
+ *
+ * Source:  https://github.com/gitakoos/photos-desktop
+ * Website: https://www.photosforproton.eu
+ *
+ * This file is part of Photos for Proton.
+ *
+ * Photos for Proton is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* The versions of a file: one row each, newest first, the current one marked, the actions in a menu. */
+.vh-panel {
+  width: min(520px, 90vw);
+}
+.vh-file {
+  margin: 0 0 12px;
+  overflow: hidden;
+  color: var(--fg-dim);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vh-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(420px, 60vh);
+  margin: 0 0 12px;
+  padding: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  list-style: none;
+}
+.vh-list .vh-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 6px 8px 12px;
+  border-radius: 10px;
+}
+.vh-list .vh-row + .vh-row {
+  border-top: 0.5px solid var(--line-soft);
+}
+.vh-list .vh-row.openable {
+  cursor: pointer;
+}
+.vh-list .vh-row.openable:hover {
+  background: var(--line-hover);
+}
+.vh-list .vh-row.current {
+  background: var(--line-soft);
+}
+.vh-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.vh-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.vh-date {
+  color: var(--fg-primary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.vh-badge {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+.vh-sub {
+  overflow: hidden;
+  color: var(--fg-mute);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vh-more {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+.vh-more:hover:not(:disabled) {
+  color: var(--fg-primary);
+  background: var(--line-hover);
+}
+.vh-more:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* A row's date and line under it as placeholders, as tall as the text they stand for. */
+.vh-skel {
+  display: inline-block;
+  height: 1.15em;
+  vertical-align: middle;
+}
+.vh-skel.date {
+  width: 140px;
+}
+.vh-skel.sub {
+  width: 90px;
+}
+.vh-note {
+  margin: 0 0 10px;
+  color: var(--fg-mute);
+  font-size: 12.5px;
+}

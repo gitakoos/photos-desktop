@@ -22,12 +22,13 @@
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useThumbnails } from "../hooks/useThumbnails";
-import { CheckIcon, ChevronDownIcon, ChevronRightIcon } from "./icons";
+import { ChevronDownIcon, ChevronRightIcon } from "./icons";
+import { SelectDot } from "./SelectDot";
 import { FaceNamer } from "./FaceNamer";
 import type { LooseFace } from "../lib/localFaces";
-import { useThumbServerBase } from "../lib/thumbStore";
+import { usePreviewVersion, useThumbServerBase } from "../lib/thumbStore";
 import { faceCoverUrl } from "../lib/faceCoverUrl";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import "../styles/Library.css";
 
 /** A face's box within its photo, each edge from 0 to 1: left, top, right, bottom. */
@@ -170,7 +171,8 @@ export function FaceCover({ uid, thumb, box }: { uid: string; thumb: string; box
     setPx(side > 0 ? Math.ceil(side * (window.devicePixelRatio || 1)) : 1e6);
     return whenNear(el, () => setNear(true));
   }, []);
-  const cut = base && box && px ? faceCoverUrl(base, uid, box, px) : null;
+  const version = usePreviewVersion(uid);
+  const cut = base && box && px ? faceCoverUrl(base, uid, box, px, version) : null;
   const [cutFailed, setCutFailed] = useState<string | null>(null);
   const [cutShown, setCutShown] = useState<string | null>(null);
   const usable = near && cut && cutFailed !== cut ? cut : null;
@@ -267,10 +269,11 @@ function EntryCard({
   onToggle?: (entry: LibraryEntry, range: boolean) => void;
   onContext?: (entry: LibraryEntry, e: React.MouseEvent) => void;
 }) {
-  const t = useT();
+  const tn = useTn();
   return (
     <button
       className={`lib-card${selected ? " selected" : ""}`}
+      data-uid={onToggle ? entry.personId : undefined}
       aria-pressed={onToggle ? !!selected : undefined}
       onClick={(e) => {
         if (onToggle && (selecting || e.ctrlKey || e.metaKey || e.shiftKey)) onToggle(entry, e.shiftKey);
@@ -288,11 +291,7 @@ function EntryCard({
           : undefined
       }
     >
-      {onToggle && (
-        <span className="lib-check" aria-hidden>
-          <CheckIcon size={14} />
-        </span>
-      )}
+      {onToggle && <SelectDot checked={!!selected} />}
       {entry.cover && cover ? (
         entry.box ? (
           <span className="lib-facebox">
@@ -305,9 +304,7 @@ function EntryCard({
       <span className="lib-cardtext">
         <span className="lib-cardname">{entry.name}</span>
         <span className="lib-cardcount">
-          {t((entry.count ?? entry.uids.length) === 1 ? "common.photoCount.one" : "common.photoCount.other", {
-            count: entry.count ?? entry.uids.length,
-          })}
+          {tn("common.photoCount", entry.count ?? entry.uids.length)}
         </span>
       </span>
     </button>
@@ -612,6 +609,7 @@ function HiddenPeople({
   onShow: (entry: LibraryEntry) => Promise<void>;
 }) {
   const t = useT();
+  const tn = useTn();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const covers = useCovers(open ? people : []);
@@ -643,9 +641,7 @@ function HiddenPeople({
               <div className="lib-suggesttext">
                 <span className="lib-suggestname">{entry.name}</span>
                 <span className="lib-suggestcount">
-                  {t(entry.uids.length === 1 ? "common.photoCount.one" : "common.photoCount.other", {
-                    count: entry.uids.length,
-                  })}
+                  {tn("common.photoCount", entry.uids.length)}
                 </span>
               </div>
               <div className="lib-suggestactions">
@@ -680,6 +676,7 @@ function LooseFaces({
   onReject: (faceIds: string[]) => Promise<void>;
 }) {
   const t = useT();
+  const tn = useTn();
   const [picked, setPicked] = useState<Set<string>>(new Set());
   // A page at a time: the whole list drawn at once made scrolling People costly, for faces
   // seldom looked at down there.
@@ -712,7 +709,7 @@ function LooseFaces({
       </p>
       {picked.size > 0 && (
         <div className="lib-looseactions">
-          <span className="lib-loosecount">{t("faces.picked", { count: picked.size })}</span>
+          <span className="lib-loosecount">{tn("faces.picked", picked.size)}</span>
           <FaceNamer
             names={names}
             onName={async (name) => {
@@ -740,15 +737,13 @@ function LooseFaces({
                 <FaceCover uid={f.uid} thumb={thumbs[f.uid]!} box={f.box} />
               </span>
             ) : null}
-            <span className="lib-check" aria-hidden>
-              <CheckIcon size={14} />
-            </span>
+            <SelectDot checked={picked.has(f.faceId)} />
           </button>
         ))}
       </div>
       {loose.faces.length > shown && (
         <button className="g-chip lib-seemore" onClick={() => setShown((n) => n + LOOSE_PAGE)}>
-          {t("faces.looseShowMore", { count: Math.min(LOOSE_PAGE, loose.faces.length - shown) })}
+          {tn("faces.looseShowMore", Math.min(LOOSE_PAGE, loose.faces.length - shown))}
         </button>
       )}
     </section>
@@ -784,6 +779,7 @@ function SuggestionCards({
   onDismiss: (unnamed: LibraryEntry, named: LibraryEntry) => Promise<void>;
 }) {
   const t = useT();
+  const tn = useTn();
   const [busy, setBusy] = useState<string | null>(null);
   const covers = useCovers(useMemo(() => suggestions.flatMap((s) => [s.unnamed, s.named]), [suggestions]));
   const run = async (key: string, action: () => Promise<void>) => {
@@ -812,9 +808,7 @@ function SuggestionCards({
               <div className="lib-suggesttext">
                 <span className="lib-suggestname">{t("faces.suggestQuestion", { name: named.name })}</span>
                 <span className="lib-suggestcount">
-                  {t(unnamed.uids.length === 1 ? "common.photoCount.one" : "common.photoCount.other", {
-                    count: unnamed.uids.length,
-                  })}
+                  {tn("common.photoCount", unnamed.uids.length)}
                 </span>
               </div>
               <div className="lib-suggestactions">

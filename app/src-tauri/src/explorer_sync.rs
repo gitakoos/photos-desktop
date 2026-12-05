@@ -126,6 +126,11 @@ pub fn relative(root: &Path, path: &Path) -> Option<String> {
     path.strip_prefix(root).ok().map(|r| r.to_string_lossy().into_owned())
 }
 
+/// Whether the file put in at `path` is a photo or video the upload takes.
+fn takes_file(path: &Path) -> bool {
+    crate::file_types::is_media_file(path, &crate::local_file::extension_of(&path.to_string_lossy()))
+}
+
 /// Files that are never photos: Explorer's own and editors' scratch files.
 fn ignorable(rel: &str) -> bool {
     let name = rules::name_of(rel).to_lowercase();
@@ -388,6 +393,8 @@ fn apply(app: &tauri::AppHandle, batch: &[RawEvent]) {
     }
     let index = Index::new(crate::cloud_mount::photos_by_path());
     let mut refresh = false;
+    let deletes_to_trash = crate::cloud_mount::explorer_deletes_to_trash();
+    let mut removed_here: Vec<String> = Vec::new();
     for change in &changes {
         if let Change::Removed { rel, .. } = change {
             if marked(&MOVED_OUT, rel) {
@@ -400,11 +407,20 @@ fn apply(app: &tauri::AppHandle, batch: &[RawEvent]) {
         if !crate::cloud_mount::explorer_edits_enabled() {
             action = rules::without_edits(action);
         }
+        if let Some(photo) = rules::removed_here_only(change, &action, deletes_to_trash) {
+            removed_here.push(photo);
+            continue;
+        }
         if action == Action::Nothing {
             continue;
         }
         crate::note(app, &format!("[explorer] {}", describe(&action)));
         refresh |= run(app, &action, &album_folder(change));
+    }
+    if !removed_here.is_empty() {
+        crate::note(app, &format!("[explorer] {} removed from this PC only, kept in the library", removed_here.len()));
+        crate::keep_all::note_removed(app, &removed_here);
+        refresh = true;
     }
     if refresh {
         request_refresh(app);
@@ -670,6 +686,11 @@ fn start_upload(app: &tauri::AppHandle, rel: String, album: Option<String>, new_
         if !settled(&path) {
             return;
         }
+        // Before the album: a file that is not a photo or video makes no album for a new folder.
+        if !takes_file(&path) {
+            crate::notices::tell(&app, Notice::NotMedia);
+            return;
+        }
         let folder = rules::name_of(rules::parent_of(&rel)).to_string();
         let album = match (album, new_album) {
             (Some(uid), _) => Some((uid, folder)),
@@ -839,6 +860,28 @@ pub fn upload_waiting(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_photo_or_video_put_in_the_folder_is_taken() {
+        let dir = std::env::temp_dir().join(format!("pfp-takes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut stream = vec![0u8; 392];
+        stream[0] = 0x47;
+        stream[188] = 0x47;
+        let files: [(&str, &[u8], bool); 5] = [
+            ("IMG_1.jpg", b"\xff\xd8\xff\xe0", true),
+            ("clip.ts", &stream, true),
+            ("invoice.pdf", b"%PDF-1.7", false),
+            ("app.ts", b"export const a = 1;", false),
+            ("layers.psd", b"8BPS", false),
+        ];
+        for (name, bytes, taken) in files {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(takes_file(&path), taken, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_watcher_that_does_not_stop_in_time_goes_on_and_one_that_ended_counts_as_gone() {

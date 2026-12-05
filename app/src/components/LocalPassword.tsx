@@ -22,7 +22,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { rpc } from "../lib/rpc";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { backdropClose } from "../lib/backdrop";
 import "../styles/Confirm.css";
 import "../styles/LocalPassword.css";
@@ -74,6 +74,7 @@ export function LocalPasswordForm({
   onCancel?: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const setting = kind === "none" || change;
   const [current, setCurrent] = useState("");
   const [password, setPassword] = useState("");
@@ -97,7 +98,7 @@ export function LocalPasswordForm({
       }
       return;
     }
-    if (password.length < LOCAL_LOCK_MIN) return setError(t("protect.tooShort", { n: LOCAL_LOCK_MIN }));
+    if (password.length < LOCAL_LOCK_MIN) return setError(tn("protect.tooShort", LOCAL_LOCK_MIN));
     if (password !== repeat) return setError(t("protect.mismatch"));
     setBusy(true);
     const saved = await rpc<{ ok: boolean }>("localLockSet", { password, current: change ? current : undefined })

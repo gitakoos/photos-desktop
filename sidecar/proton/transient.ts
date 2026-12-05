@@ -25,7 +25,7 @@
 // again after a pause.
 
 /** Node's own codes for a connection that dropped, timed out or never formed. */
-const NETWORK_CODES = new Set([
+export const NETWORK_CODES = new Set([
   "ECONNRESET",
   "ECONNREFUSED",
   "ECONNABORTED",

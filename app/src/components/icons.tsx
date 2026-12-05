@@ -36,6 +36,9 @@
  * they are rather than swapped for the nearest Material shape.
  */
 
+import { useId, type ReactNode } from "react";
+import type { FileIconKind } from "../lib/filePreview";
+
 type Props = { size?: number };
 
 /** A circled i, outlined. */
@@ -243,6 +246,17 @@ export function LockIcon({ size = 16 }: Props) {
   );
 }
 
+/** A globe, outlined like the padlock: open to anyone on the Internet. */
+export function GlobeIcon({ size = 16 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18" />
+      <path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0 -18" />
+    </svg>
+  );
+}
+
 /**
  * Icons.Filled.PowerSettingsNew — quit the app. Android has no quit, so there is no
  * counterpart to match; taking it from the same Material set keeps it in step anyway.
@@ -261,6 +275,24 @@ export function FolderOpenIcon({ size = 15 }: Props) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
       <path d="M5 19l2.757 -7.351a1 1 0 0 1 .936 -.649h12.307a1 1 0 0 1 .986 1.164l-.996 5.211a2 2 0 0 1 -1.964 1.625h-14.026a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v2" />
+    </svg>
+  );
+}
+
+/** A closed folder, outlined: a folder of My files, and the page itself in the sidebar. */
+export function FolderIcon({ size = 15 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2" />
+    </svg>
+  );
+}
+
+/** A closed folder with a plus on it: a new folder made here. */
+export function NewFolderIcon({ size = 15 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 19h-7a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v3.5M16 19h6M19 16v6" />
     </svg>
   );
 }
@@ -589,6 +621,16 @@ export function CallMadeIcon({ size = 14 }: Props) {
   );
 }
 
+/** A folder with an arrow going into it, outlined: Move to a folder. */
+export function FolderMoveIcon({ size = 17 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+      <path d="M8.5 13h7M12.5 10l3 3-3 3" />
+    </svg>
+  );
+}
+
 /** Two arrows swapping, outlined: the mark on a pill that turns round when clicked. */
 export function SwapHorizIcon({ size = 14 }: Props) {
   return (
@@ -704,6 +746,16 @@ export function LabelIcon({ size = 20 }: Props) {
   );
 }
 
+/** A sheet with a folded corner, for a file: a search by file name. */
+export function FileIcon({ size = 20 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M13.5 3.5h-7a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-11Z" />
+      <path d="M13.5 3.5v5h5M8.5 13h7M8.5 16.5h7" />
+    </svg>
+  );
+}
+
 /** Trash: the lidded bin Proton Drive uses, two marks on the body. */
 export function NavTrashIcon({ size = 20 }: Props) {
   return (
@@ -711,6 +763,15 @@ export function NavTrashIcon({ size = 20 }: Props) {
       <path d="M3 6h18" />
       <path d="M19 6v14a2 2 0 0 1 -2 2H7a2 2 0 0 1 -2 -2V6m3 0V4a2 2 0 0 1 2 -2h4a2 2 0 0 1 2 2v2" />
       <path d="M10 11v6M14 11v6" />
+    </svg>
+  );
+}
+
+/** Icons.Filled.Remove */
+export function RemoveIcon({ size = 16 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+      <path d="M19 13H5v-2h14z" />
     </svg>
   );
 }
@@ -1178,17 +1239,25 @@ export function ChevronDownIcon({ size = 16 }: Props) {
   );
 }
 
-/** Icons.Outlined.CalendarMonth, for a date: the date a photo was taken, or one searched for. */
+/** A calendar page, outlined, for a date: the date a photo was taken, or one searched for. */
 export function CalendarIcon({ size = 17 }: Props) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-      <path d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.11 0 -1.99 0.9 -1.99 2L3 20a2 2 0 0 0 2 2h14c1.1 0 2 -0.9 2 -2V6c0 -1.1 -0.9 -2 -2 -2Zm0 16H5V10h14v10Zm0 -12H5V6h14v2ZM9 14H7v-2h2v2Zm4 0h-2v-2h2v2Zm4 0h-2v-2h2v2Zm-8 4H7v-2h2v2Zm4 0h-2v-2h2v2Zm4 0h-2v-2h2v2Z" />
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="3" y="5" width="18" height="17" rx="2.5" />
+      <path d="M8 3v4M16 3v4M3 10h18M8 14h.01M12 14h.01M16 14h.01M8 18h.01M12 18h.01" />
     </svg>
   );
 }
 
-/** Icons.Filled.TextFields, for sorting by name. */
-export function TextIcon({ size = 17 }: Props) {
+/** A large and a small T, for text; `filled` is Icons.Filled.TextFields, for the editor's filled tools. */
+export function TextIcon({ size = 17, filled = false }: Props & { filled?: boolean }) {
+  if (!filled) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+        <path d="M3 5h12M9 5v15M14 11h7M17.5 11v9" />
+      </svg>
+    );
+  }
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
       <path d="M2.5 4v3h5v12h3V7h5V4h-13Zm19 5h-9v3h3v7h3v-7h3V9Z" />
@@ -1241,39 +1310,50 @@ export function PhoneIcon({ size = 17 }: Props) {
   );
 }
 
-/** Icons.Filled.VisibilityOff, for hiding. */
+/** An eye struck through, outlined, for hiding. */
 export function VisibilityOffIcon({ size = 17 }: Props) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-      <path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46C3.08 8.3 1.78 10.02 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z" />
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M9.9 5.2A10 10 0 0 1 12 5c6.4 0 10 7 10 7a17.6 17.6 0 0 1-2.2 3.1M6.6 6.6C3.9 8.3 2 12 2 12s3.6 7 10 7a9.7 9.7 0 0 0 5.4-1.6M14.1 14.1a3 3 0 0 1-4.2-4.2M3 3l18 18" />
     </svg>
   );
 }
 
-/** Icons.Filled.Visibility, for showing again. */
+/** An open eye, outlined, for showing again. */
 export function VisibilityIcon({ size = 17 }: Props) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-      <path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" />
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" />
+      <circle cx="12" cy="12" r="3" />
     </svg>
   );
 }
 
-/** A place: a map pin over its point. */
+/** A place: a map pin over its point, as wide as the rest of the set. */
 export function PlaceIcon({ size = 17 }: Props) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-      <path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11Z" />
-      <circle cx="12" cy="10" r="2.4" />
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 22s-8-6.5-8-12a8 8 0 0 1 16 0c0 5.5-8 12-8 12Z" />
+      <circle cx="12" cy="10" r="3" />
     </svg>
   );
 }
 
-/** Compress: two arrows pressing in on a line. */
+/** Compress: two arrows pressing in on a line, heads wide enough to read at menu size. */
 export function CompressIcon({ size = 17 }: Props) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-      <path d="M12 3v6M9 6.5 12 9l3-2.5M12 21v-6M9 17.5l3-2.5 3 2.5M4 12h16" />
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 2v7M8 5l4 4 4-4M12 22v-7M8 19l4-4 4 4M3 12h18" />
+    </svg>
+  );
+}
+
+/** A shield with an i, outlined: taking the private details out of a photo (Android's PrivacyTip). */
+export function PrivacyTipIcon({ size = 17 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 2 4 5v6c0 5.2 3.4 9.4 8 11 4.6-1.6 8-5.8 8-11V5Z" />
+      <path d="M12 11v5M12 7.5h.01" />
     </svg>
   );
 }
@@ -1281,19 +1361,18 @@ export function CompressIcon({ size = 17 }: Props) {
 /** A collage: a frame cut into one tall and two short cells. */
 export function CollageIcon({ size = 17 }: Props) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
       <rect x="3.5" y="3.5" width="17" height="17" rx="2.5" />
       <path d="M12 3.5v17M12 11.5h8.5" />
     </svg>
   );
 }
 
-/** A GIF: a frame with the letters' place, a loop arrow in its corner. */
+/** A GIF: the letters alone, as Android draws it, tall enough to read at menu size. */
 export function GifIcon({ size = 17 }: Props) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-      <rect x="3" y="5" width="18" height="14" rx="2.5" />
-      <path d="M10 10H8.2a1 1 0 0 0-1 1v2a1 1 0 0 0 1 1H10v-1.6H9M12.5 10v4M15.5 14v-4h2.3M15.5 12h1.8" />
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M9 6H4.5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2H9v-6H6.5M12.5 6v12M16 18V6h5M16 12h4" />
     </svg>
   );
 }
@@ -1341,6 +1420,123 @@ export function PhotoCameraIcon({ size = 17 }: Props) {
     <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
       <circle cx="12" cy="12" r="3.2" />
       <path d="M9 2 7.17 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2h-3.17L15 2H9zm3 15c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5z" />
+    </svg>
+  );
+}
+
+/** A file of a known type: the page outline of `FileIcon` with the type's own mark on it. */
+export function FileTypeIcon({ kind, size = 20 }: Props & { kind: FileIconKind }) {
+  if (kind === "protonDoc") return <ProtonDocsIcon size={size} />;
+  if (kind === "protonSheet") return <ProtonSheetsIcon size={size} />;
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path
+        d="M13.5 2.5h-7a1.5 1.5 0 0 0-1.5 1.5v16a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-12.5Z"
+      />
+      <path d="M13.5 2.5v5h5" />
+      {FILE_MARKS[kind]}
+    </svg>
+  );
+}
+
+const FILE_MARKS: Record<FileIconKind, ReactNode> = {
+  protonDoc: null,
+  protonSheet: null,
+  pdf: (
+    <text x="11.9" y="17.4" fill="currentColor" stroke="none" fontSize="5.6" fontWeight="700" textAnchor="middle" fontFamily="system-ui, sans-serif">
+      PDF
+    </text>
+  ),
+  doc: <path d="M8.5 11.5h7M8.5 14.5h7M8.5 17.5h4.5" />,
+  text: <path d="M8.5 12h7M8.5 15h7M8.5 18h5" />,
+  markdown: <path d="M7.5 18v-5l2 2.4 2-2.4v5M15 13v5M13.3 16.3l1.7 1.7 1.7-1.7" />,
+  archive: <path d="M11 4v1.5M12.5 6.5v1.5M11 9v1.5M12.5 11.5v1.5M10.5 15h3v3h-3z" />,
+  audio: <path d="M10.5 17.5v-6.5l5-1v5.5M10.5 17.5a1.5 1.5 0 1 1-3 0a1.5 1.5 0 0 1 3 0M15.5 15.5a1.5 1.5 0 1 1-3 0a1.5 1.5 0 0 1 3 0" />,
+  sheet: <path d="M8 11.5h8v7h-8zM8 15h8M12 11.5v7" />,
+  slides: <path d="M8 11.5h8v5h-8zM12 16.5v2M10.5 18.5h3" />,
+  code: <path d="M10 12.5l-2.5 2.5 2.5 2.5M14 12.5l2.5 2.5-2.5 2.5" />,
+  image: <path d="M7.5 18l3-3.5 2 2.2 1.5-1.4 2.5 2.7zM14.5 12.2a1 1 0 1 1-2 0a1 1 0 0 1 2 0" />,
+  video: <path d="M10 12v6l5-3z" />,
+  file: null,
+};
+
+/** Proton Docs file icon from Proton Drive for Android (`ic_proton_docs_48`). */
+export function ProtonDocsIcon({ size = 20 }: Props) {
+  const fill = useId();
+  return (
+    <svg width={size} height={size} viewBox="0 0 48 48" aria-hidden>
+      <defs>
+        <radialGradient id={fill} gradientUnits="userSpaceOnUse" cx="4.08" cy="53.388" r="46.758">
+          <stop offset="0" stopColor="#6D4AFF" />
+          <stop offset="1" stopColor="#34B8EE" />
+        </radialGradient>
+      </defs>
+      <path
+        fill={`url(#${fill})`}
+        d="M41.5,9.125C41.5,5.745 38.755,3 35.375,3L12.625,3C9.245,3 6.5,5.745 6.5,9.125L6.5,38.875C6.5,42.255 9.245,45 12.625,45L35.375,45C38.755,45 41.5,42.255 41.5,38.875L41.5,9.125Z"
+      />
+      <path fill="#85D4F5" d="M20.5,3l10.5,0l0,10.5l-10.5,0z" />
+      <path fill="#D6F1FC" d="M35.375,3L31,3L31,13.5L41.5,13.5L41.5,9.125C41.5,5.742 38.758,3 35.375,3Z" />
+      <path fill="#85D4F5" d="M31,13.5l10.5,0l0,10.5l-10.5,0z" />
+      <path
+        fill="#ffffff"
+        d="M27.5,36.25C27.5,37.217 26.717,38 25.75,38L13.5,38C12.533,38 11.75,37.217 11.75,36.25C11.75,35.283 12.533,34.5 13.5,34.5L25.75,34.5C26.717,34.5 27.5,35.283 27.5,36.25Z"
+      />
+      <path
+        fill="#ffffff"
+        d="M22.25,29.25C22.25,30.217 21.467,31 20.5,31L13.5,31C12.533,31 11.75,30.217 11.75,29.25C11.75,28.283 12.533,27.5 13.5,27.5L20.5,27.5C21.467,27.5 22.25,28.283 22.25,29.25Z"
+      />
+    </svg>
+  );
+}
+
+/** Proton Sheets file icon from Proton Drive for Android (`ic_proton_sheets_48`). */
+export function ProtonSheetsIcon({ size = 20 }: Props) {
+  const id = useId();
+  return (
+    <svg width={size} height={size} viewBox="0 0 134 134" aria-hidden>
+      <defs>
+        <clipPath id={`${id}c`}>
+          <path d="M8.04,8.04h117.92v117.92h-117.92z" />
+        </clipPath>
+        <radialGradient id={`${id}g`} gradientUnits="userSpaceOnUse" cx="11.07" cy="149.77" r="131.46">
+          <stop offset="0" stopColor="#1B854C" />
+          <stop offset="1" stopColor="#26DA79" />
+        </radialGradient>
+      </defs>
+      <g clipPath={`url(#${id}c)`}>
+        <path
+          fill={`url(#${id}g)`}
+          d="M98.94,8.04H35.06C25.57,8.04 17.87,15.74 17.87,25.24V108.98C17.87,118.48 25.57,126.18 35.06,126.18H98.94C108.43,126.18 116.13,118.48 116.13,108.98V25.24C116.13,15.74 108.43,8.04 98.94,8.04Z"
+        />
+        <path fill="#92ECBC" d="M86.65,8.04H57.17V37.52H86.65V8.04Z" />
+        <path fill="#D4F8E4" d="M98.94,8.04H86.65V37.52H116.13V25.24C116.13,15.74 108.43,8.04 98.94,8.04Z" />
+        <path fill="#92ECBC" d="M116.13,37.52H86.65L86.65,67H116.13V37.52Z" />
+        <path
+          fill="#ffffff"
+          d="M53.96,54.41C56.7,54.41 58.91,56.63 58.91,59.36V81.77H84.15C86.88,81.77 89.1,83.98 89.1,86.72C89.1,89.45 86.88,91.67 84.15,91.67H58.91V101.34C58.91,104.08 56.7,106.29 53.96,106.29C51.22,106.29 49.01,104.08 49.01,101.34V91.67H37.45C34.72,91.67 32.5,89.45 32.5,86.72C32.5,83.98 34.72,81.77 37.45,81.77H49.01V59.36C49.01,56.63 51.22,54.41 53.96,54.41Z"
+        />
+      </g>
+    </svg>
+  );
+}
+
+/** A window split into a list and a pane at its side: My files' split view. */
+export function SplitViewIcon({ size = 17 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+      <path d="M13.5 4.5v15M6.5 9h3.5M6.5 12h3.5M6.5 15h3.5" />
+    </svg>
+  );
+}
+
+/** Two stacked panels, for a list of whole months scrolled one under another. */
+export function ViewAgendaIcon({ size = 17 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="4" y="4" width="16" height="7" rx="2" />
+      <rect x="4" y="13" width="16" height="7" rx="2" />
     </svg>
   );
 }

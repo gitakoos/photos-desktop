@@ -76,18 +76,20 @@ pub const LEGACY_APP_EXE: &str = "app.exe";
 /// can actually show: what the webview draws unaided (`sidecar/proton/download.ts`), the
 /// video containers its engine plays, and what it hands to Windows' own decoder.
 ///
-/// TIFF is in because Windows decodes it out of the box. HEIC is in although it needs
-/// Microsoft's HEIF and HEVC support, which most machines that take such photos already
-/// have, and the viewer says so plainly when they do not.
+/// Every type the upload takes (`file_types.rs`) is shown: HEIC, HEIF and JPEG XL by Windows or
+/// the app's ffmpeg, a camera RAW by Windows or the preview it embeds, and a video the engine
+/// cannot play as a copy the app's ffmpeg makes while it plays.
 ///
-/// Left out on purpose: DNG and the camera raw formats, which need the Raw Image
-/// Extension and whose owners have a dedicated editor associated anyway; Matroska (the
-/// engine has no demuxer for it at all, so it could only ever fail); 3GP (the H.263 and
-/// AMR streams those almost always carry are not playable either); and SVG, which the
-/// viewer refuses by design as the one image type that carries markup.
+/// Left out on purpose: `.ts` and `.mts`, which name TypeScript sources far more often than a
+/// video and are taken only when their content says so; and SVG, which the viewer refuses by design
+/// as the one image type that carries markup.
 const MEDIA_EXTENSIONS: &[&str] = &[
     ".jpg", ".jpeg", ".jpe", ".png", ".apng", ".gif", ".webp", ".avif", ".bmp", ".tif", ".tiff",
-    ".heic", ".heif", ".mp4", ".m4v", ".mov", ".webm",
+    ".heic", ".heif", ".hif", ".jxl", ".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".sr2",
+    ".srf", ".raf", ".orf", ".rw2", ".raw", ".pef", ".ptx", ".srw", ".erf", ".dcr", ".k25", ".kdc",
+    ".mrw", ".x3f", ".iiq", ".3fr", ".fff", ".mef", ".rwl", ".mp4", ".m4v", ".mov", ".qt", ".webm",
+    ".mkv", ".3gp", ".3gpp", ".3g2", ".avi", ".wmv", ".asf", ".mpg", ".mpeg", ".mpe", ".flv", ".ogv",
+    ".m2ts",
 ];
 
 /// The name Explorer knows the app by when it offers to open a file with it.
@@ -347,11 +349,16 @@ mod tests {
         for decoded in [".tif", ".tiff", ".heic", ".heif"] {
             assert!(MEDIA_EXTENSIONS.contains(&decoded), "{decoded} should be offered");
         }
-        // Undrawable, or drawable only for someone who already owns a better tool for
-        // it: raw needs an extension Windows does not ship, Matroska has no demuxer,
-        // 3GP neither for what it carries. SVG the viewer refuses outright.
-        for absent in [".dng", ".cr2", ".nef", ".arw", ".mkv", ".3gp", ".svg"] {
+        // SVG the viewer refuses outright, and a `.ts` or `.mts` is a source file far more often than a video.
+        for absent in [".svg", ".ts", ".mts"] {
             assert!(!MEDIA_EXTENSIONS.contains(&absent), "{absent} must not be offered");
+        }
+    }
+
+    #[test]
+    fn every_type_the_upload_takes_but_a_typescript_name_is_offered() {
+        for (ext, _) in crate::file_types::FILE_TYPES.iter().filter(|(ext, _)| !matches!(*ext, "ts" | "mts")) {
+            assert!(MEDIA_EXTENSIONS.contains(&format!(".{ext}").as_str()), ".{ext} should be offered");
         }
     }
 

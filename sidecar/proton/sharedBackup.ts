@@ -29,7 +29,7 @@ import { createHash } from "node:crypto";
 
 import { diag } from "./diag.ts";
 
-export type BackupKind = "faces" | "labels" | "search" | "hidden" | "settings" | "albumOrder";
+export type BackupKind = "faces" | "labels" | "search" | "hidden" | "settings" | "albumOrder" | "offlineEdits";
 
 export type BackupPart = {
   kind: BackupKind;

@@ -1,0 +1,56 @@
+/*
+ * Photos for Proton
+ * Copyright (C) 2026 Akoos <https://akoos.eu>
+ *
+ * Source:  https://github.com/gitakoos/photos-desktop
+ * Website: https://www.photosforproton.eu
+ *
+ * This file is part of Photos for Proton.
+ *
+ * Photos for Proton is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* A control's tip: a small rounded bubble under it, kept inside the window by its centre. */
+.app-tip {
+  position: fixed;
+  z-index: 3000;
+  max-width: 280px;
+  padding: 5px 9px;
+  /* Dark in both themes, as the viewer's chrome it mostly sits on. */
+  border: 0.5px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  background: rgba(28, 28, 30, 0.96);
+  color: rgba(255, 255, 255, 0.92);
+  box-shadow: var(--menu-shadow);
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  transform: translateX(-50%);
+  animation: app-tip-in 0.12s ease-out;
+}
+.app-tip.above {
+  transform: translate(-50%, -100%);
+}
+@keyframes app-tip-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-tip {
+    animation: none;
+  }
+}

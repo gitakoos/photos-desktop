@@ -21,7 +21,9 @@
  */
 
 import { rpc } from "./rpc";
+import type { KeptReason, SaveMode } from "./editSave";
 import type { EditorSource } from "./localFile";
+import { RAW_MEDIA_TYPES, isRawExtension } from "./fileTypes";
 
 /** The source metadata the saved copy carries, handed back by the editor at save time. */
 export type CloudEditMeta = {
@@ -36,26 +38,35 @@ export type CloudEditMeta = {
 
 /**
  * The editor's source for a cloud photo: the pixels as a same-origin data URL (so the
- * canvas can read them back), upright and capped, plus the metadata the copy keeps. The
- * same shape the local-file editor returns, so one editor component serves both.
+ * canvas can read them back), upright and at full size unless `maxEdge` caps the long side,
+ * plus the metadata the copy keeps. The same shape the local-file editor returns, so one
+ * editor component serves both.
  */
-export const cloudEditorSource = (uid: string) => rpc<EditorSource>("cloudEditorSource", { uid });
+export const cloudEditorSource = (uid: string, limit: { maxEdge?: number; maxPixels?: number } = {}, forEditor = false) =>
+  rpc<EditorSource>("cloudEditorSource", { uid, ...limit, ...(forEditor ? { forEditor: true } : {}) });
 
 /**
  * Save an edited cloud photo as a new node on the timeline, carrying the source's date,
- * place and camera, and into `albumUid` when the editor was opened from an album. Resolves
- * with the new node's uid once it has uploaded; `albumFailed` means the copy is saved but
- * not in the album. The original is never touched: Drive has no in-place overwrite for a photo.
+ * place and camera, and into `albumUid` when the editor was opened from an album. With
+ * `source`, the photo it was made of, it takes over every album, the favourite and the labels
+ * of that photo, and for "replace" takes its place, the original going to the Drive trash.
+ * `albumFailed`: an album would not take it; `kept`: the original could not be replaced and stayed.
  */
-export const saveCloudEdit = (jpegBase64: string, meta: CloudEditMeta, albumUid?: string) =>
-  rpc<{ uid: string; albumFailed?: boolean }>("saveCloudEdit", { jpegBase64, meta, albumUid });
+export const saveCloudEdit = (jpegBase64: string, meta: CloudEditMeta, albumUid?: string, source?: { uid: string; mode: SaveMode }) =>
+  rpc<{ uid: string; mode?: SaveMode; albumFailed?: boolean; kept?: KeptReason }>("saveCloudEdit", {
+    jpegBase64,
+    meta,
+    albumUid,
+    sourceUid: source?.uid,
+    mode: source?.mode,
+  });
 
 /**
- * Whether the cloud editor can open this photo. The sidecar decodes with sharp, which has
- * no decoder for HEIC, HEIF or DNG, so the Edit button is hidden for those rather than
- * offering an edit that would fail. Everything the web engine draws, sharp can decode.
+ * Whether the cloud editor can open this photo. The sidecar decodes with sharp, and a HEIC, HEIF,
+ * JPEG XL or BMP with the app's ffmpeg; nothing there decodes a camera RAW, so choosing Edit on
+ * one says so (`isRawPhoto`) instead of opening an editor that would fail.
  */
-const UNEDITABLE_MEDIA = new Set(["image/heic", "image/heif", "image/x-adobe-dng"]);
+const UNEDITABLE_MEDIA = new Set(["image/dng", ...RAW_MEDIA_TYPES]);
 const EDITABLE_EXT = new Set([
   "jpg",
   "jpeg",
@@ -67,13 +78,26 @@ const EDITABLE_EXT = new Set([
   "bmp",
   "tif",
   "tiff",
+  "heic",
+  "heif",
+  "hif",
+  "jxl",
 ]);
+
+function extensionOf(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+export function isRawPhoto(mediaType: string | null | undefined, name: string): boolean {
+  const mt = (mediaType ?? "").toLowerCase().split(";")[0].trim();
+  return UNEDITABLE_MEDIA.has(mt) || isRawExtension(extensionOf(name));
+}
 
 export function isEditableImage(mediaType: string | null | undefined, name: string): boolean {
   const mt = (mediaType ?? "").toLowerCase().split(";")[0].trim();
-  if (UNEDITABLE_MEDIA.has(mt)) return false;
+  const ext = extensionOf(name);
+  if (isRawPhoto(mt, name)) return false;
   if (mt.startsWith("image/")) return true;
-  const dot = name.lastIndexOf(".");
-  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
   return EDITABLE_EXT.has(ext);
 }

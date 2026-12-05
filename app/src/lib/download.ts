@@ -159,7 +159,7 @@ export async function downloadPhotos(
  */
 export function downloadMessage(
   result: DownloadResult,
-): { key: string; vars?: Record<string, number> } | null {
+): { key: string; vars?: Record<string, number>; n?: number } | null {
   switch (result.mode) {
     case "cancelled":
       return null;
@@ -168,11 +168,11 @@ export function downloadMessage(
       if (result.kept < result.total) {
         return { key: "download.donePartial", vars: { ok: result.kept, total: result.total } };
       }
-      return { key: "download.done", vars: { count: result.kept } };
+      return { key: "download.done", n: result.kept };
     case "saved":
       if (result.failed > 0) {
         return { key: "download.partial", vars: { ok: result.ok, failed: result.failed } };
       }
-      return { key: "download.saved", vars: { count: result.ok } };
+      return { key: "download.saved", n: result.ok };
   }
 }

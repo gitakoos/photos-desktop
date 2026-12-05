@@ -31,7 +31,8 @@ import { dirname, resolve, sep } from "node:path";
 import { diag } from "./diag.ts";
 import { activeRevisionOf, nodeName } from "./nodes.ts";
 import { SDK_STALL_MS, StallError } from "./stallGuard.ts";
-import { openDownloader } from "./downloadSlots.ts";
+import { openDownloader, openSeekable } from "./downloadSlots.ts";
+import { HEAD_BYTES, headMatches, needsHead } from "./fileTypes.ts";
 import { folderAlbum } from "./takeout.ts";
 
 /** A photo or video of My files, as the picker shows it. */
@@ -49,6 +50,12 @@ export type MyFolderListing = {
   files: MyFileEntry[];
 };
 
+/**
+ * A file chosen on its own, with the name of the folder it is in. `album`, when given, is the
+ * album the user chose for it instead of the folder's: a name, or null for none.
+ */
+export type ChosenMyFile = { uid: string; folder: string; album?: string | null; albumUid?: string };
+
 /** One file to bring in: where it is on Drive, where it goes under the staging folder. */
 export type MyFileItem = {
   nodeUid: string;
@@ -56,6 +63,7 @@ export type MyFileItem = {
   rel: string;
   /** The album it goes into: the one named after the Drive folder it is in, or none. */
   album: string | null;
+  albumUid?: string;
   size: number;
   /** When the file was last changed, as the device that put it on Drive said. */
   modifiedMs: number | null;
@@ -84,6 +92,59 @@ export const CHECK_BUDGET_MS = 1500;
 
 /** A look into the folders that ran out of time; what it learned is kept for the next. */
 class OutOfTime extends Error {}
+
+/**
+ * Whether a file whose name passed is what its name says, for the names other files share (`.ts`
+ * is also TypeScript source, `.raw` also many devices' dumps).
+ */
+export type HeadCheck = (uid: string, name: string) => Promise<boolean>;
+
+/** Every file whose name passed is taken, its content told only after its download. */
+export const byNameAlone: HeadCheck = async () => true;
+
+/** The first `HEAD_BYTES` of a Drive file, read in a range; null when it cannot be read in ranges. */
+export async function readDriveHead(client: any, uid: string, signal?: AbortSignal): Promise<Uint8Array | null> {
+  const opened = await openSeekable(client, uid, signal);
+  if (!opened) return null;
+  try {
+    await opened.stream.seek(0);
+    const parts: Uint8Array[] = [];
+    let have = 0;
+    while (have < HEAD_BYTES) {
+      const { value, done } = await opened.stream.read(HEAD_BYTES - have);
+      if (value?.byteLength) {
+        parts.push(value);
+        have += value.byteLength;
+      }
+      if (done || !value?.byteLength) break;
+    }
+    return Buffer.concat(parts);
+  } finally {
+    opened.close();
+  }
+}
+
+/**
+ * A HeadCheck reading the first bytes of each file in a range before anything is downloaded,
+ * each file once while `kept` lives. A file whose first bytes cannot be read that way is taken,
+ * and told after its download as an export's files are; it is asked again the next time.
+ */
+export function headCheck(
+  client: any,
+  kept: Map<string, boolean> = new Map(),
+  read: (client: any, uid: string) => Promise<Uint8Array | null> = readDriveHead,
+): HeadCheck {
+  return async (uid, name) => {
+    if (!needsHead(name)) return true;
+    const known = kept.get(uid);
+    if (known !== undefined) return known;
+    const head = await read(client, uid).catch(() => null);
+    if (head === null) return true;
+    const taken = headMatches(name, head);
+    kept.set(uid, taken);
+    return taken;
+  };
+}
 
 /**
  * Whether each of these folders holds a photo or video somewhere, a few looked into at once,
@@ -181,11 +242,24 @@ export async function listMyFolder(
   return listing;
 }
 
-const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
+const RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
+
+/** The longest name given, in UTF-16 units: under the 255 a Windows name may hold, with room for " (2)". */
+export const SAFE_NAME_MAX = 200;
+
+/** `name` cut to `max` UTF-16 units, its extension kept when it is short, never inside a surrogate pair. */
+function shortened(name: string, max: number): string {
+  if (name.length <= max) return name;
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 && name.length - dot <= 16 ? name.slice(dot) : "";
+  let stem = name.slice(0, max - ext.length);
+  if (/[\ud800-\udbff]$/.test(stem)) stem = stem.slice(0, -1);
+  return stem.replace(/[. ]+$/, "") + ext;
+}
 
 /** A name made safe to be a file or folder name on Windows. */
 export function safeName(name: string): string {
-  let out = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/, "");
+  let out = shortened(name, SAFE_NAME_MAX).replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/, "");
   if (!out || out === "." || out === "..") out = "_";
   if (RESERVED.test(out)) out = `_${out}`;
   return out;
@@ -201,7 +275,8 @@ export async function planMyFiles(
   folders: { uid: string; name: string }[],
   isMedia: (name: string) => boolean,
   signal?: AbortSignal,
-  files: { uid: string; folder: string }[] = [],
+  files: ChosenMyFile[] = [],
+  check: HeadCheck = byNameAlone,
 ): Promise<MyFileItem[]> {
   const items: MyFileItem[] = [];
   const tops = new Set<string>();
@@ -220,7 +295,7 @@ export async function planMyFiles(
         const name = nodeName(node);
         if (name.startsWith(".")) continue;
         if (isFolder(node)) await walk(node.uid, `${path}/${safeName(name)}`, name);
-        else if (isFile(node) && isMedia(name)) {
+        else if (isFile(node) && isMedia(name) && (await check(node.uid, name))) {
           items.push({ nodeUid: node.uid, rel: uniqueRel(`${path}/${safeName(name)}`, rels), album, size: sizeOf(node), modifiedMs: modifiedOf(node) });
         }
       }
@@ -234,7 +309,7 @@ export async function planMyFiles(
     taken.add(file.uid);
     const node = await client.getNode(file.uid);
     const name = nodeName(node);
-    if (!isFile(node) || !isMedia(name)) continue;
+    if (!isFile(node) || !isMedia(name) || !(await check(node.uid, name))) continue;
     let top = byFolder.get(file.folder);
     if (!top) {
       top = safeName(file.folder || "My files");
@@ -242,8 +317,15 @@ export async function planMyFiles(
       tops.add(top.toLowerCase());
       byFolder.set(file.folder, top);
     }
-    const album = folderAlbum(file.folder || "My files");
-    items.push({ nodeUid: node.uid, rel: uniqueRel(`${top}/${safeName(name)}`, rels), album, size: sizeOf(node), modifiedMs: modifiedOf(node) });
+    const album = file.album === undefined ? folderAlbum(file.folder || "My files") : file.album?.trim() || null;
+    items.push({
+      nodeUid: node.uid,
+      rel: uniqueRel(`${top}/${safeName(name)}`, rels),
+      album,
+      ...(album !== null && file.albumUid ? { albumUid: file.albumUid } : {}),
+      size: sizeOf(node),
+      modifiedMs: modifiedOf(node),
+    });
   }
   return items;
 }
@@ -293,7 +375,8 @@ export async function downloadMyFiles(
  * `stallMs` is given up, and what it wrote is removed.
  */
 async function downloadOne(client: any, uid: string, dest: string, stallMs: number, signal?: AbortSignal): Promise<void> {
-  const file = await open(dest, "w");
+  // Made new or not at all: a file that turned up there since the plan is never written over, nor removed.
+  const file = await open(dest, "wx");
   let last = Date.now();
   let timer: ReturnType<typeof setInterval> | undefined;
   try {

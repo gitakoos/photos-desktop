@@ -507,6 +507,42 @@ function* attractSteps(
 }
 
 /**
+ * A regroup never just takes a name off a face: a face that was with a named person before it and
+ * now sits in no named group, or in none at all, goes back to that person, unless it was said not
+ * to be them. A face the regroup moved to another named person stays there. A person left with no
+ * group gets one, numbered past every id in use, in the order of each person's first such face.
+ */
+export function keepNamedOwners(
+  oldNamePerFace: (string | null)[],
+  assignment: Int32Array,
+  clusterName: Map<number, string>,
+  blockedNames: (Set<string> | undefined)[] = [],
+): { assignment: Int32Array; names: Map<number, string> } {
+  const result = Int32Array.from(assignment);
+  const names = new Map(clusterName);
+  const clusterOf = new Map<string, number>();
+  for (const cid of [...clusterName.keys()].sort((a, b) => a - b)) {
+    const name = clusterName.get(cid)!;
+    if (!clusterOf.has(name)) clusterOf.set(name, cid);
+  }
+  let next = 0;
+  for (const v of assignment) if (v >= next) next = v + 1;
+  for (const v of clusterName.keys()) if (v >= next) next = v + 1;
+  for (let i = 0; i < result.length; i++) {
+    const name = oldNamePerFace[i];
+    if (name === null || clusterName.has(result[i]) || blockedNames[i]?.has(name)) continue;
+    let target = clusterOf.get(name);
+    if (target === undefined) {
+      target = next++;
+      clusterOf.set(name, target);
+      names.set(target, name);
+    }
+    result[i] = target;
+  }
+  return { assignment: result, names };
+}
+
+/**
  * "Is this <name>?": each unnamed group offered to the named person its direction is closest
  * to, when that clears `threshold`, best first.
  */

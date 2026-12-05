@@ -58,6 +58,15 @@ export type HiddenState = {
 /** The Drive link id of a uid, `volume~link`; a bare link id stays as it is. */
 export const linkOf = (uid: string): string => uid.slice(uid.lastIndexOf("~") + 1);
 
+/** Proton's body code for "the item asked for does not exist". */
+const NOT_EXISTS_CODE = 2501;
+
+/** Drive's own word that an item does not exist; a dropped connection, a stall or a refusal never counts. */
+export function isGoneOnDrive(e: unknown): boolean {
+  const err = (e && typeof e === "object" ? e : {}) as { name?: unknown; code?: unknown };
+  return err.name === "NotFoundAPIError" || Number(err.code) === NOT_EXISTS_CODE;
+}
+
 const empty = (): Saved => ({ v: 1, photos: {}, albums: {}, shown: { photos: {}, albums: {} }, members: {} });
 
 export class HiddenStore {
@@ -172,6 +181,30 @@ export class HiddenStore {
     if (added.length === 0) return;
     s.members[link] = [...before, ...added];
     this.write();
+  }
+
+  /**
+   * A hidden album that no longer exists: its photos, but for the `destroyed` ones, stay hidden
+   * one by one, and the album leaves the list as shown again, so another device's copy follows.
+   * The photos are hidden in the same write as the album leaves, so nothing is ever shown between.
+   * Answers whether anything changed.
+   */
+  albumGone(albumUid: string, at = Date.now(), destroyed: (uid: string) => boolean = () => false): boolean {
+    const s = this.get();
+    const link = linkOf(albumUid);
+    if (!(link in s.albums)) return false;
+    for (const uid of s.members[link] ?? []) {
+      const photo = linkOf(uid);
+      if (destroyed(uid) || photo in s.photos) continue;
+      s.photos[photo] = at;
+      delete s.shown.photos[photo];
+    }
+    delete s.albums[link];
+    s.shown.albums[link] = at;
+    delete s.members[link];
+    this.albumUids.delete(link);
+    this.write();
+    return true;
   }
 
   /** The hidden albums' uids, for reading their photos again. */

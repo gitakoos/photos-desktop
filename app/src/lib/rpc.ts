@@ -59,6 +59,7 @@ const TIMEOUT_MS: Record<string, number> = {
   getAlbumPhotos: 5 * MINUTE,
   getAlbumPhotoUids: 5 * MINUTE,
   listTrashed: 5 * MINUTE,
+  myFilesTrashed: 5 * MINUTE,
   // The same, behind the background lane's sweeps.
   listTrashedAhead: 10 * MINUTE,
   getShared: 5 * MINUTE,
@@ -72,6 +73,16 @@ const TIMEOUT_MS: Record<string, number> = {
   // A Live Photo's clip, or the one cut out of a motion photo's file.
   getMotionClip: 5 * MINUTE,
   saveEditedMedia: 60 * MINUTE,
+  myFilesSaveEditedVideo: 60 * MINUTE,
+  // A cloud photo edit at full size: the original down to the editor, the edited copy up to Drive.
+  // Given up on early, a save that is still uploading reads as failed and is saved twice.
+  cloudEditorSource: 15 * MINUTE,
+  saveCloudEdit: 30 * MINUTE,
+  myFilesEditorSource: 15 * MINUTE,
+  myFilesSaveEditedPhoto: 30 * MINUTE,
+  myFilesSaveEditedPhotoCopy: 30 * MINUTE,
+  myFilesSaveText: 10 * MINUTE,
+  myFilesRestoreVersion: 5 * MINUTE,
   // The video editor following and stopping its own Drive download: short answers.
   videoEditProgress: MINUTE,
   videoEditCancel: MINUTE,
@@ -101,6 +112,9 @@ const TIMEOUT_MS: Record<string, number> = {
   // Reads every chosen photo's node for the date editor; a big selection takes a while.
   dateEditInfo: 10 * MINUTE,
   metaInfo: 10 * MINUTE,
+  // A walk under the chosen My files folders, and a trash of a large selection there.
+  myFilesPlan: 10 * MINUTE,
+  myFilesTrash: 15 * MINUTE,
 };
 
 /** Rejects if `work` has not settled within `ms`, and never leaves a timer behind. */

@@ -20,7 +20,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { rpc } from "./rpc";
 
 /**
@@ -45,6 +45,13 @@ import { rpc } from "./rpc";
  * cross a separator), nothing but our own staged files is ever written there, and the
  * sidecar deletes each one as soon as the viewer moves off it.
  *
+ * A format the engine cannot draw takes one of those routes too. The sidecar turns a
+ * TIFF into a JPEG itself, and a HEIC or HEIF with the app's ffmpeg away from Windows. On
+ * Windows a HEIC, HEIF or DNG is staged as a file marked `decode`, and the host decodes it
+ * (through Windows, or a HEIF the OS cannot read through the app's ffmpeg) into a JPEG in
+ * the same folder, deleting the staged original once read. That JPEG is released the same
+ * way as the rest.
+ *
  * The CSP grant for both is on `img-src` only: the webview may draw them, and may not
  * fetch, script, frame or style from them. No other filesystem access is opened
  * anywhere in the app.
@@ -52,12 +59,90 @@ import { rpc } from "./rpc";
 type OriginalStatus =
   | { state: "loading" }
   | { state: "ready"; via: "memory"; token: string; size: number; mime: string }
-  | { state: "ready"; via: "file"; path: string; size: number }
+  | { state: "ready"; via: "file"; path: string; size: number; decode?: string }
   | { state: "unsupported" }
   | { state: "error" };
 
 /** Must match `VIEW_SCHEME` in the host. */
 const VIEW_SCHEME = "pfpview";
+
+/** Must match `ERR_NO_CODEC` in the host. */
+const ERR_NO_CODEC = "decode_preview/no-codec";
+
+/** Must match `ERR_DECODE_FAILED` in the host. */
+const ERR_DECODE_FAILED = "decode_staged_original/failed";
+
+/** Codec families (the sidecar's `decode`) this session stops fetching: the host has no decoder for them. */
+const noCodec = new Set<string>();
+
+// A missing HEVC codec can fail past the call that reports `ERR_NO_CODEC`, so repeated failures count too.
+const FAILURES_FOR_NO_CODEC = 2;
+const failures = new Map<string, number>();
+
+/**
+ * Only what the host reports as a codec failure counts; a decode cut short by the viewer leaving never does,
+ * nor a camera RAW's, which needs no codec and fails only for a file whose embedded preview is too small.
+ */
+function noteDecodeFailure(family: string, error: string): void {
+  if (family === "raw") return;
+  if (error.includes(ERR_NO_CODEC)) {
+    noCodec.add(family);
+    return;
+  }
+  if (!error.includes(ERR_DECODE_FAILED)) return;
+  const failed = (failures.get(family) ?? 0) + 1;
+  failures.set(family, failed);
+  if (failed >= FAILURES_FOR_NO_CODEC) noCodec.add(family);
+}
+
+let decoded: { uid: string; url: string } | null = null;
+
+// One at a time: a decode finishing late would otherwise replace, and delete, the newer one in the host's single slot.
+let decoding: Promise<unknown> = Promise.resolve();
+
+function decodeStaged(
+  uid: string,
+  path: string,
+  family: string,
+  cancelled: () => boolean,
+): Promise<string | null> {
+  const run = decoding.then(async () => {
+    if (cancelled()) return null;
+    let url: string;
+    let name: string;
+    try {
+      ({ url, name } = await invoke<{ url: string; name: string }>("decode_staged_original", { path }));
+    } catch (e) {
+      if (!cancelled()) {
+        noteDecodeFailure(family, String(e));
+        reportHostDecode(uid, null);
+      }
+      return null;
+    }
+    failures.delete(family);
+    decoded = { uid, url };
+    if (!cancelled()) {
+      reportHostDecode(uid, name);
+      return url;
+    }
+    releaseDecoded(uid);
+    return null;
+  });
+  decoding = run.catch(() => {});
+  return run;
+}
+
+/** Copy text reads the full-size JPEG the host made rather than the preview; null lets it stop waiting for one. */
+function reportHostDecode(uid: string, name: string | null): void {
+  void rpc("originalDecoded", { uid, name }).catch(() => {});
+}
+
+function releaseDecoded(uid: string): void {
+  if (decoded?.uid !== uid) return;
+  const { url } = decoded;
+  decoded = null;
+  void invoke("release_decoded_original", { url }).catch(() => {});
+}
 
 // The transfer runs inside the sidecar, off the channel, so its progress is polled the
 // way a save-to-folder run is. It starts brisk, so a small photo upgrades almost at
@@ -94,17 +179,22 @@ let asked: string | null = null;
  * Fetch one photo's original and return a URL the webview can draw, or `null` when
  * there is nothing better to show than the preview.
  *
- * `null` is an ordinary outcome, not an error: it is what a format the engine cannot
- * decode (HEIC, RAW, most TIFF) reports, and what a failed or abandoned transfer
- * reports. Every caller treats it the same way — keep the preview, say nothing.
+ * `null` is an ordinary outcome, not an error: it is what a format nothing here can
+ * decode reports (RAW the OS has no codec for), and what a failed or
+ * abandoned transfer or decode reports. Every caller keeps the preview; the viewer says
+ * the full size cannot be shown.
  *
  * A photo kept offline settles on the very first call: its bytes are already in the
  * sealed store, so there is nothing to transfer and nothing to poll for.
  *
  * `cancelled` is polled between round-trips so stepping to another photo drops this
- * one promptly rather than after the current transfer finishes.
+ * one promptly rather than after the current transfer finishes. A photo of My files is let in by its own `start`.
  */
-export async function fetchOriginal(uid: string, cancelled: () => boolean): Promise<string | null> {
+export async function fetchOriginal(
+  uid: string,
+  cancelled: () => boolean,
+  start: "getOriginal" | "myFilesOriginal" = "getOriginal",
+): Promise<string | null> {
   const deadline = Date.now() + POLL_TIMEOUT_MS;
   let every = POLL_MS;
   while (!cancelled()) {
@@ -118,9 +208,12 @@ export async function fetchOriginal(uid: string, cancelled: () => boolean): Prom
       asked = uid;
       // The first call starts the transfer and every later one reads it back, so this
       // one method both kicks off and polls.
-      status = await rpc<OriginalStatus>("getOriginal", { uid });
+      status = await rpc<OriginalStatus>(start, { uid, noCodec: [...noCodec] });
     } catch {
       return null;
+    }
+    if (status.state === "ready" && status.via === "file" && status.decode) {
+      return decodeStaged(uid, status.path, status.decode, cancelled);
     }
     if (status.state === "ready") {
       // Tauri builds the scheme's URL for the platform, so neither route has to know
@@ -140,7 +233,8 @@ export async function fetchOriginal(uid: string, cancelled: () => boolean): Prom
 
 /**
  * Drop a photo's original: the sidecar's in-memory copy, or the staged file when it
- * took that route. Either way it is a decrypted photo, so this goes out as soon as the
+ * took that route, and the host's decoded picture of it when it has one. Each is a
+ * decrypted photo, so this goes out as soon as the
  * viewer steps away or closes rather than waiting for the next one to displace it.
  * Naming the photo means a release that races a step to the next one cannot take the
  * new photo's copy with it.
@@ -154,7 +248,21 @@ export async function fetchOriginal(uid: string, cancelled: () => boolean): Prom
  * that, by the sweep the host runs at startup.
  */
 export function releaseOriginal(uid: string): void {
+  releaseDecoded(uid);
   if (asked !== uid) return;
   asked = null;
   void rpc("releaseOriginal", { uid }).catch(() => {});
+}
+
+/**
+ * Whether the viewer is left on the preview of `uid` for good: its original came back as
+ * nothing better than the preview, or arrived and could not be drawn.
+ */
+export function originalUnavailable(
+  uid: string,
+  original: { uid: string; url: string | null } | null,
+  undrawable: string | null,
+): boolean {
+  if (original?.uid !== uid) return false;
+  return original.url === null || undrawable === uid;
 }

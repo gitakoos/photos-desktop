@@ -1,0 +1,376 @@
+/*
+ * Photos for Proton
+ * Copyright (C) 2026 Akoos <https://akoos.eu>
+ *
+ * Source:  https://github.com/gitakoos/photos-desktop
+ * Website: https://www.photosforproton.eu
+ *
+ * This file is part of Photos for Proton.
+ *
+ * Photos for Proton is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* An add that failed, above the tiles. */
+.cmp-error {
+  margin: 0 0 12px;
+  color: var(--error);
+  font-size: 13px;
+}
+
+/* The list of computers: a name, its last sync and its system. */
+.cmp-list .mfv-row {
+  grid-template-columns: minmax(0, 1fr) 160px 120px;
+}
+
+/* This computer among the account's computers: a pill in the tile's corner, or after the name in the list. */
+.cmp-here {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-wash);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.cmp-here.inline {
+  position: static;
+  flex: none;
+  margin-left: 8px;
+}
+
+/* A synced folder's state: a mark in the tile's corner, the way a pinned file shows it. */
+.cmp-mark {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 0.5px solid var(--border);
+  color: var(--fg-dim);
+  pointer-events: none;
+}
+.cmp-mark.inline {
+  position: static;
+  flex: none;
+  margin-left: 6px;
+}
+.cmp-mark.synced {
+  color: var(--status-synced);
+}
+.cmp-mark.syncing {
+  color: var(--accent);
+}
+.cmp-mark.syncing svg {
+  animation: cmp-spin 1.1s linear infinite;
+}
+.cmp-mark.error {
+  color: var(--error);
+}
+@keyframes cmp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.cmp-state {
+  flex: none;
+  margin-left: 8px;
+  color: var(--fg-dim);
+  font-size: 12px;
+  font-weight: 400;
+}
+.cmp-state.error {
+  color: var(--error);
+}
+
+/* The dialog that sets what a synced folder leaves out. */
+.cf-panel.ad-picker.mfp-mv.cmp-dlg {
+  height: auto;
+  max-height: min(86vh, 760px);
+}
+.cmp-dlg-path {
+  margin-bottom: 2px;
+}
+.cmp-dlg-size {
+  margin: 0;
+  color: var(--fg-mute);
+  font-size: 12.5px;
+}
+.cmp-dlg-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 14px -4px 0;
+  padding: 0 4px;
+  scrollbar-width: thin;
+}
+.cmp-dlg-switch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  cursor: pointer;
+}
+.cmp-dlg-switch .st-switch {
+  margin-top: 0;
+}
+.cmp-dlg-hint {
+  margin: 10px 0 0;
+  color: var(--fg-mute);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.mfp-mv-tree.cmp-tree {
+  flex: none;
+  height: 240px;
+  margin: 8px 0 0;
+  padding: 2px 4px;
+  border: 0.5px solid var(--border);
+  border-radius: 9px;
+}
+.cmp-tree-pick {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 8px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.cmp-tree-pick > svg {
+  flex: none;
+  color: var(--accent);
+}
+.cmp-tree-row.off .cmp-tree-pick > svg {
+  color: var(--fg-mute);
+}
+.cmp-tree-row.off .mfp-mv-name {
+  text-decoration: line-through;
+}
+.cmp-check {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.cmp-tree-size {
+  flex: none;
+  color: var(--fg-mute);
+  font-size: 12px;
+}
+.cmp-dlg-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 12px 0 0 -4px;
+  padding: 4px 8px 4px 2px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--fg-soft);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cmp-dlg-more:hover {
+  background: var(--line-soft);
+}
+.cmp-dlg-more svg {
+  transition: transform 0.15s ease;
+}
+.cmp-dlg-more.open svg {
+  transform: rotate(90deg);
+}
+.cmp-rules-text {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 0.5px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--fg-primary);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-size: 12.5px;
+  resize: vertical;
+}
+.cmp-rules-text:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.cmp-examples {
+  margin: 10px 0 0;
+  display: grid;
+  gap: 4px;
+}
+.cmp-example {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.cmp-example dt {
+  flex: 0 0 120px;
+}
+.cmp-example dd {
+  margin: 0;
+  color: var(--fg-dim);
+}
+.cmp-example code {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--pill-bg);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+}
+.cmp-dlg-foot {
+  margin-top: 16px;
+}
+.cmp-dlg-foot .cf-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.cmp-mark.held {
+  color: var(--error);
+}
+
+/* Conflicts and held deletes, one line each above the folders. */
+.cmp-banners {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 14px;
+}
+.cmp-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px 8px 12px;
+  border-radius: 10px;
+  background: var(--accent-wash);
+  color: var(--fg-primary);
+  font-size: 13.5px;
+}
+.cmp-banner > svg {
+  flex: none;
+  color: var(--accent);
+}
+.cmp-banner.warn > svg {
+  color: var(--error);
+}
+.cmp-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The tree's items a written rule leaves out: unticked, dimmed, not to be ticked from here. */
+.cmp-tree-row.ruled .cmp-tree-pick {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* The conflicts, each with its three ways out. */
+.cf-panel.ad-picker.cmp-dlg.cmp-conflicts {
+  width: min(720px, 92vw);
+}
+.cmp-conflict-list {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  max-height: 52vh;
+  scrollbar-width: thin;
+}
+.cmp-conflict {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 2px;
+  border-top: 0.5px solid var(--border);
+}
+.cmp-conflict > svg {
+  flex: none;
+  color: var(--fg-dim);
+}
+.cmp-conflict-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+}
+.cmp-conflict-name,
+.cmp-conflict-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmp-conflict-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+.cmp-conflict-sub {
+  color: var(--fg-mute);
+  font-size: 12px;
+}
+.cmp-conflict-acts {
+  flex: none;
+  display: flex;
+  gap: 6px;
+}
+
+/* Another computer's folder kept in sync here, under this computer's own. */
+.cmp-foreign {
+  margin: 18px 0 0;
+}
+.cmp-foreign-title {
+  margin: 0 0 8px;
+  color: var(--fg-dim);
+  font-size: 13px;
+  font-weight: 600;
+}
+.cmp-foreign-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+}
+.cmp-foreign-row:hover,
+.cmp-foreign-row.ctx {
+  background: var(--line-soft);
+}
+.cmp-foreign-row > svg {
+  flex: none;
+  color: var(--accent);
+}
+.cmp-foreign-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+.cmp-foreign-from {
+  flex: none;
+  color: var(--fg-mute);
+  font-size: 12px;
+}

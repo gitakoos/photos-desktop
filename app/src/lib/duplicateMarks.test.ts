@@ -21,7 +21,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { canMark, picksFrom, toggleMark, type Marks } from "./duplicateMarks";
+import { canMark, marksFromPicked, picksFrom, toggleMark, type Marks } from "./duplicateMarks";
 
 const group = { key: "a|b|c", uids: ["a", "b", "c"] };
 
@@ -46,5 +46,36 @@ describe("marking duplicate copies", () => {
       [other.key, new Set(["x", "y"])],
     ]);
     expect(picksFrom(marks, [group, other])).toEqual([{ uids: ["a", "b", "c"], keep: ["a", "c"] }]);
+  });
+});
+
+describe("marking by a band over the page", () => {
+  const other = { key: "x|y", uids: ["x", "y"] };
+  const shape = (marks: Marks) => Object.fromEntries([...marks].map(([k, v]) => [k, [...v]]));
+
+  it("marks the copies the band swept", () => {
+    expect(shape(marksFromPicked(new Map(), [group], new Set(["b", "c"])))).toEqual({ "a|b|c": ["b", "c"] });
+  });
+
+  it("keeps the first copy when the band swept a whole group", () => {
+    expect(shape(marksFromPicked(new Map(), [group], new Set(["a", "b", "c"])))).toEqual({ "a|b|c": ["b", "c"] });
+  });
+
+  it("keeps the copy that was kept before when the band swept the rest too", () => {
+    const before: Marks = new Map([[group.key, new Set(["a", "b"])]]);
+
+    expect(shape(marksFromPicked(before, [group], new Set(["a", "b", "c"])))).toEqual({ "a|b|c": ["a", "b"] });
+  });
+
+  it("drops a group with nothing picked", () => {
+    const before: Marks = new Map([[group.key, new Set(["a"])]]);
+
+    expect(shape(marksFromPicked(before, [group], new Set()))).toEqual({});
+  });
+
+  it("leaves groups outside the page as they were", () => {
+    const before: Marks = new Map([[other.key, new Set(["x"])]]);
+
+    expect(shape(marksFromPicked(before, [group], new Set(["a"])))).toEqual({ "x|y": ["x"], "a|b|c": ["a"] });
   });
 });

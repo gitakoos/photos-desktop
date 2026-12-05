@@ -39,6 +39,17 @@
   box-shadow: var(--dialog-shadow);
 }
 
+/* Three buttons in one row: Cancel on the left, the two choices on the right. */
+.cf-panel.wide {
+  width: min(520px, 90vw);
+}
+.cf-panel.wide .cf-actions {
+  flex-wrap: nowrap;
+}
+.cf-panel.wide .cf-btn.cancel {
+  margin-right: auto;
+}
+
 .cf-title {
   margin: 0 0 8px;
   font-size: 16px;

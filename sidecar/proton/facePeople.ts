@@ -39,6 +39,7 @@ import {
   MIN_FACES_TO_SHOW_PERSON,
   dot,
   isNameableCluster,
+  keepNamedOwners,
   meanDirection,
   resolveClusterNames,
   runPausable,
@@ -114,7 +115,7 @@ export async function regroupAll(store: FaceStore, isActive: () => boolean = () 
   const base = await clusterFaces(samples, undefined, undefined, check);
   const voted = resolveClusterNames(oldPerson, confirmed, base, names);
   const split = splitOutUnclaimedNames(confirmed, base, voted);
-  const final = await attractToNamedClustersAsync(
+  const attracted = await attractToNamedClustersAsync(
     samples.map((s) => s.embedding),
     samples.map((s) => s.score),
     split.assignment,
@@ -123,9 +124,16 @@ export async function regroupAll(store: FaceStore, isActive: () => boolean = () 
     FACE_CLUSTER_THRESHOLD,
     blocked,
   );
+  const kept = keepNamedOwners(
+    oldPerson.map((old) => (old === null ? null : (names.get(old) ?? null))),
+    attracted,
+    split.names,
+    blocked,
+  );
+  const final = kept.assignment;
   // A face marked as not someone never stays with them.
   for (let i = 0; i < final.length; i++) {
-    const name = split.names.get(final[i]);
+    const name = kept.names.get(final[i]);
     if (name !== undefined && blocked[i]?.has(name) && confirmed[i] !== name) final[i] = -1;
   }
   // A change the user made meanwhile is not lost under a grouping that did not see it.
@@ -146,7 +154,7 @@ export async function regroupAll(store: FaceStore, isActive: () => boolean = () 
   const assign: Record<string, string> = {};
   for (const [cluster, members] of groups) {
     if (cluster < 0) continue;
-    const name = split.names.get(cluster) ?? null;
+    const name = kept.names.get(cluster) ?? null;
     let id: string | null = null;
     if (name) {
       id = oldIdByName.get(name) ?? null;

@@ -25,15 +25,20 @@
 // carry a link, and what the SDK is asked to do about it.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import {
   acceptInvitation,
+  cleanEmails,
   declineInvitation,
   getSharingInfo,
   invitePeople,
   listInvitations,
+  pickShareClient,
   removePerson,
   removePublicLink,
+  resendInvitation,
+  setEditorsCanShare,
+  setPersonRole,
   setPublicLink,
   stopSharing,
 } from "./sharing.ts";
@@ -44,6 +49,11 @@ const PHOTO_UID = `${OWN_VOLUME}~photo-1`;
 const ALBUM_UID = `${OWN_VOLUME}~album-1`;
 // A node shared with the user lives on the volume of whoever owns it.
 const FOREIGN_UID = "vol-theirs~photo-9";
+// My files sits on a volume of its own, the Drive client's.
+const FILES_VOLUME = "vol-files";
+const FILES_ROOT_UID = `${FILES_VOLUME}~root`;
+const FILE_UID = `${FILES_VOLUME}~file-1`;
+const FOLDER_UID = `${FILES_VOLUME}~folder-1`;
 
 /** The generated secret is 12 characters, which is what marks a link updatable. */
 const SECRET = "abcdefghijkl";
@@ -62,16 +72,18 @@ type Calls = { method: string; args: any[] }[];
  * every time. Keeping that here is the only way a test can tell a setting that
  * was carried over from one that was quietly dropped.
  */
-function makePhotos(opts: { type?: string; sharing?: any; shareResult?: any } = {}) {
+function makePhotos(opts: { type?: string; sharing?: any; shareResult?: any; space?: "files" } = {}) {
   const calls: Calls = [];
   let sharing = opts.sharing;
   const photos: any = {
     calls,
     getNode: async (uid: string) => {
       calls.push({ method: "getNode", args: [uid] });
-      return { uid, type: opts.type ?? "photo" };
+      return { uid, type: opts.type ?? (opts.space === "files" ? "file" : "photo") };
     },
-    getMyPhotosRootFolder: async () => ({ uid: ROOT_UID }),
+    resendInvitation: async (uid: string, invitationUid: string) => {
+      calls.push({ method: "resendInvitation", args: [uid, invitationUid] });
+    },
     getSharingInfo: async (uid: string) => {
       calls.push({ method: "getSharingInfo", args: [uid] });
       return sharing;
@@ -105,6 +117,8 @@ function makePhotos(opts: { type?: string; sharing?: any; shareResult?: any } = 
       return undefined;
     },
   };
+  if (opts.space === "files") photos.getMyFilesRootFolder = async () => ({ uid: FILES_ROOT_UID });
+  else photos.getMyPhotosRootFolder = async () => ({ uid: ROOT_UID });
   return photos;
 }
 
@@ -261,6 +275,13 @@ describe("the link's password and expiry", () => {
   /** The settings the last `shareNode` was handed. */
   const sentLink = (photos: any) => named(photos, "shareNode").at(-1)!.args[1].urlAccess;
 
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 11, 1) });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("creates a link carrying a password", async () => {
     const photos = makePhotos();
     const info = await setPublicLink(photos, PHOTO_UID, { customPassword: PASSWORD });
@@ -396,9 +417,9 @@ describe("people", () => {
     };
     const info = await getSharingInfo(makePhotos({ sharing }), PHOTO_UID);
     expect(info.people).toEqual([
-      { uid: "m1", email: "member@proton.me", role: "editor", state: "member" },
-      { uid: "i1", email: "invited@proton.me", role: "viewer", state: "invited" },
-      { uid: "x1", email: "outside@example.com", role: "viewer", state: "external" },
+      { uid: "m1", email: "member@proton.me", role: "editor", state: "member", canChangeRole: true },
+      { uid: "i1", email: "invited@proton.me", role: "viewer", state: "invited", canChangeRole: true },
+      { uid: "x1", email: "outside@example.com", role: "viewer", state: "external", canChangeRole: true },
     ]);
   });
 
@@ -410,12 +431,10 @@ describe("people", () => {
     });
   });
 
-  it("treats any role other than editor as viewer", async () => {
+  it("refuses a role other than viewer or editor without calling the SDK", async () => {
     const photos = makePhotos();
-    await invitePeople(photos, PHOTO_UID, ["someone@example.com"], "admin");
-    expect(named(photos, "shareNode")[0].args[1]).toEqual({
-      users: [{ email: "someone@example.com", role: "viewer" }],
-    });
+    await expect(invitePeople(photos, PHOTO_UID, ["someone@example.com"], "admin")).rejects.toThrow("SHARE_BAD_ROLE");
+    expect(named(photos, "shareNode")).toHaveLength(0);
   });
 
   it("removes one person by address, whoever they are to the share", async () => {
@@ -576,5 +595,284 @@ describe("invitations to someone else's photos", () => {
       { method: "acceptInvitation", args: ["share-1~inv-1"] },
       { method: "rejectInvitation", args: ["share-2~inv-2"] },
     ]);
+  });
+});
+
+describe("My files", () => {
+  it("shares a file of the user's own My files through the Drive client, with a viewer link only", async () => {
+    const info = await getSharingInfo(makePhotos({ space: "files" }), FILE_UID);
+    expect(info.canShare).toBe(true);
+    expect(info.supportsPublicLink).toBe(true);
+    expect(info.linkRoles).toEqual(["viewer"]);
+  });
+
+  it("offers a folder a link that can also let people edit", async () => {
+    const info = await getSharingInfo(makePhotos({ space: "files", type: "folder" }), FOLDER_UID);
+    expect(info.linkRoles).toEqual(["viewer", "editor"]);
+  });
+
+  it("offers nothing on a folder from someone else's volume", async () => {
+    const drive = makePhotos({ space: "files", type: "folder" });
+    const info = await getSharingInfo(drive, "vol-theirs~folder-9");
+    expect(info.canShare).toBe(false);
+    expect(info.linkRoles).toEqual([]);
+    expect(named(drive, "getSharingInfo")).toHaveLength(0);
+  });
+
+  // Drive refuses to share the root of My files itself.
+  it("offers nothing on the root of My files, and refuses a change to it", async () => {
+    const drive = makePhotos({ space: "files", type: "folder" });
+    const info = await getSharingInfo(drive, FILES_ROOT_UID);
+    expect(info.canShare).toBe(false);
+    expect(info.isRoot).toBe(true);
+    await expect(invitePeople(drive, FILES_ROOT_UID, ["a@b.com"], "viewer")).rejects.toThrow("SHARE_ROOT");
+    expect(named(drive, "shareNode")).toHaveLength(0);
+  });
+
+  it("creates an editor link on a folder when asked", async () => {
+    const drive = makePhotos({ space: "files", type: "folder" });
+    const info = await setPublicLink(drive, FOLDER_UID, { role: "editor" });
+    expect(named(drive, "shareNode")[0].args[1].urlAccess.role).toBe("editor");
+    expect(info.publicLink?.role).toBe("editor");
+  });
+
+  it("refuses an editor link on a file", async () => {
+    const drive = makePhotos({ space: "files" });
+    await expect(setPublicLink(drive, FILE_UID, { role: "editor" })).rejects.toThrow("SHARE_BAD_ROLE");
+    expect(named(drive, "shareNode")).toHaveLength(0);
+  });
+
+  it("keeps a folder link's editor role when only its password changes", async () => {
+    const drive = makePhotos({ space: "files", type: "folder", sharing: linkResult(URL_WITH_SECRET, { role: "editor" }) });
+    await setPublicLink(drive, FOLDER_UID, { customPassword: "secret words" });
+    expect(named(drive, "shareNode")[0].args[1].urlAccess.role).toBe("editor");
+  });
+
+  it("lets editors share on once a share exists", async () => {
+    const drive = makePhotos({ space: "files", type: "folder", sharing: emptyResult() });
+    expect((await getSharingInfo(drive, FOLDER_UID)).canSetEditorsCanShare).toBe(true);
+    await setEditorsCanShare(drive, FOLDER_UID, true);
+    expect(named(drive, "shareNode")[0].args[1]).toEqual({ editorsCanShare: true });
+  });
+
+  // On a node with no share the SDK would make an empty one just to hold the setting.
+  it("refuses the editors setting on a node that is not shared", async () => {
+    const drive = makePhotos({ space: "files", type: "folder" });
+    expect((await getSharingInfo(drive, FOLDER_UID)).canSetEditorsCanShare).toBe(false);
+    await expect(setEditorsCanShare(drive, FOLDER_UID, true)).rejects.toThrow("SHARE_NOT_SHARED");
+    expect(named(drive, "shareNode")).toHaveLength(0);
+  });
+
+  it("never offers the editors setting on a photo or an album", async () => {
+    const info = await getSharingInfo(makePhotos({ type: "album", sharing: emptyResult() }), ALBUM_UID);
+    expect(info.canSetEditorsCanShare).toBe(false);
+  });
+});
+
+describe("which client shares a node", () => {
+  const photos = makePhotos();
+  const drive = makePhotos({ space: "files" });
+
+  it("picks the photos client for a node on the photos volume, without making the Drive client", async () => {
+    const files = vi.fn(() => drive);
+    expect(await pickShareClient(photos, files, PHOTO_UID)).toBe(photos);
+    expect(files).not.toHaveBeenCalled();
+  });
+
+  it("picks the Drive client for a node of My files", async () => {
+    expect(await pickShareClient(photos, () => drive, FILE_UID)).toBe(drive);
+  });
+
+  it("leaves a node on neither volume with the photos client, which reports it as not ours", async () => {
+    expect(await pickShareClient(photos, () => drive, FOREIGN_UID)).toBe(photos);
+  });
+});
+
+describe("people's roles and invitations", () => {
+  const shared = () => ({
+    ...emptyResult(),
+    members: [
+      { uid: "m1", inviteeEmail: "member@proton.me", role: "viewer" },
+      { uid: "m2", inviteeEmail: "admin@proton.me", role: "admin" },
+    ],
+    protonInvitations: [{ uid: "i1", inviteeEmail: "invited@proton.me", role: "viewer" }],
+    nonProtonInvitations: [{ uid: "x1", inviteeEmail: "outside@example.com", role: "editor" }],
+  });
+
+  it("makes a member an editor through the SDK's own role update", async () => {
+    const drive = makePhotos({ space: "files", sharing: shared() });
+    await setPersonRole(drive, FILE_UID, "Member@Proton.me", "editor");
+    expect(named(drive, "shareNode")[0].args[1]).toEqual({ users: [{ email: "member@proton.me", role: "editor" }] });
+  });
+
+  it("changes a pending invitation's role the same way", async () => {
+    const photos = makePhotos({ type: "album", sharing: shared() });
+    await setPersonRole(photos, ALBUM_UID, "outside@example.com", "viewer");
+    expect(named(photos, "shareNode")[0].args[1]).toEqual({ users: [{ email: "outside@example.com", role: "viewer" }] });
+  });
+
+  // The SDK invites an address it does not already list, so a role change must never reach it for one.
+  it("refuses to change the role of someone not on the share, rather than inviting them", async () => {
+    const drive = makePhotos({ space: "files", sharing: shared() });
+    await expect(setPersonRole(drive, FILE_UID, "stranger@example.com", "editor")).rejects.toThrow("SHARE_NO_PERSON");
+    expect(named(drive, "shareNode")).toHaveLength(0);
+  });
+
+  it("leaves an admin's role alone", async () => {
+    const drive = makePhotos({ space: "files", sharing: shared() });
+    expect((await getSharingInfo(drive, FILE_UID)).people.find((p) => p.uid === "m2")?.canChangeRole).toBe(false);
+    await expect(setPersonRole(drive, FILE_UID, "admin@proton.me", "viewer")).rejects.toThrow("SHARE_NO_PERSON");
+    expect(named(drive, "shareNode")).toHaveLength(0);
+  });
+
+  it("leaves the role of an outside invitee who has since joined Proton alone, so no second invitation goes out", async () => {
+    const sharing = {
+      ...emptyResult(),
+      nonProtonInvitations: [{ uid: "x2", inviteeEmail: "joined@example.com", role: "viewer", state: "userRegistered" }],
+    };
+    const drive = makePhotos({ space: "files", sharing });
+    expect((await getSharingInfo(drive, FILE_UID)).people[0].canChangeRole).toBe(false);
+    await expect(setPersonRole(drive, FILE_UID, "joined@example.com", "editor")).rejects.toThrow("SHARE_NO_PERSON");
+    expect(named(drive, "shareNode")).toHaveLength(0);
+  });
+
+  it("refuses an admin role", async () => {
+    const drive = makePhotos({ space: "files", sharing: shared() });
+    await expect(setPersonRole(drive, FILE_UID, "member@proton.me", "admin")).rejects.toThrow("SHARE_BAD_ROLE");
+  });
+
+  it("resends a pending invitation by its uid", async () => {
+    const drive = makePhotos({ space: "files", sharing: shared() });
+    await resendInvitation(drive, FILE_UID, "x1");
+    expect(named(drive, "resendInvitation")[0].args).toEqual([FILE_UID, "x1"]);
+  });
+
+  it("refuses to resend to a member who already accepted", async () => {
+    const drive = makePhotos({ space: "files", sharing: shared() });
+    await expect(resendInvitation(drive, FILE_UID, "m1")).rejects.toThrow("SHARE_NO_PERSON");
+    expect(named(drive, "resendInvitation")).toHaveLength(0);
+  });
+
+  it("sends the invitation's note along with it, trimmed", async () => {
+    const drive = makePhotos({ space: "files" });
+    await invitePeople(drive, FILE_UID, ["a@example.com"], "viewer", "  The trip photos  ");
+    expect(named(drive, "shareNode")[0].args[1]).toEqual({
+      users: [{ email: "a@example.com", role: "viewer" }],
+      emailOptions: { clearTextMessage: "The trip photos" },
+    });
+  });
+
+  it("refuses a note longer than Drive takes", async () => {
+    const drive = makePhotos({ space: "files" });
+    await expect(invitePeople(drive, FILE_UID, ["a@example.com"], "viewer", "x".repeat(501))).rejects.toThrow(
+      "SHARE_BAD_MESSAGE",
+    );
+  });
+});
+
+describe("addresses to invite", () => {
+  it("trims them and keeps each once, whatever its case", () => {
+    expect(cleanEmails([" a@example.com", "A@Example.com", "b@example.com "])).toEqual(["a@example.com", "b@example.com"]);
+  });
+
+  it("refuses one that is not shaped like an address", () => {
+    expect(() => cleanEmails(["a@example.com", "not an address"])).toThrow("SHARE_BAD_EMAIL");
+  });
+
+  it("refuses an empty list", () => {
+    expect(() => cleanEmails([])).toThrow("SHARE_BAD_EMAIL");
+  });
+
+  it("refuses something other than a list of strings", () => {
+    expect(() => cleanEmails("a@example.com")).toThrow("SHARE_BAD_EMAIL");
+    expect(() => cleanEmails([42])).toThrow("SHARE_BAD_EMAIL");
+  });
+
+  it("takes twenty at once and refuses twenty-one", () => {
+    const twenty = Array.from({ length: 20 }, (_, i) => `p${i}@example.com`);
+    expect(cleanEmails(twenty)).toHaveLength(20);
+    expect(() => cleanEmails([...twenty, "p20@example.com"])).toThrow("SHARE_BAD_EMAIL");
+  });
+});
+
+describe("a link's limits", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 11, 1) });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("takes a password of fifty characters and refuses fifty-one", async () => {
+    await setPublicLink(makePhotos(), PHOTO_UID, { customPassword: "p".repeat(50) });
+    const photos = makePhotos();
+    await expect(setPublicLink(photos, PHOTO_UID, { customPassword: "p".repeat(51) })).rejects.toThrow(
+      "SHARE_BAD_PASSWORD",
+    );
+    expect(named(photos, "shareNode")).toHaveLength(0);
+  });
+
+  it("refuses an expiry already past", async () => {
+    await expect(setPublicLink(makePhotos(), PHOTO_UID, { expiration: Date.UTC(2026, 10, 30) })).rejects.toThrow(
+      "SHARE_BAD_EXPIRY",
+    );
+  });
+
+  it("takes an expiry ninety days ahead and refuses one further", async () => {
+    await setPublicLink(makePhotos(), PHOTO_UID, { expiration: Date.UTC(2027, 2, 1, 23, 59) });
+    await expect(setPublicLink(makePhotos(), PHOTO_UID, { expiration: Date.UTC(2027, 2, 3) })).rejects.toThrow(
+      "SHARE_BAD_EXPIRY",
+    );
+  });
+});
+
+describe("a failed call", () => {
+  const failing = (e: any) => {
+    const photos = makePhotos();
+    photos.getSharingInfo = async () => {
+      throw e;
+    };
+    return photos;
+  };
+  const quietly = async (work: () => Promise<unknown>) => {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      return await work().catch((e) => e);
+    } finally {
+      spy.mockRestore();
+    }
+  };
+
+  it("reports a connection the server never answered as offline", async () => {
+    const e: any = new Error("connect");
+    e.code = "ENOTFOUND";
+    const thrown: any = await quietly(() => getSharingInfo(failing(e), PHOTO_UID));
+    expect(thrown.message).toBe("SHARE_OFFLINE");
+  });
+
+  // A busy or failing server is not a lost connection, and the view must not lock up as if it were.
+  it("passes a server error on as it is", async () => {
+    const e: any = new Error("Internal error");
+    e.name = "ServerError";
+    e.status = 503;
+    const thrown: any = await quietly(() => getSharingInfo(failing(e), PHOTO_UID));
+    expect(thrown.message).toBe("Internal error");
+  });
+});
+
+describe("a dropped connection", () => {
+  it("comes back as offline, so the view can say so", async () => {
+    const photos = makePhotos();
+    photos.getSharingInfo = async () => {
+      const e: any = new Error("fetch failed");
+      e.name = "ConnectionError";
+      throw e;
+    };
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      await expect(getSharingInfo(photos, PHOTO_UID)).rejects.toThrow("SHARE_OFFLINE");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

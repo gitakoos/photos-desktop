@@ -70,18 +70,24 @@ describe("the date a photo gets in the date editor", () => {
 
 describe("errorText", () => {
   const t = (key: string, vars?: Record<string, string | number>) => `[${key}${vars ? ` ${JSON.stringify(vars)}` : ""}]`;
+  const tn = (key: string, n: number) => `${n} (${key})`;
 
   it("words a photo still being changed in the window's language, and shows other reasons as given", () => {
-    expect(errorText({ uid: "a", error: "This photo is still being changed.", code: "busy" }, t)).toBe("[dateEdit.busy]");
-    expect(errorText({ uid: "a", error: "The original could not be moved to the trash" }, t)).toBe("The original could not be moved to the trash");
+    expect(errorText({ uid: "a", error: "This photo is still being changed.", code: "busy" }, t, tn)).toBe("[dateEdit.busy]");
+    expect(errorText({ uid: "a", error: "The original could not be moved to the trash" }, t, tn)).toBe("The original could not be moved to the trash");
+  });
+
+  it("words a file type whose place cannot be changed in the window's language", () => {
+    expect(errorText({ uid: "a", error: "This file type cannot be changed", code: "type" }, t, tn)).toBe("[placeEdit.type]");
+  });
+
+  it("words a copy that could not be kept hidden in the window's language", () => {
+    expect(errorText({ uid: "a", error: "The new copy could not be kept hidden", code: "notHidden" }, t, tn)).toBe("[dateEdit.notHidden]");
   });
 
   it("words a paused run with the count of photos left, in the window's language", () => {
-    expect(errorText({ uid: "paused", error: "Drive stopped answering", code: "paused", left: 7 }, t)).toBe(
-      '[dateEdit.paused {"photos":"[common.photoCount.other {\\"count\\":7}]"}]',
-    );
-    expect(errorText({ uid: "paused", error: "Drive stopped answering", code: "paused", left: 1 }, t)).toBe(
-      '[dateEdit.paused {"photos":"[common.photoCount.one {\\"count\\":1}]"}]',
+    expect(errorText({ uid: "paused", error: "Drive stopped answering", code: "paused", left: 7 }, t, tn)).toBe(
+      '[dateEdit.paused {"photos":"7 (common.photoCount)"}]',
     );
   });
 });

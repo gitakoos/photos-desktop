@@ -159,7 +159,7 @@
   flex: 0 1 420px;
 }
 /* The Labels page the picker's label chips open, over the picker, hung from its right corner. */
-.ap-labels {
+.cm.fp.ap-labels {
   z-index: 1300;
   transform-origin: top right;
 }

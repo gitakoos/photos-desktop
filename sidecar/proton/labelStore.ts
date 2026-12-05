@@ -115,6 +115,13 @@ export function rekeyLabels(state: LabelState, oldKey: string, newKey: string, a
   return true;
 }
 
+/** Gives the link of a copy the labels a photo carries, the photo keeping its own. Answers whether the copy changed. */
+export function copyLabels(state: LabelState, fromKey: string, toKey: string, at: number): boolean {
+  const from = state.photos[fromKey];
+  if (fromKey === toKey || !from || from.l.length === 0) return false;
+  return setLabels(state, toKey, [...(state.photos[toKey]?.l ?? []), ...from.l], at);
+}
+
 /**
  * Adds `labels` to each photo of `keys` after the ones it carries, as far as there is room.
  * Answers how many photos changed and how many could not take every label.

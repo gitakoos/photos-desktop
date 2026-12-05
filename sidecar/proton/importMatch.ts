@@ -51,6 +51,7 @@ export function contentHashOf(sha1: string, hashKey: Uint8Array): string {
 
 export class LibraryIndex {
   private readonly byContent = new Map<string, string>();
+  private readonly library: ReadonlySet<string>;
   private readonly complete: boolean;
   private readonly empty: boolean;
 
@@ -67,6 +68,7 @@ export class LibraryIndex {
     private readonly isHidden: (uid: string) => boolean = () => false,
   ) {
     const library = new Set(uids);
+    this.library = library;
     this.complete = uids.every((u) => listed.has(u));
     this.empty = uids.length === 0;
     for (const [uid, hash] of contentHashes) {
@@ -91,6 +93,11 @@ export class LibraryIndex {
   sameFile(sha1: string): string | null {
     if (!this.hashKey) return null;
     return this.byContent.get(contentHashOf(sha1, this.hashKey)) ?? null;
+  }
+
+  /** Whether the photo `uid` is in the library now. */
+  has(uid: string): boolean {
+    return this.library.has(uid);
   }
 
   hidden(uid: string): boolean {

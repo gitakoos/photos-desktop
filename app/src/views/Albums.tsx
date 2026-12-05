@@ -32,8 +32,11 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { photoSpan } from "../lib/albumSpan";
+import { cachedMediaType } from "../lib/mediaTypes";
+import { isVideo } from "../lib/tags";
 import { invoke } from "@tauri-apps/api/core";
 import { rpc } from "../lib/rpc";
+import { useFollowOpenPhoto } from "../lib/viewerFollow";
 import { downloadMessage, downloadPhotos, type SaveProgress } from "../lib/download";
 import { pinOffline, unpinOffline } from "../lib/offline";
 import { DownloadProgress } from "../components/DownloadProgress";
@@ -63,13 +66,20 @@ import { Marquee, SelectionBar, useSelection } from "../hooks/useSelection";
 import { Lightbox } from "../components/Lightbox";
 import { Confirm } from "../components/Confirm";
 import { ContextMenu, type MenuAction, type MenuAt } from "../components/ContextMenu";
-import { AlbumPicker, NameDialog } from "../components/AlbumDialogs";
+import { photoMenu as photoMenuRows } from "../lib/photoMenu";
+import { offeredFor, photoRowsFor } from "../lib/hiddenActions";
+import { contextTarget, menuPoint, opensSelectionMenu } from "../lib/contextTarget";
+import { AlbumPhotoLossDialog, AlbumPicker, NameDialog } from "../components/AlbumDialogs";
+import { SelectDot } from "../components/SelectDot";
+import { albumAddMessage } from "../lib/albumAdd";
+import { albumBulkOffer, keepShown, photosToDownload, runInTurn, sortDeletes } from "../lib/albumBulk";
 import { ShareDialog } from "../components/ShareDialog";
 import {
   CalendarIcon,
   PlaceIcon,
   CompressIcon,
   CloudIcon,
+  DeleteForeverIcon,
   DownloadIcon,
   DragHandleIcon,
   FolderOpenIcon,
@@ -78,16 +88,22 @@ import {
   LibraryAddIcon,
   LibraryRemoveIcon,
   OfflinePinIcon,
+  OpenInNewIcon,
   ShareIcon,
   TextIcon,
   TrashIcon,
+  PrivacyTipIcon,
   VisibilityOffIcon,
 } from "../components/icons";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { isWindows } from "../lib/platform";
 import { locale } from "../lib/format";
+import { monthYearLabel } from "../lib/scrollPills";
 import { dropPreview, prefetchAfter } from "../lib/previewStore";
+import { closestTo } from "../lib/eventTarget";
 
+/** What an action works on: the standing selection, or photos a menu was opened on outside it. */
+type Acting = string[] | "selection";
 const PREFETCH_RADIUS = 2;
 
 export type Album = {
@@ -145,6 +161,7 @@ export function Albums({
   favoriteUids,
   onFavoriteChanged,
   hidden,
+  bandStart,
 }: {
   cellSize: number;
   /** The album LIST card min-width in px, from the shell's album zoom (Ctrl+wheel). */
@@ -224,9 +241,18 @@ export function Albums({
    * What is hidden: a hidden album stays off the list, and a hidden photo out of any album
    * that is not itself hidden. A hidden album, opened from the Hidden page, shows them all.
    */
-  hidden?: { isPhoto: (uid: string) => boolean; isAlbum: (uid: string) => boolean; version: number };
+  hidden?: {
+    isPhoto: (uid: string) => boolean;
+    isAlbum: (uid: string) => boolean;
+    version: number;
+    /** Moves albums into Hidden; the list's selection offers it only when this is given. */
+    set?: (kind: "albums", uids: string[], hidden: boolean) => Promise<void>;
+  };
+  /** Filled with the open album's band start, which the shell hands every press on its scroll area, so a band starts below the last row too. */
+  bandStart?: { current: ((e: MouseEvent) => void) | null };
 }) {
   const t = useT();
+  const tn = useTn();
   const [albums, setAlbums] = useState<Album[]>(initial ?? []);
   const [allPhotos, setPhotos] = useState<AlbumPhoto[]>([]);
   const openHidden = !!open && !!hidden?.isAlbum(open.uid);
@@ -292,6 +318,7 @@ export function Albums({
   }
 
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  useFollowOpenPhoto(lightboxIdx, setLightboxIdx, photos);
   // Saving an edit writes a copy and reloads the album, whose list may then hold other photos at
   // the viewer's position. Once the new list is in, the viewer goes to the copy if the album has
   // it, and otherwise back to the photo it showed. Before the paint, so no other photo flashes up.
@@ -310,8 +337,8 @@ export function Albums({
     const back = photos.findIndex((p) => p.uid === focus.from);
     if (at >= 0 || back >= 0) setLightboxIdx(at >= 0 ? at : back);
   }, [allPhotos, photos]);
-  const [confirmTrash, setConfirmTrash] = useState(false);
-  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [confirmTrash, setConfirmTrash] = useState<Acting | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<Acting | null>(null);
   const [creating, setCreating] = useState(false);
   // The photos in here get the same right-click menu the timeline has, holding
   // what an album can do rather than what the timeline can.
@@ -320,12 +347,39 @@ export function Albums({
   // `busy` drives the "Downloading…" toast, so the album actions keep their own
   // flag: they are one request each and only need to bar a second click.
   const [albumBusy, setAlbumBusy] = useState(false);
-  const [pickAlbum, setPickAlbum] = useState(false);
+  const [pickAlbum, setPickAlbum] = useState<Acting | null>(null);
   const [busy, setBusy] = useState(false);
   const [saveProgress, setSaveProgress] = useState<SaveProgress | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const detailRef = useRef<HTMLDivElement>(null);
-  const sel = useSelection(detailRef, lightboxIdx === null);
+  const sel = useSelection(
+    detailRef,
+    lightboxIdx === null,
+    photoArranging ? undefined : () => setConfirmTrash("selection"),
+    photoArranging ? undefined : (uid, at) => setPhotoMenu({ ...at, target: uid }),
+  );
+  // The open album, or the list, hands its band start to the shell, which gives it every press on the scroll area.
+  const listRef = useRef<HTMLDivElement>(null);
+  const [albumAsk, setAlbumAsk] = useState<{ kind: "delete" | "hide"; uids: string[] } | null>(null);
+  /** The menu of the selected albums, opened on one of them. */
+  const [listMenu, setListMenu] = useState<{ x: number; y: number } | null>(null);
+  const listSel = useSelection(
+    listRef,
+    !open && !arranging && !albumAsk,
+    () => askBulk("delete"),
+  );
+  useEffect(() => {
+    if (!bandStart || (open ? photoArranging : arranging)) return;
+    bandStart.current = open ? sel.containerProps.onMouseDown : listSel.containerProps.onMouseDown;
+    return () => {
+      bandStart.current = null;
+    };
+  });
+  const uidsOf = (acting: Acting) => (acting === "selection" ? [...sel.selected] : acting);
+  /** Done with an action: the selection it acted on is let go; one photo acted on alone leaves it as it was. */
+  const settle = (acting: Acting) => {
+    if (acting === "selection") sel.clear();
+  };
   // Whether one of the selection's actions is still working, so the bar can stand
   // down instead of taking a second click on work already in flight. The ref is what
   // actually bars it: the right-click menu offers the same actions and does not wait
@@ -411,7 +465,7 @@ export function Albums({
   useEffect(() => {
     if (!photoArranging || !working) return;
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (confirmDiscard || (e.target as HTMLElement | null)?.closest("input, textarea, [contenteditable=true]")) return;
+      if (confirmDiscard || closestTo(e.target, "input, textarea, [contenteditable=true]")) return;
       if (e.key === "Escape") {
         if (sel.selected.size === 0) void finishArranging();
         return;
@@ -725,10 +779,147 @@ export function Albums({
     onPointerCancel: (e: ReactPointerEvent<HTMLElement>) => endDrag(e, true),
     onKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => keyMove(e, uid),
   });
-  const openAlbum = (a: Album) => {
-    if (arranging || suppressOpen.current) return;
-    onOpenChange(a);
+  /** A plain click opens the album; once something is selected, or with Ctrl or Shift, it selects instead. */
+  const openAlbum = (a: Album, e: MouseEvent) => {
+    if (arranging || suppressOpen.current || listSel.wasDragging()) return;
+    if (listSel.selected.size > 0 || e.shiftKey || e.ctrlKey || e.metaKey) listSel.toggle(a.uid, e);
+    else onOpenChange(a);
   };
+
+  // ---- Selecting albums in the list ----
+  const listSelecting = !open && !arranging;
+  listSel.order.current = listSelecting ? shown.map((a) => a.uid) : [];
+  // Only what is on screen stays picked: a search, a reload or a hide takes the rest out of the selection.
+  useEffect(() => {
+    if (!listSelecting) {
+      if (listSel.selected.size > 0) listSel.clear();
+      return;
+    }
+    const kept = keepShown(listSel.selected, shown.map((a) => a.uid));
+    if (kept) listSel.setSelected(kept);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown, listSelecting]);
+  const selectedAlbums = useMemo(() => shown.filter((a) => listSel.selected.has(a.uid)), [shown, listSel.selected]);
+  const albumOffer = albumBulkOffer(
+    selectedAlbums.map((a) => ({ uid: a.uid, photoCount: a.photoCount, offline: syncedAlbums.has(a.uid) })),
+  );
+  const [stranded, setStranded] = useState<{ uids: string[]; count: number } | null>(null);
+  const [albumRun, setAlbumRun] = useState<{ done: number; failed: number; total: number } | null>(null);
+
+  function askBulk(kind: "delete" | "hide") {
+    const uids = shown.filter((a) => listSel.selected.has(a.uid)).map((a) => a.uid);
+    if (uids.length === 0) return;
+    if (kind === "hide" && !hidden?.set) return;
+    setAlbumAsk({ kind, uids });
+  }
+
+  /** What a delete run left: the gone leave the list, and the ones holding photos found nowhere else are asked about. */
+  function settleDeletes(uids: string[], deleted: string[], strandedCount: number, strandedUids: string[]) {
+    if (deleted.length > 0) {
+      const gone = new Set(deleted);
+      setAlbums((prev) => prev.filter((a) => !gone.has(a.uid)));
+      onChanged?.();
+    }
+    const failed = uids.length - deleted.length - strandedUids.length;
+    if (failed > 0) setToast(t("albums.bulkDeletePartial", { ok: deleted.length, total: uids.length }));
+    else if (deleted.length > 0) setToast(tn("albums.bulkDeleted", deleted.length));
+    if (strandedUids.length > 0) {
+      listSel.setSelected(new Set(strandedUids));
+      setStranded({ uids: strandedUids, count: strandedCount });
+    } else listSel.clear();
+  }
+
+  /**
+   * Deletes the albums one request each, as the single delete does. Asked first with neither
+   * option, so an album holding photos that are nowhere else is held back and asked about once
+   * for all of them; `options` is that answer.
+   */
+  async function deleteAlbums(uids: string[], options: { force?: boolean; saveToTimeline?: boolean } = {}) {
+    setAlbumRun({ done: 0, failed: 0, total: uids.length });
+    try {
+      const run = await runInTurn(
+        uids,
+        (uid) => rpc<{ status: string; count?: number }>("deleteAlbum", { uid, ...options }),
+        setAlbumRun,
+      );
+      const sorted = sortDeletes(run);
+      settleDeletes(
+        uids,
+        sorted.deleted,
+        sorted.stranded.reduce((sum, s) => sum + s.count, 0),
+        sorted.stranded.map((s) => s.uid),
+      );
+    } finally {
+      setAlbumRun(null);
+    }
+  }
+
+  async function hideAlbums(uids: string[]) {
+    if (!hidden?.set) return;
+    try {
+      await hidden.set("albums", uids, true);
+      listSel.clear();
+      setToast(tn("albums.bulkHidden", uids.length));
+    } catch (e) {
+      setToast(String(e));
+    }
+  }
+
+  /** Every photo of the selected albums in one download, each once, the hidden ones left out. */
+  async function downloadAlbums() {
+    const uids = selectedAlbums.map((a) => a.uid);
+    const run = await runInTurn(uids, (uid) =>
+      rpc<AlbumPhoto[]>("getAlbumPhotos", { uid }).then((rows) => rows.map((r) => r.uid)),
+    );
+    if (run.ok.length === 0) {
+      setToast(String(run.failed[0]?.error ?? ""));
+      return;
+    }
+    const lists = run.ok.map((r) => (hidden ? r.value.filter((u) => !hidden.isPhoto(u)) : r.value));
+    const wanted = photosToDownload(lists, localUids);
+    if (wanted.length === 0) {
+      setToast(t("download.alreadyDownloaded"));
+      listSel.clear();
+      return;
+    }
+    try {
+      const result = await downloadPhotos(wanted, {
+        onStart: () => setBusy(true),
+        onProgress: setSaveProgress,
+      });
+      if (result.mode === "cancelled") return;
+      listSel.clear();
+      const message = downloadMessage(result);
+      if (message) setToast(message.n === undefined ? t(message.key, message.vars) : tn(message.key, message.n));
+    } catch (e) {
+      setToast(String(e));
+    } finally {
+      setBusy(false);
+      setSaveProgress(null);
+    }
+  }
+
+  /** Keeps the selected albums available offline in the app, or stops keeping them. */
+  async function offlineAlbums(on: boolean) {
+    const uids = selectedAlbums.filter((a) => syncedAlbums.has(a.uid) !== on).map((a) => a.uid);
+    if (uids.length === 0) return;
+    const run = await runInTurn(uids, (uid) => rpc("offlineAlbumSet", { uid, on }));
+    const changed = run.ok.map((r) => r.uid);
+    setSyncedAlbums((prev) => {
+      const next = new Set(prev);
+      for (const uid of changed) {
+        if (on) next.add(uid);
+        else next.delete(uid);
+      }
+      return next;
+    });
+    listSel.clear();
+    setToast(
+      run.failed.length > 0
+        ? t("albums.bulkPartial", { ok: changed.length, total: uids.length })
+        : tn(on ? "albums.bulkOfflineOn" : "albums.bulkOfflineOff", changed.length),
+    );
+  }
 
   const coverUids = useMemo(
     () => (open ? [] : shown.map((a) => a.coverUid).filter((u): u is string => !!u)),
@@ -782,20 +973,20 @@ export function Albums({
 
   /** Same as the timeline's: only what actually went leaves the grid, and the
    *  count says so rather than letting a kept photo look trashed. */
-  async function trashSelected() {
-    const uids = [...sel.selected];
+  async function trashSelected(acting: Acting = "selection") {
+    const uids = uidsOf(acting);
     if (uids.length === 0) return;
     setError("");
     try {
       const results = await rpc<{ uid: string; ok: boolean }[]>("trashPhotos", { uids });
       const gone = new Set(results.filter((r) => r.ok).map((r) => r.uid));
       removeLocally(gone);
-      sel.clear();
+      settle(acting);
       const failed = results.length - gone.size;
       setToast(
         failed > 0
           ? t("trash.movedPartial", { ok: gone.size, failed })
-          : t("trash.moved", { count: gone.size }),
+          : tn("trash.moved", gone.size),
       );
     } catch (e) {
       setError(String(e));
@@ -823,9 +1014,9 @@ export function Albums({
    * ten rather than per photo, so this counts what came back and never pins a
    * failure on one photo.
    */
-  async function removeSelectedFromAlbum() {
+  async function removeSelectedFromAlbum(acting: Acting = "selection") {
     if (!open) return;
-    const uids = [...sel.selected];
+    const uids = uidsOf(acting);
     if (uids.length === 0) return;
     setAlbumBusy(true);
     try {
@@ -835,12 +1026,12 @@ export function Albums({
       });
       const gone = new Set(results.filter((r) => r.ok).map((r) => r.uid));
       setPhotos((prev) => prev.filter((p) => !gone.has(p.uid)));
-      sel.clear();
+      settle(acting);
       const failed = results.length - gone.size;
       setToast(
         failed > 0
           ? t("albums.removePartial", { ok: gone.size, failed })
-          : t("albums.removed", { count: gone.size }),
+          : tn("albums.removed", gone.size),
       );
       if (gone.size > 0) onChanged?.();
     } catch (e) {
@@ -851,9 +1042,9 @@ export function Albums({
   }
 
   /** Makes the one selected photo the album's cover. */
-  async function setCoverFromSelection() {
+  async function setCoverFromSelection(acting: Acting = "selection") {
     if (!open) return;
-    const [coverUid] = [...sel.selected];
+    const [coverUid] = uidsOf(acting);
     if (!coverUid) return;
     setAlbumBusy(true);
     try {
@@ -864,7 +1055,7 @@ export function Albums({
       // The cover shows in the list, not in here, so the list is patched rather
       // than refetched: the server took the uid we sent.
       setAlbums((prev) => prev.map((a) => (a.uid === open.uid ? { ...a, coverUid } : a)));
-      sel.clear();
+      settle(acting);
       setToast(t("albums.coverSet"));
     } catch (e) {
       setToast(String(e));
@@ -875,11 +1066,11 @@ export function Albums({
 
   // Download the selected album photos: the same Download the timeline offers, so it
   // fills the Proton Photos folder or a folder the user picks, as the mode dictates.
-  async function downloadSelected() {
-    const uids = [...sel.selected].filter((u) => !localUids.has(u));
+  async function downloadSelected(acting: Acting = "selection") {
+    const uids = uidsOf(acting).filter((u) => !localUids.has(u));
     if (uids.length === 0) {
       setToast(t("download.alreadyDownloaded"));
-      sel.clear();
+      settle(acting);
       return;
     }
     try {
@@ -888,9 +1079,9 @@ export function Albums({
         onProgress: setSaveProgress,
       });
       if (result.mode === "cancelled") return;
-      sel.clear();
+      settle(acting);
       const message = downloadMessage(result);
-      if (message) setToast(t(message.key, message.vars));
+      if (message) setToast(message.n === undefined ? t(message.key, message.vars) : tn(message.key, message.n));
     } catch (e) {
       setToast(String(e));
     } finally {
@@ -911,7 +1102,7 @@ export function Albums({
     try {
       const freed = await invoke<number>("free_up_selected", { uids });
       sel.clear();
-      setToast(freed === 0 ? t("download.freedUpNone") : t("download.freedUp", { count: freed }));
+      setToast(freed === 0 ? t("download.freedUpNone") : tn("download.freedUp", freed));
     } catch (e) {
       setToast(String(e));
     }
@@ -927,35 +1118,33 @@ export function Albums({
 
   // Keep the app's own encrypted copies of the selection, or drop them. The same
   // action the timeline offers, and just as separate from Download.
-  async function offlineAddSelected() {
-    const uids = [...sel.selected].filter((u) => !offlineUids.has(u));
+  async function offlineAddSelected(acting: Acting = "selection") {
+    const uids = uidsOf(acting).filter((u) => !offlineUids.has(u));
     if (uids.length === 0) {
       setToast(t("offline.alreadyOffline"));
-      sel.clear();
+      settle(acting);
       return;
     }
     try {
       const added = await pinOffline(uids);
-      sel.clear();
-      setToast(t(added === 1 ? "offline.added.one" : "offline.added.other", { count: added }));
+      settle(acting);
+      setToast(tn("offline.added", added));
     } catch (e) {
       setToast(String(e));
     }
   }
 
-  async function offlineRemoveSelected() {
-    const uids = [...sel.selected].filter((u) => offlineUids.has(u));
+  async function offlineRemoveSelected(acting: Acting = "selection") {
+    const uids = uidsOf(acting).filter((u) => offlineUids.has(u));
     if (uids.length === 0) {
       setToast(t("offline.noneOffline"));
-      sel.clear();
+      settle(acting);
       return;
     }
     try {
       const removed = await unpinOffline(uids);
-      sel.clear();
-      setToast(
-        t(removed === 1 ? "offline.removed.one" : "offline.removed.other", { count: removed }),
-      );
+      settle(acting);
+      setToast(tn("offline.removed", removed));
     } catch (e) {
       setToast(String(e));
     }
@@ -973,29 +1162,24 @@ export function Albums({
     const at = viewerIndexAfterRemoval(lightboxIdx, shown.length);
     setPhotos(rest);
     setLightboxIdx(at);
-    setToast(t("albums.removed", { count: 1 }));
+    setToast(tn("albums.removed", 1));
     // The reload that follows keeps the viewer on the photo now in this slot; see `editFocus`.
     const stay = at === null ? undefined : shown[at]?.uid;
     if (stay && onChanged) editFocus.current = { from: stay, album: open?.uid ?? null, list: rest };
     onChanged?.();
   }
 
-  /**
-   * A right-click acts on what is highlighted, so a photo outside the selection
-   * becomes the selection first, exactly as the timeline does it. Right-clicking
-   * inside a selection leaves it alone, so a menu can act on all of it.
-   */
-  function onCellContext(uid: string, e: { clientX: number; clientY: number }) {
-    if (!sel.selected.has(uid)) sel.setSelected(new Set([uid]));
-    setPhotoMenu({ x: e.clientX, y: e.clientY, target: uid });
+  /** A right-click on a photo outside the selection acts on that photo alone; the selection stays. */
+  function onCellContext(uid: string, e: React.MouseEvent) {
+    setPhotoMenu({ ...menuPoint(e, (e.currentTarget as HTMLElement | null)?.getBoundingClientRect()), target: uid });
   }
 
   /**
    * Favourites the selection. The hearts flip now and the ones the server refuses
    * flip back, the way the timeline does it.
    */
-  async function favoriteSelected(favorite: boolean) {
-    const uids = [...sel.selected];
+  async function favoriteSelected(favorite: boolean, acting: Acting = "selection") {
+    const uids = uidsOf(acting);
     if (uids.length === 0) return;
     uids.forEach((u) => onFavoriteChanged?.(u, favorite));
     try {
@@ -1010,28 +1194,23 @@ export function Albums({
   }
 
   /** Puts the selection in another album as well; this one keeps them. */
-  async function addSelectedToAlbum(albumUid: string) {
-    const uids = [...sel.selected];
+  async function addSelectedToAlbum(albumUid: string, acting: Acting = "selection") {
+    const uids = uidsOf(acting);
     if (uids.length === 0) return;
     setAlbumBusy(true);
     try {
-      const results = await rpc<{ uid: string; ok: boolean }[]>("addPhotosToAlbum", {
+      const results = await rpc<{ uid: string; ok: boolean; already?: boolean }[]>("addPhotosToAlbum", {
         albumUid,
         uids,
       });
       const added = results.filter((r) => r.ok).length;
-      const failed = results.length - added;
-      setToast(
-        failed > 0
-          ? t("albums.addPartial", { ok: added, failed })
-          : t("albums.added", { count: added }),
-      );
-      sel.clear();
+      setToast(albumAddMessage(results, t, tn));
+      settle(acting);
       if (added > 0) onChanged?.();
     } catch (e) {
       setToast(String(e));
     } finally {
-      setPickAlbum(false);
+      setPickAlbum(null);
       setAlbumBusy(false);
     }
   }
@@ -1057,127 +1236,90 @@ export function Albums({
 
   // What an album offers on one of its photos. Setting a cover and sharing each
   // name a single photo, so they stand down while a selection does; the rest act
-  // on everything highlighted. Removing from the album sits above trashing, both
-  // last, as they do in the selection bar.
+  // on everything highlighted.
   const photoFavorite = !!photoMenu && !!favoriteUids?.has(photoMenu.target);
-  const photoActions: MenuAction[] = photoMenu
-    ? [
-        {
-          key: "album",
-          label: t("selection.addToAlbum"),
-          icon: <LibraryAddIcon size={14} />,
-          onSelect: () => setPickAlbum(true),
+  const photoOffline = !!photoMenu && offlineUids.has(photoMenu.target);
+  const photoTarget = photoMenu ? contextTarget(sel.selected, photoMenu.target) : null;
+  const acting: Acting = !photoTarget || photoTarget.fromSelection ? "selection" : photoTarget.uids;
+  const photoActions: MenuAction[] = photoMenu && photoTarget
+    ? photoMenuRows<MenuAction>(photoRowsFor<MenuAction>(openHidden, {
+        open: photoTarget.uids.length === 1 && {
+          key: "open",
+          label: t("selection.open"),
+          icon: <OpenInNewIcon />,
+          onSelect: () => setLightboxIdx(photos.findIndex((p) => p.uid === photoMenu.target)),
         },
-        ...(onEditDate
-          ? [
-              {
-                key: "editDate",
-                label: t("selection.editDate"),
-                icon: <CalendarIcon size={14} />,
-                onSelect: () => onEditDate([...sel.selected]),
-              },
-            ]
-          : []),
-        ...(onEditPlace
-          ? [
-              {
-                key: "editPlace",
-                label: t("selection.editPlace"),
-                icon: <PlaceIcon size={14} />,
-                onSelect: () => onEditPlace([...sel.selected]),
-              },
-            ]
-          : []),
-        ...(onEditMeta
-          ? [
-              {
-                key: "editText",
-                label: t("metaEdit.menuText"),
-                icon: <TextIcon size={14} />,
-                onSelect: () => onEditMeta([...sel.selected], "text"),
-              },
-              {
-                key: "stripMeta",
-                label: t("metaEdit.menuStrip"),
-                icon: <VisibilityOffIcon size={14} />,
-                onSelect: () => onEditMeta([...sel.selected], "strip"),
-              },
-            ]
-          : []),
-        ...(onCompress
-          ? [
-              {
-                key: "compress",
-                label: t("selection.compress"),
-                icon: <CompressIcon size={14} />,
-                onSelect: () => onCompress([...sel.selected]),
-              },
-            ]
-          : []),
-        {
-          key: "favorite",
-          label: photoFavorite ? t("selection.unfavorite") : t("selection.favorite"),
-          icon: <HeartIcon size={14} filled={photoFavorite} />,
-          onSelect: () => void favoriteSelected(!photoFavorite),
-        },
-        ...(sel.selected.size === 1
-          ? [
-              {
-                key: "cover",
-                label: t("selection.setCover"),
-                icon: <ImageIcon size={14} />,
-                onSelect: () => void runSelection(setCoverFromSelection),
-              },
-              {
-                key: "share",
-                label: t("selection.share"),
-                icon: <ShareIcon size={14} />,
-                onSelect: () => void openShare(photoMenu.target),
-              },
-            ]
-          : []),
-        {
-          key: "download",
-          label: t("selection.download"),
-          icon: <DownloadIcon size={14} />,
-          onSelect: () => void runSelection(downloadSelected),
-        },
-        ...(sel.selected.size === 1 && localUids.has(photoMenu.target)
-          ? [
-              {
-                key: "reveal",
-                label: t("selection.showInFolder"),
-                icon: <FolderOpenIcon size={14} />,
-                onSelect: () => void revealPhoto(photoMenu.target),
-              },
-            ]
-          : []),
-        {
-          key: "offline",
-          label: t(
-            offlineUids.has(photoMenu.target) ? "selection.offlineRemove" : "selection.offlineAdd",
-          ),
-          icon: <OfflinePinIcon size={14} />,
-          onSelect: () =>
-            void runSelection(
-              offlineUids.has(photoMenu.target) ? offlineRemoveSelected : offlineAddSelected,
-            ),
-        },
-        {
+        album: { key: "album", label: t("selection.addToAlbum"), icon: <LibraryAddIcon />, onSelect: () => setPickAlbum(acting) },
+        removeFromAlbum: {
           key: "remove",
           label: t("selection.removeFromAlbum"),
-          icon: <LibraryRemoveIcon size={14} />,
-          onSelect: () => setConfirmRemove(true),
+          icon: <LibraryRemoveIcon />,
+          onSelect: () => setConfirmRemove(acting),
         },
-        {
-          key: "trash",
-          label: t("selection.trash"),
-          icon: <TrashIcon size={14} />,
-          separator: true,
-          danger: true,
-          onSelect: () => setConfirmTrash(true),
+        cover: photoTarget.uids.length === 1 && {
+          key: "cover",
+          label: t("selection.setCover"),
+          icon: <ImageIcon />,
+          onSelect: () => void runSelection(() => setCoverFromSelection(acting)),
         },
-      ]
+        favorite: {
+          key: "favorite",
+          label: photoFavorite ? t("selection.unfavorite") : t("selection.favorite"),
+          icon: <HeartIcon filled={photoFavorite} />,
+          onSelect: () => void favoriteSelected(!photoFavorite, acting),
+        },
+        editDate: !!onEditDate && {
+          key: "editDate",
+          label: t("selection.editDate"),
+          icon: <CalendarIcon />,
+          onSelect: () => onEditDate(photoTarget.uids),
+        },
+        editPlace: !!onEditPlace && {
+          key: "editPlace",
+          label: t("selection.editPlace"),
+          icon: <PlaceIcon />,
+          onSelect: () => onEditPlace(photoTarget.uids),
+        },
+        editText: !!onEditMeta && {
+          key: "editText",
+          label: t("metaEdit.menuText"),
+          icon: <TextIcon />,
+          onSelect: () => onEditMeta(photoTarget.uids, "text"),
+        },
+        stripMeta: !!onEditMeta && {
+          key: "stripMeta",
+          label: t("metaEdit.menuStrip"),
+          icon: <PrivacyTipIcon />,
+          onSelect: () => onEditMeta(photoTarget.uids, "strip"),
+        },
+        compress: !!onCompress && {
+          key: "compress",
+          label: t("selection.compress"),
+          icon: <CompressIcon />,
+          onSelect: () => onCompress(photoTarget.uids),
+        },
+        share: photoTarget.uids.length === 1 && {
+          key: "share",
+          label: t("selection.share"),
+          icon: <ShareIcon />,
+          onSelect: () => void openShare(photoMenu.target),
+        },
+        offline: {
+          key: "offline",
+          label: t(photoOffline ? "selection.offlineRemove" : "selection.offlineAdd"),
+          icon: <OfflinePinIcon />,
+          onSelect: () => void runSelection(() => (photoOffline ? offlineRemoveSelected(acting) : offlineAddSelected(acting))),
+        },
+        download: { key: "download", label: t("selection.download"), icon: <DownloadIcon />, onSelect: () => void runSelection(() => downloadSelected(acting)) },
+        reveal: photoTarget.uids.length === 1 &&
+          localUids.has(photoMenu.target) && {
+            key: "reveal",
+            label: t("selection.showInFolder"),
+            icon: <FolderOpenIcon />,
+            onSelect: () => void revealPhoto(photoMenu.target),
+          },
+        trash: { key: "trash", label: t("selection.trash"), icon: <TrashIcon />, danger: true, onSelect: () => setConfirmTrash(acting) },
+      }))
     : [];
 
   // ---- Album detail ----
@@ -1187,7 +1329,7 @@ export function Albums({
       <div
         ref={detailRef}
         className={photoArranging ? "g-arranging" : undefined}
-        {...(photoArranging ? arrangePointer : sel.containerProps)}
+        {...(photoArranging ? arrangePointer : bandStart ? {} : sel.containerProps)}
       >
         {(loading || !photoOrderReady) && photos.length === 0 && <PhotoGridSkeleton count={18} cellSize={cellSize} />}
 
@@ -1200,12 +1342,19 @@ export function Albums({
         <VirtualSections
           sections={[{ key: "album", items: photos }]}
           cellSize={cellSize}
+          pills={{
+            label:
+              photoOrder === "custom" || photoArranging ? undefined : (s, i) => monthYearLabel(s.items[i].captureTime),
+            toTop: sel.selected.size === 0 && !photoArranging,
+            cover: () => detailRef.current?.closest(".g-scroll")?.querySelector(".g-albumhero"),
+          }}
           grid={(_, items) => (
             <PhotoGrid
               items={items}
               thumbs={photoThumbs}
               cellSize={cellSize}
               selected={sel.selected}
+              outlined={photoTarget?.outlined}
               onToggle={sel.toggle}
               onOpen={onCellClick}
               onContext={photoArranging ? undefined : onCellContext}
@@ -1242,8 +1391,9 @@ export function Albums({
 
         {sharing && (
           <ShareDialog
-            uid={sharing.uid}
-            title={sharing.name}
+            nodeUid={sharing.uid}
+            name={sharing.name}
+            kind="photo"
             onClose={() => setSharing(null)}
           />
         )}
@@ -1251,6 +1401,11 @@ export function Albums({
         <Marquee rect={sel.marquee} />
         <SelectionBar
           count={photoArranging ? 0 : sel.selected.size}
+          videoCount={
+            photoArranging
+              ? 0
+              : [...sel.selected].filter((u) => isVideo(undefined, cachedMediaType(u)) === true).length
+          }
           busy={selectionBusy}
           onCancel={sel.clear}
           onSetCover={
@@ -1264,36 +1419,33 @@ export function Albums({
           onOfflineRemove={
             allSelectedOffline ? () => void runSelection(offlineRemoveSelected) : undefined
           }
-          onAddToAlbum={() => setPickAlbum(true)}
+          onAddToAlbum={offeredFor(openHidden, "album") ? () => setPickAlbum("selection") : undefined}
           onEditDate={onEditDate ? () => onEditDate([...sel.selected]) : undefined}
           onEditPlace={onEditPlace ? () => onEditPlace([...sel.selected]) : undefined}
-          onCompress={onCompress ? () => onCompress([...sel.selected]) : undefined}
-          onRemoveFromAlbum={() => setConfirmRemove(true)}
-          onTrash={() => setConfirmTrash(true)}
+          onCompress={onCompress && offeredFor(openHidden, "compress") ? () => onCompress([...sel.selected]) : undefined}
+          onRemoveFromAlbum={offeredFor(openHidden, "removeFromAlbum") ? () => setConfirmRemove("selection") : undefined}
+          onTrash={() => setConfirmTrash("selection")}
         />
 
         {pickAlbum && (
           <AlbumPicker
-            count={sel.selected.size}
+            count={uidsOf(pickAlbum).length}
             busy={albumBusy}
             exclude={open.uid}
-            onPick={(albumUid) => void addSelectedToAlbum(albumUid)}
-            onCancel={() => setPickAlbum(false)}
+            onPick={(albumUid) => void addSelectedToAlbum(albumUid, pickAlbum)}
+            onCancel={() => setPickAlbum(null)}
           />
         )}
 
         {confirmRemove && (
           <Confirm
             title={t("confirm.removeTitle")}
-            message={t(
-              sel.selected.size === 1 ? "confirm.removeCount.one" : "confirm.removeCount.other",
-              { count: sel.selected.size },
-            )}
+            message={tn("confirm.removeCount", uidsOf(confirmRemove).length)}
             confirmLabel={t("confirm.removeConfirm")}
-            onCancel={() => setConfirmRemove(false)}
+            onCancel={() => setConfirmRemove(null)}
             onConfirm={() => {
-              setConfirmRemove(false);
-              void runSelection(removeSelectedFromAlbum);
+              setConfirmRemove(null);
+              void runSelection(() => removeSelectedFromAlbum(confirmRemove));
             }}
           />
         )}
@@ -1301,16 +1453,13 @@ export function Albums({
         {confirmTrash && (
           <Confirm
             title={t("confirm.trashTitle")}
-            message={t(
-              sel.selected.size === 1 ? "confirm.trashCount.one" : "confirm.trashCount.other",
-              { count: sel.selected.size },
-            )}
+            message={tn("confirm.trashCount", uidsOf(confirmTrash).length)}
             confirmLabel={t("confirm.trashConfirm")}
             danger
-            onCancel={() => setConfirmTrash(false)}
+            onCancel={() => setConfirmTrash(null)}
             onConfirm={() => {
-              setConfirmTrash(false);
-              void runSelection(trashSelected);
+              setConfirmTrash(null);
+              void runSelection(() => trashSelected(confirmTrash));
             }}
           />
         )}
@@ -1345,9 +1494,20 @@ export function Albums({
             onRenamed={() => {}}
             onEdited={handleEdited}
             album={open?.uid}
+            onOpenAlbum={
+              openHidden || hidden?.isPhoto(current.uid)
+                ? undefined
+                : (album) => {
+                    setLightboxIdx(null);
+                    setOpenWithContents(false);
+                    setOpenWithSlideshow(false);
+                    if (album.uid !== open?.uid) onOpenChange(album);
+                  }
+            }
             // Only a known favourite is passed on; otherwise the viewer's own lookup decides.
             isFavorite={favoriteUids?.has(current.uid) ? true : undefined}
             onFavoriteChanged={onFavoriteChanged}
+            inHidden={openHidden || !!hidden?.isPhoto(current.uid)}
           />
         )}
 
@@ -1443,39 +1603,182 @@ export function Albums({
       // This album's menu answers the click; the shell's document
       // listener must not open its own on top of it.
       e.stopPropagation();
-      onAlbumContext(a, e);
+      if (opensSelectionMenu(listSel.selected, a.uid)) setListMenu({ x: e.clientX, y: e.clientY });
+      else onAlbumContext(a, e);
     });
   const countLabel = (a: Album) =>
-    t(a.photoCount === 1 ? "common.photoCount.one" : "common.photoCount.other", { count: a.photoCount });
+    tn("common.photoCount", a.photoCount);
   const stateClass = (uid: string) =>
-    `${arranging ? " arranging" : ""}${dragUid === uid ? " drag" : ""}${overUid === uid && dragUid !== uid ? " over" : ""}`;
+    `${arranging ? " arranging" : ""}${dragUid === uid ? " drag" : ""}${overUid === uid && dragUid !== uid ? " over" : ""}${
+      listSel.selected.has(uid) ? " sel" : ""
+    }`;
+  /** The tick on a card or row, and the uid the band and Ctrl+A find it by; arranging has neither. */
+  const selectProps = (a: Album) => (arranging ? {} : { "data-uid": a.uid, "aria-pressed": listSel.selected.has(a.uid) });
+  const selectDot = (a: Album) =>
+    !arranging && (
+      <SelectDot
+        checked={listSel.selected.has(a.uid)}
+        title={listSel.selected.has(a.uid) ? t("grid.deselect") : t("grid.select")}
+        onClick={(e) => {
+          e.stopPropagation();
+          listSel.toggle(a.uid, e);
+        }}
+      />
+    );
+  const listBand = bandStart ? {} : listSel.containerProps;
+
+  // The selection's bar, its questions and the toast, the same under the cards and the rows.
+  const listChrome = (
+    <>
+      <Marquee rect={listSel.marquee} />
+      <SelectionBar
+        count={listSelecting ? listSel.selected.size : 0}
+        countKey="albums.countLabel"
+        busy={selectionBusy || albumRun !== null}
+        onCancel={listSel.clear}
+        onDownload={albumOffer.download ? () => void runSelection(downloadAlbums) : undefined}
+        onOfflineAdd={albumOffer.offlineAdd ? () => void runSelection(() => offlineAlbums(true)) : undefined}
+        onOfflineRemove={albumOffer.offlineRemove ? () => void runSelection(() => offlineAlbums(false)) : undefined}
+        onHide={albumOffer.hide && hidden?.set ? () => askBulk("hide") : undefined}
+        onDeleteForever={albumOffer.delete ? () => askBulk("delete") : undefined}
+      />
+      {listMenu && listSelecting && (
+        <ContextMenu
+          x={listMenu.x}
+          y={listMenu.y}
+          actions={([
+            albumOffer.download && {
+              key: "download",
+              label: t("selection.download"),
+              icon: <DownloadIcon />,
+              onSelect: () => void runSelection(downloadAlbums),
+            },
+            albumOffer.offlineAdd && {
+              key: "offlineAdd",
+              label: t("selection.offlineAdd"),
+              icon: <OfflinePinIcon />,
+              onSelect: () => void runSelection(() => offlineAlbums(true)),
+            },
+            albumOffer.offlineRemove && {
+              key: "offlineRemove",
+              label: t("selection.offlineRemove"),
+              icon: <OfflinePinIcon filled />,
+              onSelect: () => void runSelection(() => offlineAlbums(false)),
+            },
+            albumOffer.hide &&
+              hidden?.set && {
+                key: "hide",
+                label: t("selection.hide"),
+                icon: <VisibilityOffIcon />,
+                onSelect: () => askBulk("hide"),
+              },
+            albumOffer.delete && {
+              key: "delete",
+              label: t("selection.deleteForever"),
+              icon: <DeleteForeverIcon />,
+              danger: true,
+              separator: true,
+              onSelect: () => askBulk("delete"),
+            },
+          ] as (MenuAction | false | undefined)[]).filter((a): a is MenuAction => !!a)}
+          onClose={() => setListMenu(null)}
+        />
+      )}
+      {albumAsk?.kind === "delete" && (
+        <Confirm
+          title={tn("albums.bulkDeleteTitle", albumAsk.uids.length)}
+          message={t(albumAsk.uids.length === 1 ? "albums.bulkDeleteMessageOne" : "albums.bulkDeleteMessage")}
+          confirmLabel={t("selection.deleteForever")}
+          danger
+          irreversible
+          onCancel={() => setAlbumAsk(null)}
+          onConfirm={() => {
+            const uids = albumAsk.uids;
+            setAlbumAsk(null);
+            void runSelection(() => deleteAlbums(uids));
+          }}
+        />
+      )}
+      {albumAsk?.kind === "hide" && (
+        <Confirm
+          title={tn("albums.bulkHideTitle", albumAsk.uids.length)}
+          message={t(albumAsk.uids.length === 1 ? "albums.bulkHideMessageOne" : "albums.bulkHideMessage")}
+          confirmLabel={t("selection.hide")}
+          onCancel={() => setAlbumAsk(null)}
+          onConfirm={() => {
+            const uids = albumAsk.uids;
+            setAlbumAsk(null);
+            void runSelection(() => hideAlbums(uids));
+          }}
+        />
+      )}
+      {stranded && (
+        <AlbumPhotoLossDialog
+          count={stranded.count}
+          title={t("albums.bulkStrandedTitle")}
+          message={t("albums.bulkStrandedMsg")}
+          busy={selectionBusy}
+          onSaveToTimeline={() => {
+            const uids = stranded.uids;
+            setStranded(null);
+            void runSelection(() => deleteAlbums(uids, { saveToTimeline: true }));
+          }}
+          onDeletePhotos={() => {
+            const uids = stranded.uids;
+            setStranded(null);
+            void runSelection(() => deleteAlbums(uids, { force: true }));
+          }}
+          onCancel={() => setStranded(null)}
+        />
+      )}
+      {(busy || albumRun || toast) && (
+        <div className="g-toast">
+          {albumRun ? (
+            <DownloadProgress
+              label={t("albums.bulkDeleting", { done: albumRun.done, total: albumRun.total })}
+              done={albumRun.done}
+              failed={albumRun.failed}
+              total={albumRun.total}
+            />
+          ) : busy ? (
+            saveProgress && saveProgress.total > 0 ? (
+              <DownloadProgress
+                label={t("download.progress", { done: saveProgress.done, total: saveProgress.total })}
+                done={saveProgress.done}
+                failed={saveProgress.failed}
+                total={saveProgress.total}
+              />
+            ) : (
+              t("download.running")
+            )
+          ) : (
+            toast
+          )}
+        </div>
+      )}
+    </>
+  );
 
   if (layout === "list") {
     return (
-      <div className={`al-list${arranging ? " arranging" : ""}`}>
-        {!arranging && (
-          <button className="al-row al-row-new" onClick={() => setCreating(true)}>
-            <span className="th al-newbox">
-              <span className="g-album-newplus">+</span>
-            </span>
-            <span className="nm">{t("albums.newAlbum")}</span>
-            <span />
-            <span />
-          </button>
-        )}
+      <div ref={listRef} className={`al-list${arranging ? " arranging" : ""}`} {...listBand}>
         {shown.map((a) => (
           <button
             className={`al-row${stateClass(a.uid)}`}
             key={a.uid}
-            onClick={() => openAlbum(a)}
+            onClick={(e) => openAlbum(a, e)}
             onContextMenu={contextOf(a)}
             title={arranging ? t("albums.arrangeHint") : undefined}
+            {...selectProps(a)}
             {...dragProps(a.uid)}
           >
             <span className="handle" aria-hidden>
               <DragHandleIcon size={18} />
             </span>
-            <span className="th">{cover(a)}</span>
+            <span className="th">
+              {cover(a)}
+              {selectDot(a)}
+            </span>
             <span className="nm" title={arranging ? undefined : a.name || undefined}>
               {a.name || t("albums.untitled")}
             </span>
@@ -1488,36 +1791,31 @@ export function Albums({
 
         {nameDialog}
 
-        {toast && <div className="g-toast">{toast}</div>}
+        {listChrome}
       </div>
     );
   }
 
   return (
     <div
+      ref={listRef}
       className={`g-albums${arranging ? " arranging" : ""}`}
       style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${albumCellSize}px, 1fr))` }}
+      {...listBand}
     >
-      {!arranging && (
-        <button className="g-album g-album-new" onClick={() => setCreating(true)}>
-          <div className="g-album-newbox">
-            <span className="g-album-newplus">+</span>
-          </div>
-          <div className="g-album-name">{t("albums.newAlbum")}</div>
-        </button>
-      )}
-
       {shown.map((a) => (
         <button
           className={`g-album${stateClass(a.uid)}`}
           key={a.uid}
-          onClick={() => openAlbum(a)}
+          onClick={(e) => openAlbum(a, e)}
           onContextMenu={contextOf(a)}
           title={arranging ? t("albums.arrangeHint") : undefined}
+          {...selectProps(a)}
           {...dragProps(a.uid)}
         >
           <div className="g-album-cover">
             {cover(a)}
+            {selectDot(a)}
             {!arranging && (
               <span
                 className={`g-album-sync${syncedAlbums.has(a.uid) ? " on" : ""}`}
@@ -1544,7 +1842,7 @@ export function Albums({
 
       {nameDialog}
 
-      {toast && <div className="g-toast">{toast}</div>}
+      {listChrome}
     </div>
   );
 }

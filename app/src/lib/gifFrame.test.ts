@@ -21,7 +21,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { gifPlacement, gifRatio, gifSize, gifTimes, gifWindow } from "./gifFrame";
+import { GIF_MAX_ZOOM, GIF_MIN_ZOOM, gifPlacement, gifRatio, gifSize, gifTimes, gifWindow } from "./gifFrame";
 
 describe("the GIF maker's framing", () => {
   it("frames the whole video at zoom 1, black around it in a square", () => {
@@ -42,6 +42,14 @@ describe("the GIF maker's framing", () => {
     const right = gifPlacement(1920, 1080, 720, 720, 2, -1, 0);
     expect(right.x + right.w).toBeCloseTo(720);
     expect(gifPlacement(1920, 1080, 720, 720, 2, 5, 0).x).toBeCloseTo(left.x);
+  });
+
+  it("zooms from the whole frame up to six times, as the phone does", () => {
+    expect(GIF_MIN_ZOOM).toBe(1);
+    expect(GIF_MAX_ZOOM).toBe(6);
+    expect(gifPlacement(1920, 1080, 720, 720, 6, 0, 0).w).toBeCloseTo(4320);
+    expect(gifPlacement(1920, 1080, 720, 720, 9, 0, 0).w).toBeCloseTo(4320);
+    expect(gifPlacement(1920, 1080, 720, 720, 0.5, 0, 0).w).toBeCloseTo(720);
   });
 
   it("sizes the GIF by its longest edge, in even pixels", () => {

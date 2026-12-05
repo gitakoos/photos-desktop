@@ -53,7 +53,7 @@ export type SidebarEntry = {
 };
 
 /** A titled group of rows: Photos, Collections, Utilities. */
-export type SidebarSection = { key: string; title: string; entries: SidebarEntry[] };
+export type SidebarSection = { key: string; title: string; entries: SidebarEntry[]; nested?: boolean };
 
 const CLOSED_KEY = "pfp.sidebar.closedSections";
 
@@ -80,6 +80,7 @@ function readClosed(): Set<string> {
  */
 export function Sidebar({
   sections,
+  bottom = [],
   collapsed,
   onToggleCollapsed,
   account,
@@ -88,6 +89,8 @@ export function Sidebar({
   onSignOut,
 }: {
   sections: SidebarSection[];
+  /** Rows kept at the foot, above the account, whatever the groups above hold. */
+  bottom?: SidebarEntry[];
   collapsed: boolean;
   onToggleCollapsed: () => void;
   account: Account | null;
@@ -206,8 +209,10 @@ export function Sidebar({
         {sections.map((section, i) => {
           // A folded rail has no room for titles: a hairline parts the groups, and every row shows.
           const open = collapsed || !closed.has(section.key);
+          const parent = section.nested ? sections.slice(0, i).reverse().find((s) => !s.nested) : undefined;
+          if (!collapsed && parent && closed.has(parent.key)) return null;
           return (
-            <div key={section.key} className="g-sb-section">
+            <div key={section.key} className={`g-sb-section${section.nested ? " nested" : ""}`}>
               {collapsed ? (
                 i > 0 && <div className="g-sb-split" />
               ) : (
@@ -235,6 +240,23 @@ export function Sidebar({
       </nav>
 
       <div className="g-sb-grow" />
+
+      {bottom.length > 0 && (
+        <nav className="g-sb-bottom">
+          {bottom.map((entry) =>
+            item(
+              entry.key,
+              <span className="g-sb-libico">
+                {entry.icon}
+                {entry.badge && <span className="g-sb-dot" />}
+              </span>,
+              entry.label,
+              entry.selected,
+              entry.onClick,
+            ),
+          )}
+        </nav>
+      )}
 
       <div ref={footRef} className={`g-sb-foot${accountOpen ? " open" : ""}${shown ? " shown" : ""}`}>
         <button

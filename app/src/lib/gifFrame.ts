@@ -34,6 +34,10 @@ export const GIF_MAX_SECONDS = 10;
 export const GIF_MIN_SECONDS = 0.5;
 export const GIF_FPS = 12;
 
+/** The zoom from the whole frame to the tightest crop, as the phone allows. */
+export const GIF_MIN_ZOOM = 1;
+export const GIF_MAX_ZOOM = 6;
+
 /** The frame's width over its height. */
 export function gifRatio(videoW: number, videoH: number, aspect: GifAspect): number {
   if (aspect === "square" || !(videoW > 0 && videoH > 0)) return 1;
@@ -48,7 +52,7 @@ export function gifSize(ratio: number, edge: number): { width: number; height: n
 
 /**
  * Where the video is drawn in a frame of `width` by `height`: its top-left corner and size.
- * `zoom` is 1 and up; `panX` and `panY` run from -1 to 1 across what spills over each way.
+ * `zoom` runs from GIF_MIN_ZOOM to GIF_MAX_ZOOM; `panX` and `panY` run from -1 to 1 across what spills over each way.
  */
 export function gifPlacement(
   videoW: number,
@@ -60,7 +64,7 @@ export function gifPlacement(
   panY: number,
 ): { x: number; y: number; w: number; h: number } {
   const fit = Math.min(width / videoW, height / videoH);
-  const scale = fit * Math.max(1, zoom);
+  const scale = fit * Math.min(GIF_MAX_ZOOM, Math.max(GIF_MIN_ZOOM, zoom));
   const w = videoW * scale;
   const h = videoH * scale;
   const clamp = (v: number) => Math.max(-1, Math.min(1, v));

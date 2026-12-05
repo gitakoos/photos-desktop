@@ -64,6 +64,8 @@ export type OfflineStatus = {
   pinned: string[];
   /** How many of those have their original stored. */
   ready: number;
+  /** How many files of My files are kept offline beside them. */
+  files: number;
   /** The plaintext bytes those stored originals account for. */
   bytes: number;
   running: boolean;
@@ -131,9 +133,18 @@ function wanted(): Set<string> {
   return all;
 }
 
+/** The files kept offline by My files, whose copies share this store. */
+type OtherKeeper = { holds(uid: string): boolean; count(): number; clear(): void; reset(): void };
+let other: OtherKeeper | null = null;
+
+/** Lets My files keep its copies beside the photos': they open, count and free up as theirs do. */
+export function keepOfflineAlso(keeper: OtherKeeper | null): void {
+  other = keeper;
+}
+
 /** Whether anything still keeps this photo offline. */
 function held(uid: string): boolean {
-  if (pins().has(uid)) return true;
+  if (pins().has(uid) || other?.holds(uid)) return true;
   for (const uids of albumPins.values()) if (uids.has(uid)) return true;
   return false;
 }
@@ -160,6 +171,7 @@ function savePins(): void {
  * blobs on disk stay exactly where they are for that account to come back to.
  */
 export function resetOfflineState(): void {
+  other?.reset();
   pinned = null;
   albumPins = new Map();
   captureTimes = new Map();
@@ -176,9 +188,11 @@ export function isOfflineReady(uid: string): boolean {
 
 export function offlineStatus(): OfflineStatus {
   const usage = originalUsage();
+  const files = other?.count() ?? 0;
   return {
     pinned: [...wanted()],
-    ready: usage.count,
+    ready: Math.max(0, usage.count - files),
+    files,
     bytes: usage.bytes,
     running: progress.running,
     done: progress.done,
@@ -343,6 +357,7 @@ export function unpinAllOffline(): OfflineStatus {
   set.clear();
   albumPins.clear();
   savePins();
+  other?.clear();
   const freed = originalDeleteAll();
   process.stderr.write(`[offline] freed ${freed} stored originals (${listed} listed)\n`);
   return offlineStatus();

@@ -20,8 +20,8 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { describe, expect, it } from "vitest";
-import { halfToFloatTable, rank } from "./semantic.ts";
+import { describe, expect, it, vi } from "vitest";
+import { halfToFloatTable, rank, startModelDownloadWhenUnmetered, type ConnectionWatch } from "./semantic.ts";
 
 /** Half-precision patterns of a few exact values. */
 const H = { zero: 0x0000, one: 0x3c00, half: 0x3800, minusOne: 0xbc00, two: 0x4000 };
@@ -64,5 +64,32 @@ describe("ranking the phone's vectors against a query", () => {
     const hits = rank([copy(["a"], [[H.half, H.half]]), copy(["a"], [[H.one, H.zero]])], q, 10, 0);
     expect(hits).toHaveLength(1);
     expect(hits[0].score).toBeCloseTo(1, 5);
+  });
+});
+
+describe("the text model fetch the app makes on its own", () => {
+  const watch = (answer: { metered: boolean } | null): ConnectionWatch => ({
+    refresh: async () => {},
+    known: () => answer !== null,
+    peek: () => ({ saving: false, metered: answer?.metered ?? false }),
+  });
+  const started = { state: "downloading", done: 0, total: 1 } as const;
+
+  it("starts on a connection that is not metered", async () => {
+    const start = vi.fn(() => started);
+    expect(await startModelDownloadWhenUnmetered(watch({ metered: false }), start)).toEqual(started);
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts nothing on a metered connection and stays absent", async () => {
+    const start = vi.fn(() => started);
+    expect(await startModelDownloadWhenUnmetered(watch({ metered: true }), start)).toEqual({ state: "absent" });
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("starts nothing while the host has not said what the connection is", async () => {
+    const start = vi.fn(() => started);
+    expect(await startModelDownloadWhenUnmetered(watch(null), start)).toEqual({ state: "absent" });
+    expect(start).not.toHaveBeenCalled();
   });
 });

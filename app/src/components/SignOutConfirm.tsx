@@ -49,7 +49,7 @@ export function SignOutConfirm({ onConfirm, onCancel }: { onConfirm: () => void;
 }
 
 /** The kinds of change a sign-out would delete, in the order the message names them. */
-const KINDS = ["labels", "hidden", "faces", "settings", "albumOrder"];
+const KINDS = ["labels", "hidden", "faces", "settings", "albumOrder", "offlineEdits"];
 
 /**
  * The wait while what sign-out deletes goes to Proton Drive. Cancel stops waiting and keeps the

@@ -108,11 +108,14 @@ export const TopStrip = forwardRef<
     activity: Activity | null;
     /** A file is being dragged over the window, so the upload reads as a drop target. */
     dragging: boolean;
-    onUpload: () => void;
+    /** The Upload button pressed, with where it is on screen. */
+    onUpload: (at: DOMRect) => void;
     onSettings: () => void;
+    /** A page's own results under the field, in place of the suggestions. */
+    dropdown?: ReactNode;
   }
 >(function TopStrip(
-  { query, onQuery, pills, onClearAll, suggestions, labelChips, clearable, activity, dragging, onUpload, onSettings },
+  { query, onQuery, pills, onClearAll, suggestions, labelChips, clearable, activity, dragging, onUpload, onSettings, dropdown },
   searchRef,
 ) {
   const t = useT();
@@ -171,12 +174,13 @@ export const TopStrip = forwardRef<
         suggestions={suggestions}
         labelChips={labelChips}
         clearable={clearable}
+        dropdown={dropdown}
       />
 
       <div className="g-strip-end" data-tauri-drag-region>
         <button
           className={`g-strip-upload${busy ? " busy" : ""}${spinning ? " spin" : ""}${dragging ? " drop" : ""}`}
-          onClick={onUpload}
+          onClick={(e) => onUpload(e.currentTarget.getBoundingClientRect())}
           title={dragging ? t("photos.dropTitle") : busy ? (why ? `${label}\n${why}` : label) : t("photos.uploadTitle")}
         >
           <span className="g-strip-upico">
@@ -213,16 +217,20 @@ export const SearchField = forwardRef<
     className?: string;
     placeholder?: string;
     onFocusChange?: (focused: boolean) => void;
+    /** A page's own results under the field, in place of the suggestions and the label chips. */
+    dropdown?: ReactNode;
   }
 >(function SearchField(
-  { query, onQuery, pills, onClearAll, suggestions, labelChips, clearable, className, placeholder, onFocusChange },
+  { query, onQuery, pills, onClearAll, suggestions, labelChips, clearable, className, placeholder, onFocusChange, dropdown },
   searchRef,
 ) {
   const t = useT();
   const [focused, setFocused] = useState(false);
   const [active, setActive] = useState(0);
   // The label chips and their More stand where the suggestions would, reached the same way.
-  const choices: { key: string; onPick: () => void }[] = labelChips
+  const choices: { key: string; onPick: () => void }[] = dropdown
+    ? []
+    : labelChips
     ? [
         ...labelChips.labels.map((l) => ({ key: l.key, onPick: () => labelChips.onPick(l.key) })),
         { key: "more", onPick: labelChips.onMore },
@@ -287,6 +295,11 @@ export const SearchField = forwardRef<
         }
       }}
     />
+    {focused && dropdown && (
+      <div className="g-strip-suggest g-strip-pane" onMouseDown={(e) => e.preventDefault()}>
+        {dropdown}
+      </div>
+    )}
     {offered && labelChips && (
       <div className="g-strip-suggest g-strip-labels" role="listbox" aria-label={t("library.labels")}>
         {labelChips.labels.map((label, i) => (

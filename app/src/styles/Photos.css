@@ -359,6 +359,15 @@
   padding-top: 22px;
   padding-bottom: 16px;
 }
+/* The tools line up with the title line, not with the title and the count under it. */
+.has-sidebar .g-topbar:has(> .g-pagehead),
+.has-sidebar .g-selhead:not(.floating):has(> .g-pagehead) {
+  align-items: flex-start;
+}
+.has-sidebar .g-topbar:has(> .g-pagehead) > :not(.g-pagehead, .g-selhead),
+.has-sidebar .g-selhead:not(.floating):has(> .g-pagehead) > :not(.g-pagehead) {
+  margin-top: calc((26px * 1.15 - 36px) / 2);
+}
 
 /* A page's own head in the sidebar layout: a large title, how many under it. */
 .g-pagehead {
@@ -382,33 +391,6 @@
   font-size: 13px;
   color: var(--fg-mute);
 }
-.g-pagetitlerow {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-/* An action that belongs to the page itself, as an icon beside its title. */
-.g-titleact {
-  width: 34px;
-  height: 34px;
-  display: grid;
-  place-items: center;
-  border: none;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--fg-dim);
-  cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-.g-titleact:hover {
-  background: var(--line-06);
-  color: var(--fg-primary);
-}
-.g-titleact.danger:hover {
-  background: rgba(var(--error-rgb), 0.12);
-  color: var(--status-error);
-}
-
 /* The page's toolbar: icon buttons that each drop a menu, as the system Photos app has. */
 .g-tools {
   display: flex;
@@ -645,7 +627,7 @@
 
 /* Empty trash: reads as the destructive thing it is, before it is ever clicked. */
 .g-chip.danger {
-  color: var(--status-error);
+  color: var(--error);
 }
 .g-chip.danger:hover {
   background: var(--status-error);
@@ -1162,29 +1144,6 @@
   transition: transform 0.16s ease;
 }
 
-/* The first tile in the grid makes a new album, so the shape matches a cover
-   and only the dashed edge says it is not one. */
-.g-album-newbox {
-  display: grid;
-  place-items: center;
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  border-radius: 12px;
-  border: 1px dashed var(--border);
-  color: var(--fg-dim);
-}
-.g-album-new:hover .g-album-newbox {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.g-album-new:hover .g-album-name {
-  color: var(--accent);
-}
-.g-album-newplus {
-  font-size: 30px;
-  font-weight: 300;
-  line-height: 1;
-}
 /* Per-album download toggle, top-right of the cover. Shown on hover, and stays lit
    (green) while the album keeps itself downloaded. */
 .g-album-sync {
@@ -1267,6 +1226,30 @@
   aspect-ratio: 1 / 1.3;
   border-radius: 12px;
 }
+/* A picked album: the tick shows, and a ring sits inside the cover or the row's thumbnail. */
+.g-album:hover .g-seldot,
+.g-album.sel .g-seldot,
+.al-row:hover .g-seldot,
+.al-row.sel .g-seldot {
+  opacity: 1;
+}
+.al-row .th .g-seldot {
+  top: 4px;
+  left: 4px;
+}
+.g-album.sel .g-album-cover::after,
+.al-row.sel .th::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 2.5px var(--accent);
+}
+.al-row.sel {
+  background: rgba(var(--accent-rgb), 0.12);
+}
 
 /* The album list as rows: cover, name, size, last change, and the grip first while arranging. */
 .al-list {
@@ -1307,12 +1290,6 @@
   height: 100%;
   object-fit: cover;
   display: block;
-}
-.al-newbox {
-  display: grid;
-  place-items: center;
-  border: 1.5px dashed var(--fg-mute);
-  background: transparent !important;
 }
 .al-row .nm {
   overflow: hidden;
@@ -1504,6 +1481,32 @@
   opacity: 1;
 }
 
+/* A file with no picture of its own: its type's icon, and its name always shown. */
+.g-fileface {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 10px;
+  background: var(--surface);
+  pointer-events: none;
+}
+.g-fileface-name {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.g-fileface ~ .g-cell-name {
+  display: none;
+}
+
 /* ---- Upload button in the top bar ---- */
 .g-uploadbtn {
   flex: 0 0 auto;
@@ -1586,41 +1589,67 @@
 }
 
 /* ---- Selection: hover dot, marquee, action bar ---- */
+/* One look for every selectable tile, card and row: the vector tick of `SelectDot`, a ring inside
+   the tile drawn above the picture, and the picture left as it is. */
 .g-seldot {
   position: absolute;
   top: 6px;
   left: 6px;
+  z-index: 2;
   width: 20px;
   height: 20px;
-  display: grid;
-  place-items: center;
-  border-radius: 999px;
-  border: 1.5px solid rgba(255, 255, 255, 0.8);
-  background: rgba(0, 0, 0, 0.32);
-  color: #fff;
-  font-size: 12px;
-  line-height: 1;
   opacity: 0;
   cursor: pointer;
-  transition: opacity 0.1s ease, transform 0.14s cubic-bezier(0.2, 0.9, 0.3, 1),
-    background 0.12s ease, border-color 0.12s ease;
+  transition: opacity 0.1s ease;
 }
-.g-cell:hover .g-seldot {
-  opacity: 1;
+.g-seldot svg {
+  display: block;
 }
+.g-seldot circle {
+  fill: rgba(0, 0, 0, 0.32);
+  stroke: rgba(255, 255, 255, 0.85);
+  stroke-width: 1.5;
+  transition: fill 0.12s ease, stroke 0.12s ease;
+}
+.g-seldot.on circle,
+.sel .g-seldot circle {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+.g-seldot path {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.g-cell:hover .g-seldot,
+.lib-card:hover .g-seldot,
+.lib-findcell:hover .g-seldot,
+.g-seldot.on,
 .g-cell.sel .g-seldot {
   opacity: 1;
-  /* A small grow as the accent fills in, so ticking a photo has a beat to it. */
-  transform: scale(1.08);
-  background: var(--accent);
-  border-color: var(--accent);
 }
-.g-cell.sel {
-  outline: 2.5px solid var(--accent);
-  outline-offset: -2.5px;
+/* A pseudo-element rather than an outline, which the picture's own layer can paint over. */
+.g-cell.sel:not(.arr-over)::after,
+.g-cell.ctx:not(.sel)::after,
+.g-cell.hl:not(.sel)::after,
+.lib-card.selected::before,
+.lib-findcell.selected::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 2.5px var(--accent);
 }
-.g-cell.sel img {
-  filter: brightness(0.82);
+/* A menu open on an item outside the selection, and the item a search led to: a lighter ring. */
+.g-cell.ctx:not(.sel)::after {
+  box-shadow: inset 0 0 0 2px rgba(var(--accent-rgb), 0.55);
+}
+.g-cell.hl:not(.sel)::after {
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .g-marquee {
@@ -1687,6 +1716,10 @@
 }
 .g-selhead .g-pagetitle {
   color: var(--accent);
+}
+/* The actions give way first: labels, then whole buttons into More, never the title. */
+.g-selhead .g-pagehead {
+  flex-shrink: 0;
 }
 .g-selbar {
   flex: 0 1 auto;

@@ -232,6 +232,7 @@ async function run(
   up.prepareImport(w.photos, {}, {}, w.library);
   const atReview = await settle((s) => s.importing?.phase === "review" && s.importing.checked === s.importing.items);
   const byContent = atReview.importing?.byContent;
+  const already = atReview.importing?.already;
   const review = up.getImportReview()!;
   const checks = up.getImportChecks()!;
   const verdict: Record<string, string> = {};
@@ -241,7 +242,13 @@ async function run(
   up.confirmImport(w.photos, exclude(byPath), true, true);
   let done: any = null;
   try { done = await settle(finished); } catch { done = up.getUploadStatus(); }
-  return { verdict, done, byContent, rows: up.getUploadStatus().items.map((i: any) => `${i.name}:${i.status}`) };
+  return {
+    verdict,
+    done,
+    byContent,
+    already,
+    rows: up.getUploadStatus().items.map((i: any) => `${i.name}:${i.status}`),
+  };
 }
 
 describe("the videos Drive keeps with a library photo", () => {
@@ -315,6 +322,45 @@ describe("what a move from My files lets go", () => {
     const outcomes = up.moveOutcomes(kept, sourceOf, (f) => (f === "s.jpg" ? "skipped" : "done"), photo);
     expect(outcomes.every((o) => o.settled)).toBe(true);
     expect(up.moveOutcomes(kept, sourceOf, () => "failed", photo).some((o) => o.settled)).toBe(false);
+  });
+});
+
+describe("the albums of a My files import", () => {
+  it("takes the album chosen by its uid in place of the staging folder's", () => {
+    const items = [{ file: "Italy/a.jpg", album: "Italy" }, { file: "Trip/b.jpg", album: "Trip" }];
+    up.myFilesAlbums(items, new Map([["Italy/a.jpg", "Holiday"], ["Trip/b.jpg", "Holiday"]]), new Map([["Italy/a.jpg", "u2"], ["Trip/b.jpg", "u2"]]));
+    expect(items).toEqual([
+      { file: "Italy/a.jpg", album: "Holiday", albumUid: "u2", alsoIn: undefined },
+      { file: "Trip/b.jpg", album: "Holiday", albumUid: "u2", alsoIn: undefined },
+    ]);
+  });
+
+  it("never makes an album named after the folder of a copy merged into another", () => {
+    const items = [{ file: "Italy/a.jpg", album: "Italy", alsoIn: ["Trip"] }, { file: "Trip/b.jpg", album: "Trip" }];
+    up.myFilesAlbums(items, new Map([["Italy/a.jpg", "Holiday"], ["Trip/b.jpg", "Holiday"]]), new Map());
+    expect(items[0]).toEqual({ file: "Italy/a.jpg", album: "Holiday", alsoIn: undefined });
+  });
+
+  it("keeps the other album a merged copy was chosen into, by its chosen name", () => {
+    const items = [{ file: "Italy/a.jpg", album: "Italy", alsoIn: ["Trip", "Gone"] }, { file: "Trip/b.jpg", album: "Trip" }];
+    up.myFilesAlbums(items, new Map([["Italy/a.jpg", "Italia"], ["Trip/b.jpg", "Utazás"]]), new Map());
+    expect(items[0].alsoIn).toEqual(["Utazás"]);
+  });
+});
+
+describe("which upload group a reviewed item joins", () => {
+  it("keeps two albums of one name apart when each was chosen by itself", () => {
+    expect(up.albumGroupKey({ album: "Trip", albumUid: "a1" }, true)).toBe("u:a1");
+    expect(up.albumGroupKey({ album: "Trip", albumUid: "a2" }, true)).toBe("u:a2");
+  });
+
+  it("groups by name an album that is to be found or made", () => {
+    expect(up.albumGroupKey({ album: "Trip" }, true)).toBe("a:Trip");
+  });
+
+  it("puts on the timeline an item with no album, or every item with albums off", () => {
+    expect(up.albumGroupKey({ album: null, albumUid: "a1" }, true)).toBe("");
+    expect(up.albumGroupKey({ album: "Trip", albumUid: "a1" }, false)).toBe("");
   });
 });
 
@@ -648,7 +694,7 @@ describe("an export imported against the library", () => {
     up.discardImport();
   });
 
-  it("finds its own lighter copy of a file the review found new, by what this computer uploaded", async () => {
+  it("counts a file whose lighter copy went up from this computer as already in the library", async () => {
     initStore(mkdtempSync(join(tmpdir(), "pfp-ledger-")));
     setDataKey(randomBytes(32));
     forgetCompressedUploads();
@@ -658,10 +704,91 @@ describe("an export imported against the library", () => {
     const w = world([{ uid: "lib-light", video: true, bytes: Buffer.alloc(3000, 22), name: "clip.mp4" }]);
     rememberCompressedUpload(sha1(V), "lib-light");
     const r = await run(root, w);
-    expect(r.verdict["clip.mp4"]).toBe("new/");
+    expect(r.verdict["clip.mp4"]).toBe("already/same_file");
+    expect(r.already).toBe(1);
     expect(w.uploads).toEqual([]);
     expect(r.rows).toEqual(["clip.mp4:skipped"]);
     expect(w.added.flatMap((a) => a.uids)).toEqual(["lib-light"]);
   });
+
+  it("counts a lighter copy from this computer also when the library's hashes cannot be had", async () => {
+    initStore(mkdtempSync(join(tmpdir(), "pfp-ledger-")));
+    setDataKey(randomBytes(32));
+    forgetCompressedUploads();
+    const P = await picture(141);
+    const root = tree("ledger-unlisted", { "Trip/p.jpg": P });
+    const w = world([{ uid: "lib-light", bytes: await picture(142), name: "p.jpg" }], { unlisted: ["lib-light"] });
+    rememberCompressedUpload(sha1(P), "lib-light");
+    const r = await run(root, w);
+    expect(r.byContent).toBe(false);
+    expect(r.verdict["p.jpg"]).toBe("already/same_file");
+    expect(w.uploads).toEqual([]);
+    expect(w.added.flatMap((a) => a.uids)).toEqual(["lib-light"]);
+  });
+
+  it("uploads a file again when the lighter copy that went up from here is no longer in the library", async () => {
+    initStore(mkdtempSync(join(tmpdir(), "pfp-ledger-")));
+    setDataKey(randomBytes(32));
+    forgetCompressedUploads();
+    const P = await picture(143);
+    const root = tree("ledger-gone", { "Trip/p.jpg": P });
+    const w = world([{ uid: "lib-other", bytes: await picture(144), name: "o.jpg" }]);
+    rememberCompressedUpload(sha1(P), "lib-trashed");
+    const r = await run(root, w);
+    expect(r.verdict["p.jpg"]).toBe("new/");
+    expect(r.already).toBe(0);
+    expect(w.uploads.map((u) => u.name)).toEqual(["p.jpg"]);
+  });
+
+  it("uploads a file moved out of My files whole, although a lighter copy of it went up from here", async () => {
+    initStore(mkdtempSync(join(tmpdir(), "pfp-ledger-")));
+    setDataKey(randomBytes(32));
+    forgetCompressedUploads();
+    const P = await picture(147);
+    const { client } = myFiles([{ uid: "f-p", name: "p.jpg", bytes: P }]);
+    const w = world([{ uid: "lib-light", bytes: await picture(148), name: "p.jpg" }]);
+    rememberCompressedUpload(sha1(P), "lib-light");
+    await move(client, w);
+    expect(w.uploads.map((u) => u.name)).toEqual(["p.jpg"]);
+  });
+
+  it("does not count a Live Photo's still by a lighter copy, since the still goes up as it is", async () => {
+    initStore(mkdtempSync(join(tmpdir(), "pfp-ledger-")));
+    setDataKey(randomBytes(32));
+    forgetCompressedUploads();
+    const S = await picture(145), M = Buffer.alloc(5000, 31);
+    const root = tree("ledger-live", { "Trip/IMG_8.jpg": S, "Trip/IMG_8.mov": M });
+    const w = world([{ uid: "lib-light", bytes: await picture(146), name: "IMG_8.jpg" }]);
+    rememberCompressedUpload(sha1(S), "lib-light");
+    const r = await run(root, w);
+    expect(r.verdict["IMG_8.jpg"]).toBe("new/");
+  });
 });
 
+
+describe("a My files import whose choices were made in the dialog", () => {
+  it("uploads once checked, into the album chosen, without waiting on a review", async () => {
+    const A = await picture(121), B = await picture(122);
+    const { client } = myFiles([
+      { uid: "f-a", name: "a.jpg", bytes: A },
+      { uid: "f-b", name: "b.jpg", bytes: B },
+    ]);
+    const w = world([{ uid: "lib-b", bytes: B, name: "b.jpg" }]);
+    const chosen = [
+      { uid: "f-a", folder: "Trip", album: "Holiday" },
+      { uid: "f-b", folder: "Trip", album: "Holiday" },
+    ];
+    up.startMyFilesImport(client, [], chosen, false, true);
+    await settle((s) => s.importing?.phase === "ready");
+    up.prepareImport(w.photos, {}, {}, w.library);
+    const reviewed: unknown[] = [];
+    await settle((s) => {
+      if (s.importing?.phase === "review") reviewed.push(s.importing.direct);
+      return finished(s);
+    });
+    expect(reviewed.filter((direct) => direct !== true)).toEqual([]);
+    expect(w.uploads.map((u) => u.name)).toEqual(["a.jpg"]);
+    expect(w.added.map((a) => a.album)).toEqual(["album-Holiday"]);
+    expect(w.added.flatMap((a) => a.uids).sort()).toEqual(["lib-b", "new-1"]);
+  });
+});

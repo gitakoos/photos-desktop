@@ -159,10 +159,24 @@ describe("sharing the scan with the other device", () => {
     ]);
     expect(adoptScanned(store, theirs, library)).toBe(2);
     expect(store.has("vol~p1") && store.has("vol~p2") && !store.has("vol~p9")).toBe(true);
-    expect(store.facesOf("vol~p1").map((f) => f.id)).toEqual(["vol~p1#0"]);
+    expect(store.facesOf("vol~p1").map((f) => f.id)).toEqual(["vol~p1#0", "vol~p1#1"]);
     expect(store.facesOf("vol~p2")).toEqual([]);
     const person = store.people.people.find((x) => x.name === "Anna");
     expect(person && store.people.assign["vol~p1#0"]).toBe(person!.id);
+  });
+
+  it("takes over the other device's rejected faces as rejected", () => {
+    const rand = seeded(74);
+    const a = direction(rand);
+    const store = new FaceStore();
+    store.load();
+    const left = { ...phone("p1", 1, [0.5, 0.5, 0.6, 0.6], a, true), person: "Anna" };
+    const theirs = copy([phone("p1", 0, [0.1, 0.1, 0.3, 0.4], direction(rand)), left]);
+    expect(adoptScanned(store, theirs, new Map([["p1", "vol~p1"]]))).toBe(1);
+    expect(store.facesOf("vol~p1").map((f) => f.id)).toEqual(["vol~p1#0", "vol~p1#1"]);
+    expect(store.people.rejected).toEqual(["vol~p1#1"]);
+    expect(store.people.assign["vol~p1#1"]).toBeUndefined();
+    expect(copyForDrive(store, "Desk", 1).faces.find((f) => f.index === 1)!.rejected).toBe(true);
   });
 
   it("leaves a photo scanned here as it is", () => {
@@ -252,6 +266,75 @@ describe("taking in another device's copy", () => {
     const result = applyCopy(store, { ...copy([face]), createdAt: 5 })!;
     expect(result.conflicts).toBe(1);
     expect(listPeople(store).named.map((x) => x.name)).toEqual(["Anna"]);
+  });
+
+  /** `store`'s one face grouped under `name` by this computer's own grouping, confirmed when asked. */
+  function groupedHere(store: FaceStore, name: string, confirmed = false) {
+    store.people.people.push({ id: "here", name, isOther: false });
+    store.people.assign["vol~p1#0"] = "here";
+    if (confirmed) store.people.confirmed["vol~p1#0"] = name;
+  }
+  const nameOn = (store: FaceStore) => store.people.people.find((x) => x.id === store.people.assign["vol~p1#0"])?.name;
+
+  it("puts a name confirmed there on a face grouped here under someone else automatically", () => {
+    const { store, face } = oneFace("Bela", true);
+    groupedHere(store, "Anna");
+    const result = applyCopy(store, { ...copy([face]), createdAt: 5 })!;
+    expect(result.named).toBe(1);
+    expect(result.conflicts).toBe(0);
+    expect(nameOn(store)).toBe("Bela");
+    expect(store.people.confirmed["vol~p1#0"]).toBe("Bela");
+  });
+
+  it("confirms a face grouped here under the same name", () => {
+    const { store, face } = oneFace("Anna", true);
+    groupedHere(store, "Anna");
+    const result = applyCopy(store, { ...copy([face]), createdAt: 5 })!;
+    expect(result.conflicts).toBe(0);
+    expect(store.people.assign["vol~p1#0"]).toBe("here");
+    expect(store.people.confirmed["vol~p1#0"]).toBe("Anna");
+  });
+
+  it("keeps an automatic grouping here over the other device's automatic one", () => {
+    const { store, face } = oneFace("Bela");
+    groupedHere(store, "Anna");
+    const result = applyCopy(store, { ...copy([face]), createdAt: 5 })!;
+    expect(result.named).toBe(0);
+    expect(result.conflicts).toBe(0);
+    expect(nameOn(store)).toBe("Anna");
+    expect(store.people.confirmed["vol~p1#0"]).toBeUndefined();
+  });
+
+  it("keeps a name confirmed here over a different name confirmed there", () => {
+    const { store, face } = oneFace("Bela", true);
+    groupedHere(store, "Anna", true);
+    const result = applyCopy(store, { ...copy([face]), createdAt: 5 })!;
+    expect(result.named).toBe(0);
+    expect(result.conflicts).toBe(1);
+    expect(nameOn(store)).toBe("Anna");
+    expect(store.people.confirmed["vol~p1#0"]).toBe("Anna");
+  });
+
+  it("a name the phone grouped survives this computer's first regroup", async () => {
+    const rand = seeded(75);
+    const a = direction(rand);
+    const b = direction(rand);
+    const store = new FaceStore();
+    store.load();
+    store.people.deviceId = EARLIER_ID;
+    const box: Box = [0.1, 0.1, 0.3, 0.4];
+    const looks = [a, a, a, b, b];
+    const faces: SnapshotFace[] = [];
+    looks.forEach((look, i) => {
+      const embedding = faceOf(look, rand, 0.3);
+      store.put(`vol~p${i}`, [local(`vol~p${i}`, 0, box, embedding)]);
+      faces.push({ ...phone(`p${i}`, 0, box, embedding), person: "Ann" });
+    });
+    expect(applyCopy(store, { ...copy(faces), createdAt: 5 })!.named).toBe(5);
+    await regroupAll(store);
+    const named = listPeople(store).named;
+    expect(named.map((x) => x.name)).toEqual(["Ann"]);
+    expect([...named[0].uids].sort()).toEqual(["vol~p0", "vol~p1", "vol~p2", "vol~p3", "vol~p4"]);
   });
 
   it("puts a confirmed name on the face whose numbers agree when the boxes overlap in between", async () => {

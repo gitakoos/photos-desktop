@@ -91,7 +91,7 @@
   margin-left: auto;
 }
 .cf-btn.inv-decline {
-  color: var(--status-error);
+  color: var(--error);
 }
 .inv-actions .cf-btn:disabled {
   opacity: 0.5;

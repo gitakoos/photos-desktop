@@ -74,7 +74,7 @@ from the tag matching the version shipped:
 These packages are compiled into resources\sidecar\server.mjs. The list is
 every package esbuild reported as an input to that bundle.
 
-13 packages:
+14 packages:
 
   @noble/hashes 1.8.0                         MIT
   @noble/hashes 2.4.0                         MIT
@@ -85,6 +85,7 @@ every package esbuild reported as an input to that bundle.
   bcryptjs 3.0.3                              BSD-3-Clause
   core-js 3.51.0                              MIT
   exifr 7.1.3                                 MIT
+  ignore 7.0.16                               MIT
   pend 1.2.0                                  MIT
   ttag 1.8.12                                 MIT
   undici 7.30.1                               MIT
@@ -479,6 +480,34 @@ exifr 7.1.3
 
 ------------------------------------------------------------------------------
 
+
+ignore 7.0.16
+  Licence: MIT
+  Project: https://github.com/kaelzhang/node-ignore
+
+    Copyright (c) 2013 Kael Zhang <i@kael.me>, contributors
+    http://kael.me/
+
+    Permission is hereby granted, free of charge, to any person obtaining
+    a copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to
+    the following conditions:
+
+    The above copyright notice and this permission notice shall be
+    included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+    NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+    LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+    WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
 
 pend 1.2.0
   Licence: MIT
@@ -1754,7 +1783,7 @@ MIT OR Apache-2.0  (141 crates)
   cipher 0.5.2  [app]
       RustCrypto Developers
       https://github.com/RustCrypto/traits
-  cookie 0.18.2  [both]
+  cookie 0.18.3  [both]
       Sergio Benitez <sb@sergio.bz>, Alex Crichton <alex@alexcrichton.com>
       https://github.com/SergioBenitez/cookie-rs
   cpubits 0.1.1  [app]
@@ -1818,7 +1847,7 @@ MIT OR Apache-2.0  (141 crates)
   flate2 1.1.11  [both]
       Alex Crichton <alex@alexcrichton.com>, Josh Triplett <josh@joshtriplett.org>
       https://github.com/rust-lang/flate2-rs
-  form_urlencoded 1.2.2  [both]
+  form_urlencoded 1.2.3  [both]
       The rust-url developers
       https://github.com/servo/rust-url
   getrandom 0.3.4  [both]
@@ -2046,7 +2075,7 @@ MIT OR Apache-2.0  (141 crates)
   universal-hash 0.6.1  [app]
       RustCrypto Developers
       https://github.com/RustCrypto/traits
-  url 2.5.8  [both]
+  url 2.5.9  [both]
       The rust-url developers
       https://github.com/servo/rust-url
   web-time 1.1.0  [both]
@@ -3626,17 +3655,18 @@ Licences named in section 4 with no text reproduced here
       licences, and the text of CC0-1.0 and Apache-2.0 is reproduced above.
 
 ==============================================================================
-7. ffmpeg, used to compress videos for upload
+7. ffmpeg, used to compress videos and open other formats
 ==============================================================================
 
-The application compresses videos with its own build of ffmpeg, installed as
-resources\ffmpeg\ffmpeg.exe and resources\ffmpeg\ffprobe.exe. It is built by
-ffmpeg/build.sh in this application's published source, from the exact
-upstream commits below, with no source modified. Because x264 is linked in,
-the built ffmpeg as a whole is licensed GPL-2.0-or-later, which is compatible
-with the GPL-3.0 this application uses. The GPL version 2 text is installed
-in full beside it as resources\ffmpeg\FFMPEG-LICENSE.txt, taken from the
-ffmpeg source (COPYING.GPLv2).
+The application compresses videos for upload, and opens the videos and
+pictures its window cannot show by itself, with its own build of ffmpeg,
+installed as resources\ffmpeg\ffmpeg.exe and resources\ffmpeg\ffprobe.exe. It
+is built by ffmpeg/build.sh in this application's published source, from the
+exact upstream commits below, with no source modified. Because x264 is linked
+in, the built ffmpeg as a whole is licensed GPL-2.0-or-later, which is
+compatible with the GPL-3.0 this application uses. The GPL version 2 text is
+installed in full beside it as resources\ffmpeg\FFMPEG-LICENSE.txt, taken from
+the ffmpeg source (COPYING.GPLv2).
 
   FFmpeg n9.0.2, commit 946fcce07b6dcd0331c8cc609192aeff5e1924f8
   https://git.ffmpeg.org/ffmpeg.git
@@ -3661,6 +3691,25 @@ ffmpeg source (COPYING.GPLv2).
   AMF headers v1.5.3, commit 57ee0cfb0e1a08d9041f77435653794c1b012be0
   https://github.com/GPUOpen-LibrariesAndSDKs/AMF
   Licence: MIT
+
+  libjxl v0.13.0, commit 5a7da83447212fe4900fc29ce97430b881caa67e
+  https://github.com/libjxl/libjxl
+  Licence: BSD-3-Clause, with the patent grant in its PATENTS file
+
+The JPEG XL decoder, linked in statically, carries these parts of libjxl's
+source tree, at the commits its v0.13.0 tag records:
+
+  Highway 1.2.0, commit 457c891775a7397bdb0376bb1031e6e027af1c48
+  https://github.com/google/highway
+  Licence: Apache-2.0 OR BSD-3-Clause, used here under BSD-3-Clause
+
+  brotli v1.2.1, commit db24a98aed38a16de78cc05ca15cdd8dc2a0d92d
+  https://github.com/google/brotli
+  Licence: MIT
+
+  skcms 2025_09_16, commit 96d9171c94b937a1b5f0293de7309ac16311b722
+  https://github.com/google/skcms
+  Licence: BSD-3-Clause
 
 ------------------------------------------------------------------------------
 Licence texts for the ffmpeg components
@@ -3768,6 +3817,142 @@ Licence texts for the ffmpeg components
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
 
+    Quoted from libjxl LICENSE:
+
+    Copyright (c) the JPEG XL Project Authors.
+    All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice, this
+       list of conditions and the following disclaimer.
+
+    2. Redistributions in binary form must reproduce the above copyright notice,
+       this list of conditions and the following disclaimer in the documentation
+       and/or other materials provided with the distribution.
+
+    3. Neither the name of the copyright holder nor the names of its
+       contributors may be used to endorse or promote products derived from
+       this software without specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+    AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+    DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+    FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+    DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+    SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+    CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+    OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+    Quoted from libjxl PATENTS:
+
+    Additional IP Rights Grant (Patents)
+
+    "This implementation" means the copyrightable works distributed by
+    Google as part of the JPEG XL project.
+
+    Google hereby grants to You a perpetual, worldwide, non-exclusive,
+    no-charge, royalty-free, irrevocable (except as stated in this section)
+    patent license to make, have made, use, offer to sell, sell, import,
+    transfer and otherwise run, modify and propagate the contents of this
+    implementation of JPEG XL, where such license applies only to those patent
+    claims, both currently owned or controlled by Google and acquired in
+    the future, licensable by Google that are necessarily infringed by this
+    implementation of JPEG XL.  This grant does not include claims that would be
+    infringed only as a consequence of further modification of this
+    implementation.  If you or your agent or exclusive licensee institute or
+    order or agree to the institution of patent litigation against any
+    entity (including a cross-claim or counterclaim in a lawsuit) alleging
+    that this implementation of JPEG XL or any code incorporated within this
+    implementation of JPEG XL constitutes direct or contributory patent
+    infringement, or inducement of patent infringement, then any patent
+    rights granted to you under this License for this implementation of JPEG XL
+    shall terminate as of the date such litigation is filed.
+
+    Quoted from Highway LICENSE-BSD3:
+
+    Copyright (c) The Highway Project Authors. All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without modification,
+    are permitted provided that the following conditions are met:
+
+    1.  Redistributions of source code must retain the above copyright notice, this
+        list of conditions and the following disclaimer.
+
+    2.  Redistributions in binary form must reproduce the above copyright notice,
+        this list of conditions and the following disclaimer in the documentation
+        and/or other materials provided with the distribution.
+
+    3.  Neither the name of the copyright holder nor the names of its
+        contributors may be used to endorse or promote products derived from
+        this software without specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+    AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+    DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+    FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+    DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+    SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+    CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+    OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+    Quoted from brotli LICENSE:
+
+    Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+    Quoted from skcms LICENSE:
+
+    Copyright (c) 2018 Google Inc. All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are
+    met:
+
+       * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+       * Redistributions in binary form must reproduce the above
+    copyright notice, this list of conditions and the following disclaimer
+    in the documentation and/or other materials provided with the
+    distribution.
+       * Neither the name of Google Inc. nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+    "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+    LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+    A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+    OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+    SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+    LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+    DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+    (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 ==============================================================================
 8. The macOS build
 ==============================================================================
@@ -3820,13 +4005,14 @@ ffmpeg
 The macOS app compresses videos and draws the picture a video or a HEIC still
 is uploaded with using its own build of ffmpeg, installed as
 Contents/Resources/ffmpeg/ffmpeg and ffprobe. It is built by ffmpeg/build.sh
-in this application's published source from the same FFmpeg and zimg commits
-as section 7, with no source modified. It links neither x264 nor any other GPL
-component, and encodes with VideoToolbox, which is part of macOS, so the built
-ffmpeg is licensed LGPL-2.1-or-later. The LGPL version 2.1 text is installed in
-full beside it as Contents/Resources/ffmpeg/FFMPEG-LICENSE.txt, taken from the
-ffmpeg source (COPYING.LGPLv2.1). The corresponding source of this ffmpeg is
-the FFmpeg commit named in section 7.
+in this application's published source from the same FFmpeg, zimg and libjxl
+(with Highway, brotli and skcms) commits as section 7, with no source
+modified. It links neither x264 nor any other GPL component, and encodes with
+VideoToolbox, which is part of macOS, so the built ffmpeg is licensed
+LGPL-2.1-or-later. The LGPL version 2.1 text is installed in full beside it as
+Contents/Resources/ffmpeg/FFMPEG-LICENSE.txt, taken from the ffmpeg source
+(COPYING.LGPLv2.1). The corresponding source of this ffmpeg is the commits
+named in section 7.
 
   FFmpeg n9.0.2, commit 946fcce07b6dcd0331c8cc609192aeff5e1924f8
   https://git.ffmpeg.org/ffmpeg.git
@@ -3835,6 +4021,12 @@ the FFmpeg commit named in section 7.
   zimg release-3.0.6, commit f819b14e8f39d1282400b0d9543e8ef73c1b2bbd
   https://github.com/sekrit-twc/zimg
   Licence: WTFPL, text in section 7
+
+  libjxl v0.13.0, commit 5a7da83447212fe4900fc29ce97430b881caa67e, with
+  Highway, brotli and skcms at the commits section 7 names
+  https://github.com/libjxl/libjxl
+  Licence: BSD-3-Clause (Highway under BSD-3-Clause, brotli MIT), texts in
+  section 7
 
 x264, libvpl, nv-codec-headers and the AMF headers are not part of the macOS
 build.
@@ -3958,15 +4150,32 @@ app.exe shows. The build puts that page inside app.exe itself. The list is
 every production dependency of app/package.json together with what each of
 them depends on.
 
-7 packages:
+24 packages:
 
   @tauri-apps/api 2.12.4                      Apache-2.0 OR MIT
   @tauri-apps/plugin-dialog 2.8.4             MIT OR Apache-2.0
   @tauri-apps/plugin-opener 2.7.3             MIT OR Apache-2.0
+  core-util-is 1.0.3                          MIT
+  docx-preview 0.4.1                          Apache-2.0
+  dompurify 3.5.0                             MPL-2.0 OR Apache-2.0
+  immediate 3.0.6                             MIT
+  inherits 2.0.4                              ISC
+  isarray 1.0.0                               MIT
+  jszip 3.10.1                                MIT OR GPL-3.0-or-later
   leaflet 1.9.4                               BSD-2-Clause
+  lie 3.3.0                                   MIT
+  marked 18.2.0                               MIT
+  pako 1.0.11                                 MIT AND Zlib
+  pdfjs-dist 6.5.438                          Apache-2.0
+  process-nextick-args 2.0.1                  MIT
   react 19.3.1                                MIT
   react-dom 19.3.1                            MIT
+  readable-stream 2.3.8                       MIT
+  safe-buffer 5.1.2                           MIT
   scheduler 0.28.0                            MIT
+  setimmediate 1.0.5                          MIT
+  string_decoder 1.1.1                        MIT
+  util-deprecate 1.0.2                        MIT
 
 ------------------------------------------------------------------------------
 
@@ -4020,6 +4229,149 @@ them depends on.
 
 ------------------------------------------------------------------------------
 
+core-util-is 1.0.3
+  Licence: MIT
+  Project: https://github.com/isaacs/core-util-is
+
+    Copyright Node.js contributors. All rights reserved.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to
+    deal in the Software without restriction, including without limitation the
+    rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+    sell copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+    IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+
+docx-preview 0.4.1
+  Licence: Apache-2.0 (the text is in section 6)
+  Project: https://github.com/VolodymyrBaydalka/docxjs
+
+------------------------------------------------------------------------------
+
+dompurify 3.5.0
+  Licence: MPL-2.0 OR Apache-2.0 (both texts are in section 6)
+  Project: https://github.com/cure53/DOMPurify
+
+------------------------------------------------------------------------------
+
+immediate 3.0.6
+  Licence: MIT
+  Project: https://github.com/calvinmetcalf/immediate
+
+    Copyright (c) 2012 Barnesandnoble.com, llc, Donavon West, Domenic Denicola, Brian Cavalier
+
+    Permission is hereby granted, free of charge, to any person obtaining
+    a copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to
+    the following conditions:
+
+    The above copyright notice and this permission notice shall be
+    included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+    NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+    LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+    WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+
+inherits 2.0.4
+  Licence: ISC
+  Project: https://github.com/isaacs/inherits
+
+    The ISC License
+
+    Copyright (c) Isaac Z. Schlueter
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+    REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+    FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+    INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+    LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+    OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+    PERFORMANCE OF THIS SOFTWARE.
+
+------------------------------------------------------------------------------
+
+isarray 1.0.0
+  Licence: MIT
+  Project: https://github.com/juliangruber/isarray
+  (quoted from the package's README.md, which carries its licence)
+
+    Copyright (c) 2013 Julian Gruber <julian@juliangruber.com>
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of
+    this software and associated documentation files (the "Software"), to deal in
+    the Software without restriction, including without limitation the rights to
+    use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+    of the Software, and to permit persons to whom the Software is furnished to do
+    so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+------------------------------------------------------------------------------
+
+jszip 3.10.1
+  Licence: MIT OR GPL-3.0-or-later, used here under MIT
+  Project: https://github.com/Stuk/jszip
+
+    The MIT License
+    ===============
+
+    Copyright (c) 2009-2016 Stuart Knightley, David Duponchel, Franz Buchinger, António Afonso
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+------------------------------------------------------------------------------
+
 leaflet 1.9.4
   Licence: BSD-2-Clause
   Project: https://leafletjs.com
@@ -4050,6 +4402,131 @@ leaflet 1.9.4
     CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
     OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+
+lie 3.3.0
+  Licence: MIT
+  Project: https://github.com/calvinmetcalf/lie
+
+    Copyright (c) 2014-2018 Calvin Metcalf, Jordan Harband
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+    **THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.**
+
+------------------------------------------------------------------------------
+
+marked 18.2.0
+  Licence: MIT
+  Project: https://marked.js.org
+
+    # License information
+
+    ## Contribution License Agreement
+
+    If you contribute code to this project, you are implicitly allowing your code
+    to be distributed under the MIT license. You are also implicitly verifying that
+    all code is your original work. `</legalese>`
+
+    ## Marked
+
+    Copyright (c) 2018+, MarkedJS (https://github.com/markedjs/)
+    Copyright (c) 2011-2018, Christopher Jeffrey (https://github.com/chjj/)
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+    ## Markdown
+
+    Copyright © 2004, John Gruber
+    http://daringfireball.net/
+    All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+    * Neither the name “Markdown” nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+    This software is provided by the copyright holders and contributors “as is” and any express or implied warranties, including, but not limited to, the implied warranties of merchantability and fitness for a particular purpose are disclaimed. In no event shall the copyright owner or contributors be liable for any direct, indirect, incidental, special, exemplary, or consequential damages (including, but not limited to, procurement of substitute goods or services; loss of use, data, or profits; or business interruption) however caused and on any theory of liability, whether in contract, strict liability, or tort (including negligence or otherwise) arising in any way out of the use of this software, even if advised of the possibility of such damage.
+
+------------------------------------------------------------------------------
+
+pako 1.0.11
+  Licence: MIT AND Zlib
+  Project: https://github.com/nodeca/pako
+
+    (The MIT License)
+
+    Copyright (C) 2014-2017 by Vitaly Puzrin and Andrei Tuputcyn
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+------------------------------------------------------------------------------
+
+pdfjs-dist 6.5.438
+  Licence: Apache-2.0 (the text is in section 6)
+  Project: https://mozilla.github.io/pdf.js/
+
+------------------------------------------------------------------------------
+
+process-nextick-args 2.0.1
+  Licence: MIT
+  Project: https://github.com/calvinmetcalf/process-nextick-args
+
+    Copyright (c) 2015 Calvin Metcalf
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    **THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.**
 
 ------------------------------------------------------------------------------
 
@@ -4109,6 +4586,88 @@ react-dom 19.3.1
 
 ------------------------------------------------------------------------------
 
+readable-stream 2.3.8
+  Licence: MIT
+  Project: https://github.com/nodejs/readable-stream
+
+    Node.js is licensed for use as follows:
+
+    """
+    Copyright Node.js contributors. All rights reserved.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to
+    deal in the Software without restriction, including without limitation the
+    rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+    sell copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+    IN THE SOFTWARE.
+    """
+
+    This license applies to parts of Node.js originating from the
+    https://github.com/joyent/node repository:
+
+    """
+    Copyright Joyent, Inc. and other Node contributors. All rights reserved.
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to
+    deal in the Software without restriction, including without limitation the
+    rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+    sell copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+    IN THE SOFTWARE.
+    """
+
+------------------------------------------------------------------------------
+
+safe-buffer 5.1.2
+  Licence: MIT
+  Project: https://github.com/feross/safe-buffer
+
+    The MIT License (MIT)
+
+    Copyright (c) Feross Aboukhadijeh
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+------------------------------------------------------------------------------
+
 scheduler 0.28.0
   Licence: MIT
   Project: https://react.dev/
@@ -4134,6 +4693,118 @@ scheduler 0.28.0
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+------------------------------------------------------------------------------
+
+setimmediate 1.0.5
+  Licence: MIT
+  Project: https://github.com/YuzuJS/setImmediate
+
+    Copyright (c) 2012 Barnesandnoble.com, llc, Donavon West, and Domenic Denicola
+
+    Permission is hereby granted, free of charge, to any person obtaining
+    a copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to
+    the following conditions:
+
+    The above copyright notice and this permission notice shall be
+    included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+    NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+    LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+    WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+
+string_decoder 1.1.1
+  Licence: MIT
+  Project: https://github.com/nodejs/string_decoder
+
+    Node.js is licensed for use as follows:
+
+    """
+    Copyright Node.js contributors. All rights reserved.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to
+    deal in the Software without restriction, including without limitation the
+    rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+    sell copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+    IN THE SOFTWARE.
+    """
+
+    This license applies to parts of Node.js originating from the
+    https://github.com/joyent/node repository:
+
+    """
+    Copyright Joyent, Inc. and other Node contributors. All rights reserved.
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to
+    deal in the Software without restriction, including without limitation the
+    rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+    sell copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+    IN THE SOFTWARE.
+    """
+
+------------------------------------------------------------------------------
+
+util-deprecate 1.0.2
+  Licence: MIT
+  Project: https://github.com/TooTallNate/util-deprecate
+
+    (The MIT License)
+
+    Copyright (c) 2014 Nathan Rajlich <nathan@tootallnate.net>
+
+    Permission is hereby granted, free of charge, to any person
+    obtaining a copy of this software and associated documentation
+    files (the "Software"), to deal in the Software without
+    restriction, including without limitation the rights to use,
+    copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following
+    conditions:
+
+    The above copyright notice and this permission notice shall be
+    included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+    OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+    NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+    HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+    WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+    OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 10. The Linux build
@@ -4184,14 +4855,15 @@ ffmpeg
 ------------------------------------------------------------------------------
 
 The Linux app compresses videos with its own build of ffmpeg, installed as
-/app/bin/resources/ffmpeg/ffmpeg and ffprobe. It is built by ffmpeg/build.sh in
-this application's published source from the same FFmpeg, x264, zimg and
-nv-codec-headers commits as section 7, with no source modified, and reaches the
-graphics card through VA-API and NVENC. VA-API and libdrm come from the GNOME
-runtime and are not part of this bundle. Because x264 is linked in, the built
-ffmpeg is licensed GPL-2.0-or-later; the GPL version 2 text is installed in
-full beside it as /app/bin/resources/ffmpeg/FFMPEG-LICENSE.txt. libvpl and the
-AMF headers are not part of the Linux build.
+/app/bin/resources/ffmpeg/ffmpeg and ffprobe. It is built by ffmpeg/build.sh
+in this application's published source from the same FFmpeg, x264, zimg,
+nv-codec-headers and libjxl (with Highway, brotli and skcms) commits as
+section 7, with no source modified, and reaches the graphics card through
+VA-API and NVENC. VA-API and libdrm come from the GNOME runtime and are not
+part of this bundle. Because x264 is linked in, the built ffmpeg is licensed
+GPL-2.0-or-later; the GPL version 2 text is installed in full beside it as
+/app/bin/resources/ffmpeg/FFMPEG-LICENSE.txt. libvpl and the AMF headers are
+not part of the Linux build.
 
 ------------------------------------------------------------------------------
 Rust crates linked into the Linux app only
@@ -4798,6 +5470,20 @@ ships with the crate; its conditions are in the header of its src/fdct.rs.
 
     We specifically permit and encourage the use of this software as the basis of
     commercial products, provided that all warranty or liability claims are
+
+==============================================================================
+11. Icons from Proton Drive for Android
+==============================================================================
+
+My files draws Proton Docs and Proton Sheets files with the icons Proton Drive
+for Android uses for them, redrawn as inline SVG with the same paths, colours
+and gradients.
+
+  Source     https://github.com/ProtonDriveApps/android-drive
+  Files      drive/base/presentation/src/main/res/drawable/ic_proton_docs_48.xml
+             drive/base/presentation/src/main/res/drawable/ic_proton_sheets_48.xml
+  Copyright  Proton AG
+  Licence    GPL-3.0, the same licence as this application (the file LICENSE)
 
 ==============================================================================
 End of third-party notices.

@@ -27,7 +27,7 @@ import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { readHiddenCopy, writeHiddenCopy, hiddenFileDevice, hiddenFileName } from "./driveData.ts";
-import { HiddenStore, linkOf } from "./hidden.ts";
+import { HiddenStore, isGoneOnDrive, linkOf } from "./hidden.ts";
 import { clearDataKey, HIDDEN_FILE, initStore, setDataKey, storeDir, StoreLockedError, wipeCache } from "./store.ts";
 
 const KEY = randomBytes(32);
@@ -176,6 +176,87 @@ describe("the hidden list on Drive", () => {
     expect(sorted(phone)).toEqual(sorted(pc));
     expect(sorted(pc).photos).toEqual(["a", "c"]);
     expect(pc.isHiddenAlbum("v~x")).toBe(false);
+  });
+});
+
+describe("a hidden album that is gone from Drive", () => {
+  const hiddenAlbum = (members: string[]) => {
+    const store = new HiddenStore(false);
+    store.set("albums", ["vol~a1"], true, 10, new Map([["vol~a1", members]]));
+    return store;
+  };
+
+  it("keeps its photos hidden one by one and leaves the hidden albums", () => {
+    const store = hiddenAlbum(["vol~x", "vol~y"]);
+    expect(store.albumGone("vol~a1", 20)).toBe(true);
+    expect(store.snapshot()).toMatchObject({ photos: ["x", "y"], albums: [], albumPhotos: [] });
+    expect(store.hiddenPhotoTest()("vol~x")).toBe(true);
+    expect(store.isHiddenAlbum("vol~a1")).toBe(false);
+  });
+
+  it("goes to Drive as the album shown again and its photos hidden, at the time it was found gone", () => {
+    const store = hiddenAlbum(["vol~x"]);
+    store.albumGone("vol~a1", 20);
+    const copy = store.forDrive("pc", "PC", 1);
+    expect(copy.photos).toEqual([{ key: "x", hidden: true, changedAt: 20 }]);
+    expect(copy.albums).toEqual([{ key: "a1", hidden: false, changedAt: 20 }]);
+  });
+
+  it("keeps the earlier time of a photo that was already hidden on its own", () => {
+    const store = hiddenAlbum(["vol~x", "vol~y"]);
+    store.set("photos", ["vol~x"], true, 5);
+    store.albumGone("vol~a1", 20);
+    expect(store.forDrive("pc", "PC", 1).photos).toEqual([
+      { key: "x", hidden: true, changedAt: 5 },
+      { key: "y", hidden: true, changedAt: 20 },
+    ]);
+  });
+
+  it("does not hide again the photos deleted with the album", () => {
+    const store = hiddenAlbum(["vol~kept", "vol~deleted"]);
+    store.albumGone("vol~a1", 20, (uid) => uid === "vol~deleted");
+    expect(store.snapshot()).toMatchObject({ photos: ["kept"], albums: [] });
+  });
+
+  it("drops an album with no photos known, and stops reading it", () => {
+    const store = new HiddenStore(false);
+    store.takeIn({ deviceId: "phone", deviceLabel: "Phone", createdAt: 1, photos: [], albums: [{ key: "a1", hidden: true, changedAt: 10 }] });
+    expect(store.albumGone("vol~a1", 20)).toBe(true);
+    expect(store.snapshot()).toMatchObject({ photos: [], albums: [] });
+    expect(store.hiddenAlbumUids()).toEqual([]);
+  });
+
+  it("changes nothing for an album that is not hidden", () => {
+    const store = new HiddenStore(false);
+    const v = store.version;
+    expect(store.albumGone("vol~a1", 20)).toBe(false);
+    expect(store.version).toBe(v);
+  });
+
+  it("lets a later show from another device win over the photo hidden for the gone album", () => {
+    const store = hiddenAlbum(["vol~x"]);
+    store.albumGone("vol~a1", 20);
+    store.takeIn({ deviceId: "phone", deviceLabel: "Phone", createdAt: 1, photos: [{ key: "x", hidden: false, changedAt: 30 }], albums: [] });
+    expect(store.hiddenPhotoTest()("vol~x")).toBe(false);
+  });
+
+  it("is not hidden again by an older copy that still lists the album as hidden", () => {
+    const store = hiddenAlbum(["vol~x"]);
+    store.albumGone("vol~a1", 20);
+    const newAlbums = store.takeIn({ deviceId: "phone", deviceLabel: "Phone", createdAt: 1, photos: [], albums: [{ key: "a1", hidden: true, changedAt: 10 }] });
+    expect(newAlbums).toBeNull();
+    expect(store.isHiddenAlbum("vol~a1")).toBe(false);
+  });
+
+  it("counts only Drive's own not-found as gone", () => {
+    expect(isGoneOnDrive(Object.assign(new Error("gone"), { name: "NotFoundAPIError", code: 2501 }))).toBe(true);
+    expect(isGoneOnDrive(Object.assign(new Error("gone"), { name: "ValidationError", code: 2501 }))).toBe(true);
+    expect(isGoneOnDrive(Object.assign(new Error("refused"), { name: "ValidationError", code: 2011 }))).toBe(false);
+    expect(isGoneOnDrive(Object.assign(new Error("slow"), { name: "StallError", stalled: true }))).toBe(false);
+    expect(isGoneOnDrive(Object.assign(new Error("fetch failed"), { name: "ConnectionError" }))).toBe(false);
+    expect(isGoneOnDrive(Object.assign(new Error("busy"), { name: "ServerError", status: 503 }))).toBe(false);
+    expect(isGoneOnDrive(new Error("Failed to decrypt"))).toBe(false);
+    expect(isGoneOnDrive(undefined)).toBe(false);
   });
 });
 

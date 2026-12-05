@@ -23,7 +23,7 @@
 import { describe, expect, it } from "vitest";
 import { TrashListing, type TrashItem } from "./trash.ts";
 
-const row = (uid: string): TrashItem => ({ uid, name: uid, type: "photo", mediaType: "image/jpeg", captureTime: 0, tags: [] });
+const row = (uid: string): TrashItem => ({ uid, name: uid, type: "photo", mediaType: "image/jpeg", captureTime: 0, tags: [], size: 0 });
 
 function counting(rows: TrashItem[] = [row("a")]) {
   let reads = 0;

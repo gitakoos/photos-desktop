@@ -21,7 +21,7 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
-import { useT } from "../lib/i18n";
+import { useT, useTn } from "../lib/i18n";
 import { rpc } from "../lib/rpc";
 import { labelState, matchingLabels, sameLabel } from "../lib/labels";
 import type { LocalLabel } from "../hooks/useLocalLabels";
@@ -49,6 +49,7 @@ export function LabelPicker({
   onClose: () => void;
 }) {
   const t = useT();
+  const tn = useTn();
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [full, setFull] = useState(false);
@@ -137,7 +138,7 @@ export function LabelPicker({
           <div className="ad-picker-titles">
             <h3 className="cf-title">{t("library.labels")}</h3>
             <p className="cf-msg">
-              {t(keys.length === 1 ? "common.photoCount.one" : "common.photoCount.other", { count: keys.length })}
+              {tn("common.photoCount", keys.length)}
             </p>
           </div>
           <button className="ad-close" onClick={onClose} title={t("common.close")} aria-label={t("common.close")}>

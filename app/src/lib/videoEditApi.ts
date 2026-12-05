@@ -26,6 +26,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { rpc } from "./rpc";
+import type { KeptReason, SaveMode } from "./editSave";
 import type { EditRequest } from "./videoEdit";
 
 /** What the host reads of a video it opened for editing. */
@@ -101,6 +102,8 @@ export type DriveVideoSource = {
   camera: string | null;
   latitude: number | null;
   longitude: number | null;
+  /** False where the edit cannot take the video's place. */
+  replaceable?: boolean;
 };
 
 const POLL_MS = 400;
@@ -110,11 +113,12 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * Downloads a Drive video to the editor's staging folder and answers where it is, with what the
  * copy keeps of it. `cancelled` is read between polls; a download dropped that way is stopped.
  */
-export async function downloadDriveVideo(
+export async function downloadDriveVideo<S extends DriveVideoSource = DriveVideoSource>(
   uid: string,
   cancelled: () => boolean,
-): Promise<{ path: string; source: DriveVideoSource } | null> {
-  const source = await rpc<DriveVideoSource>("videoEditSource", { uid });
+  method: "videoEditSource" | "myFilesVideoEditSource" = "videoEditSource",
+): Promise<{ path: string; source: S } | null> {
+  const source = await rpc<S>(method, { uid });
   for (;;) {
     if (cancelled()) {
       void rpc("videoEditCancel", { path: source.path }).catch(() => {});
@@ -153,8 +157,25 @@ export type DriveSaveInput = {
 };
 
 /**
- * Uploads an edit's file as a new item carrying the source's capture time. `albumFailed`
- * means the copy is saved but did not get into `albumUid`.
+ * Uploads an edit of the Drive video `sourceUid` as a new item that takes over what the original
+ * has, and for "replace" takes its place, as `saveCloudEdit` does.
  */
-export const saveEditedMedia = (input: DriveSaveInput) =>
-  rpc<{ uid: string; size: number; albumFailed?: boolean }>("saveEditedMedia", { ...input });
+export const saveEditedMedia = (input: DriveSaveInput, sourceUid: string, mode: SaveMode) =>
+  rpc<{ uid: string; size: number; mode?: SaveMode; albumFailed?: boolean; kept?: KeptReason }>("saveEditedMedia", {
+    ...input,
+    sourceUid,
+    mode,
+  });
+
+/** A My files video as the editor opens it: the revision it is made from, and whether an MP4 edit can replace it. */
+export type MyFilesVideoSource = DriveVideoSource & { revisionUid: string; fitsRevision: boolean; offline?: true };
+
+/** `pending`: kept here to upload as the next revision once Drive can be reached. */
+export type MyFilesEditSaved = { uid: string; size: number; revisionUid?: string; modifiedMs: number; pending?: true };
+
+/**
+ * Saves an edit of a My files video: as the file's next revision when `baseRevisionUid` is given,
+ * else as a new file in the video's folder.
+ */
+export const saveEditedMyFilesVideo = (uid: string, input: Omit<DriveSaveInput, "albumUid">, baseRevisionUid?: string) =>
+  rpc<MyFilesEditSaved>("myFilesSaveEditedVideo", { ...input, uid, baseRevisionUid });

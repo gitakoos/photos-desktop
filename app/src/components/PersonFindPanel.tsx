@@ -22,7 +22,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { FaceCover } from "./Library";
-import { CheckIcon, CloseIcon, SearchIcon } from "./icons";
+import { CloseIcon, SearchIcon } from "./icons";
+import { SelectDot } from "./SelectDot";
 import { useThumbnails } from "../hooks/useThumbnails";
 import { rpc } from "../lib/rpc";
 import { useLang, useT } from "../lib/i18n";
@@ -200,9 +201,7 @@ export function PersonFindPanel({
                     <FaceCover uid={c.uid} thumb={covers[c.uid]!} box={c.box} />
                   </span>
                 ) : null}
-                <span className="lib-check" aria-hidden>
-                  <CheckIcon size={14} />
-                </span>
+                <SelectDot checked={picked.has(c.faceId)} />
               </button>
             ))}
           </div>

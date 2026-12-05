@@ -36,6 +36,10 @@ mod identity;
 #[cfg(windows)]
 mod relocate;
 #[cfg(windows)]
+mod replaced;
+#[cfg(windows)]
+pub(crate) use replaced::photo_replaced;
+#[cfg(windows)]
 mod verify;
 
 pub(crate) const FOLDER_NAME: &str = "Proton Photos";
@@ -433,6 +437,51 @@ pub fn set_explorer_edits(enabled: bool) {
     let _ = enabled;
 }
 
+#[cfg(windows)]
+const DELETES_TO_TRASH_VALUE: &str = "ExplorerDeletesToTrash";
+
+/// Whether a photo deleted in the folder's `Photos\` goes to the Proton trash. Default ON.
+/// Off, the delete only takes it off this PC and the library keeps it.
+#[cfg(windows)]
+pub fn explorer_deletes_to_trash() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(PREF_KEY)
+        .and_then(|k| k.get_value::<u32, _>(DELETES_TO_TRASH_VALUE))
+        .map(|v| v != 0)
+        .unwrap_or(true)
+}
+
+/// The current preference, for the Settings toggle.
+#[tauri::command]
+pub fn explorer_delete_to_trash() -> bool {
+    #[cfg(windows)]
+    {
+        explorer_deletes_to_trash()
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+/// Set the preference. Turned back on, the photos removed from this PC only return to the
+/// folder at the next fill.
+#[tauri::command]
+pub fn set_explorer_delete_to_trash(app: tauri::AppHandle, enabled: bool) {
+    #[cfg(windows)]
+    {
+        if let Ok((key, _)) =
+            winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(PREF_KEY)
+        {
+            let _ = key.set_value(DELETES_TO_TRASH_VALUE, &u32::from(enabled));
+        }
+        if enabled {
+            crate::keep_all::bring_back_removed(&app);
+            crate::explorer_sync::request_refresh(&app);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (app, enabled);
+}
+
 /// Register the folder as a Cloud Filter sync root (so it shows in the Explorer
 /// nav pane as "Proton Photos" with the app icon, like OneDrive) and connect the
 /// sync engine (so cloud-photo placeholders hydrate on open). Runs on one
@@ -613,9 +662,11 @@ fn sweep_hydrate_leftovers(dir: &std::path::Path) {
 
 #[cfg(test)]
 mod leftover_tests {
+    use crate::test_path::TestPath;
+
     #[test]
     fn only_staged_downloads_are_swept() {
-        let dir = std::env::temp_dir().join(format!("pfp-hyd-sweep-{}", std::process::id()));
+        let dir = TestPath::new(std::env::temp_dir().join(format!("pfp-hyd-sweep-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("pfp-hyd-folder.bin")).unwrap();
         for name in ["pfp-hyd-0b9c.bin", "pfp-hyd-1.bin", "pfp-hyd-2.txt", "photo.bin", "pfp-view.bin"] {
@@ -625,7 +676,6 @@ mod leftover_tests {
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, vec!["pfp-hyd-2.txt", "pfp-hyd-folder.bin", "pfp-view.bin", "photo.bin"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1140,11 +1190,12 @@ fn reconcile_existing(
 /// The library snapshot from the previous populate, and the albums kept offline.
 ///
 /// Both keep the names they have always had, and only their contents change. The
-/// sidecar deletes these two paths BY NAME when the account signs out, so that one
+/// sidecar finds these two paths BY NAME when the account signs out: it deletes the
+/// snapshot and sets the album list aside for that same account only, so that one
 /// account's uid list can never greet the next one signing in on this machine.
-/// Renaming them here would leave that sweep deleting files nobody writes any more,
-/// and the stale snapshot would then make every photo in the next account look new
-/// to the auto-download pass.
+/// Renaming them here would leave that sweep missing files written under the new
+/// names, and the stale snapshot would then make every photo in the next account look
+/// new to the auto-download pass.
 #[cfg(windows)]
 const SEEN_LIST: &str = "mount_seen.txt";
 #[cfg(windows)]
@@ -1455,6 +1506,13 @@ fn stamp_of(entry: &windows::Win32::Storage::FileSystem::WIN32_FILE_ATTRIBUTE_DA
 #[cfg(windows)]
 fn file_attributes(path: &std::path::Path) -> Option<u32> {
     file_attribute_data(path).map(|d| d.dwFileAttributes)
+}
+
+/// Whether a file is there with its bytes on this PC, not only as a cloud-only placeholder.
+#[cfg(windows)]
+fn holds_data(path: &std::path::Path) -> bool {
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    file_attributes(path).is_some_and(|a| a & RECALL_ON_DATA_ACCESS == 0)
 }
 
 /// Keep the photos out of the Windows Search index's content extraction.
@@ -2711,6 +2769,7 @@ fn forget_mount_state() {
     // A fill still running for the account that left publishes nothing.
     *NEXT_INDEX.lock().unwrap_or_else(|p| p.into_inner()) = None;
     verify::forget();
+    replaced::forget();
     mount_index().lock().unwrap().clear();
     album_index().lock().unwrap().clear();
     album_dirs().lock().unwrap().clear();
@@ -2833,6 +2892,9 @@ fn populate_locked(app: &tauri::AppHandle) -> Result<(), String> {
     let mut all_uids: Vec<String> = Vec::new();
     // The favourites, for `Photos\Favorites\`.
     let mut favorites: Vec<(String, String, u64, i64)> = Vec::new();
+    // Photos deleted here that the library kept, and the ones of them whose file is back.
+    let removed_here = crate::keep_all::removed(app);
+    let mut put_back: Vec<String> = Vec::new();
 
     loop {
         let asked = std::time::Instant::now();
@@ -2863,6 +2925,13 @@ fn populate_locked(app: &tauri::AppHandle) -> Result<(), String> {
             meta.insert(uid.to_string(), (base, size, ft));
             size_push(uid, size);
             all_uids.push(uid.to_string());
+            let left_out = removed_here.contains(uid);
+            if left_out && !holds_data(&photos_dir.join(&unique)) {
+                // Its name stays taken, so the other photos keep theirs; an empty placeholder
+                // made by a fill that ran across the delete is not indexed, and `prune_stale`
+                // takes it away.
+                continue;
+            }
 
             let placeholder = PlaceholderFile::new(&unique)
                 .mark_in_sync() // it faithfully mirrors the cloud file: in sync, not "pending"
@@ -2897,6 +2966,9 @@ fn populate_locked(app: &tauri::AppHandle) -> Result<(), String> {
             // around it.
             if owned {
                 index_push(uid, &format!("Photos\\{unique}"));
+                if left_out {
+                    put_back.push(uid.to_string());
+                }
             }
             // After the copy exists, either way: a fresh placeholder inherits the
             // folder's bit, but that inheritance is undocumented, and an already
@@ -2960,7 +3032,9 @@ fn populate_locked(app: &tauri::AppHandle) -> Result<(), String> {
         save_seen(app, &all_uids);
         *timeline_order().lock().unwrap() = all_uids.clone();
     }
+    crate::keep_all::note_put_back(app, &put_back);
     crate::keep_all::nudge();
+    replaced::apply(app);
     // Explorer marks set while the app was closed, or lost among too many changes at once.
     sweep_pin_marks(app);
 
@@ -3798,6 +3872,7 @@ mod identity_on_disk_tests {
     use cloud_filter::placeholder::{ConvertOptions, Placeholder};
     use cloud_filter::placeholder_file::PlaceholderFile;
     use cloud_filter::root::{SecurityId, Session, SyncRootIdBuilder};
+    use crate::test_path::TestPath;
     use std::io::Write;
 
     /// A provider that downloads nothing and lets every free-up through.
@@ -3831,13 +3906,13 @@ mod identity_on_disk_tests {
     #[test]
     #[ignore]
     fn identities_and_frees_follow_what_the_files_hold() {
-        let root = std::env::temp_dir().join(format!("pfp-identity-{}", std::process::id()));
+        let root = TestPath::new(std::env::temp_dir().join(format!("pfp-identity-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let id = SyncRootIdBuilder::new("PfpIdentityTest").user_security_id(SecurityId::current_user().unwrap()).build();
         super::register_with_insync_policy(&id, &root, r"%SystemRoot%\system32\shell32.dll,0").unwrap();
         let connection = Session::new().connect(&root, Provider).unwrap();
-        let cloud_file = std::env::temp_dir().join(format!("pfp-identity-cloud-{}.bin", std::process::id()));
+        let cloud_file = TestPath::new(std::env::temp_dir().join(format!("pfp-identity-cloud-{}.bin", std::process::id())));
         std::fs::write(&cloud_file, CLOUD).unwrap();
 
         // A cloud-only placeholder: its whole identity reads back, nothing is downloaded, and

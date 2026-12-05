@@ -26,14 +26,14 @@
 // them holds a change that is not on Drive, nothing is deleted unless the user chose to lose it.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 vi.mock("@protontech/drive-sdk/dist/protonDrivePhotosClient.js", () => ({ ProtonDrivePhotosClient: class {} }));
 
 import { ProtonSession } from "./session.ts";
-import { HIDDEN_FILE, initStore, isReady, writeSealedAtomic } from "./store.ts";
+import { HIDDEN_FILE, initStore, isReady, MY_FILES_PENDING_FILE, writeSealedAtomic } from "./store.ts";
 import { createDeviceVault, lockVault, setVaultMetaKey } from "./vault.ts";
 import { readSignOutHold, SIGN_OUT_HOLD_FILE, writeSignOutHold } from "./signOutHold.ts";
 
@@ -49,11 +49,88 @@ beforeEach(() => {
 });
 
 /** A signed-in session whose shared backup reports `unsaved` as not on Drive. */
-function sessionWith(unsaved: string[]): any {
+function sessionWith(unsaved: string[], on = true): any {
   const session = new ProtonSession() as any;
-  session.backup = { unsaved: () => unsaved, stop: () => {}, getStatus: () => ({ on: true }) };
+  session.backup = {
+    unsaved: () => unsaved,
+    stop: () => {},
+    getStatus: () => ({ on }),
+    saveForSignOut: async () => ({ done: true, unsaved }),
+  };
   return session;
 }
+
+/** An edit of a file kept offline, made with no network, waiting in the session's queue. */
+async function queueEdit(session: any): Promise<void> {
+  await session.myFilesPending().enqueue({
+    uid: "vol~file",
+    name: "list.txt",
+    parentUid: "vol~folder",
+    baseRevisionUid: "r1",
+    content: (async function* () {
+      yield new Uint8Array(Buffer.from("milk, eggs"));
+    })(),
+    mediaType: "text/plain",
+    modificationTime: 5000,
+  });
+}
+
+const pendBlobs = () => {
+  try {
+    return readdirSync(join(dir, "originals")).filter((n) => n.endsWith(".pend"));
+  } catch {
+    return [];
+  }
+};
+
+describe("signing out with edits made offline", () => {
+  it("deletes nothing while an edit made offline waits to upload, and names it", async () => {
+    const session = sessionWith([], false);
+    await queueEdit(session);
+
+    expect(session.signOut()).toEqual({ ok: false, unsaved: ["offlineEdits"] });
+    expect(existsSync(join(dir, MY_FILES_PENDING_FILE))).toBe(true);
+    expect(pendBlobs()).toHaveLength(1);
+  });
+
+  it("deletes the edit and its bytes when the user chose to sign out anyway", async () => {
+    const session = sessionWith([], false);
+    await queueEdit(session);
+
+    expect(session.signOut(true)).toEqual({ ok: true });
+    expect(existsSync(join(dir, MY_FILES_PENDING_FILE))).toBe(false);
+    expect(pendBlobs()).toEqual([]);
+  });
+
+  it("records the waiting edit at a lock, with the shared backup off, and the lock screen asks first", async () => {
+    const session = sessionWith([], false);
+    await queueEdit(session);
+
+    session.lock();
+
+    expect(readSignOutHold()).toEqual(["offlineEdits"]);
+    expect(session.signOut()).toEqual({ ok: false, unsaved: ["offlineEdits"] });
+  });
+
+  it("reports the waiting edit before a sign-out with no network to upload it", async () => {
+    const session = sessionWith(["labels"]);
+    await queueEdit(session);
+
+    expect(await session.signOutSave(1000, true)).toEqual({ done: true, unsaved: ["labels", "offlineEdits"] });
+  });
+
+  it("signs out at once after the waiting edit was discarded, and records nothing at a lock", async () => {
+    const session = sessionWith([], false);
+    await queueEdit(session);
+
+    session.myFilesPendingDiscard("vol~file");
+
+    expect(pendBlobs()).toEqual([]);
+    session.lock();
+    expect(readSignOutHold()).toEqual([]);
+    expect(session.signOut()).toEqual({ ok: true });
+  });
+});
 
 describe("signing out", () => {
   it("deletes nothing while a change is not on Drive, and names what would be lost", () => {

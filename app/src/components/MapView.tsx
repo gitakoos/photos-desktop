@@ -25,7 +25,7 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { useThumbnails } from "../hooks/useThumbnails";
 import { cachedThumbnail } from "../lib/thumbStore";
-import { useLang, useT } from "../lib/i18n";
+import { useLang, useT, useTn } from "../lib/i18n";
 import { groupByCity, loadCities, type Place } from "../lib/geocoder";
 import citiesUrl from "../assets/geo/cities15000.tsv?url";
 import { foldWord } from "../lib/dateQuery";
@@ -108,6 +108,7 @@ const PLACE_LIST_LIMIT = 200;
 /** Every photo that carries a place, on OpenStreetMap, one pin per neighbourhood. */
 export function MapView({ points, progress, settled = true, onOpen, title, onOpenPlace }: Props) {
   const t = useT();
+  const tn = useTn();
   const { lang } = useLang();
   // The towns the photos were taken in, from the shipped list, and the list's search.
   const [places, setPlaces] = useState<Place<MapPoint>[]>([]);
@@ -390,9 +391,7 @@ export function MapView({ points, progress, settled = true, onOpen, title, onOpe
                       <span className="map-placename">{place.city.name}</span>
                       <span className="map-placesub">
                         {countryName(place.city.country)} ·{" "}
-                        {t(place.items.length === 1 ? "common.photoCount.one" : "common.photoCount.other", {
-                          count: place.items.length,
-                        })}
+                        {tn("common.photoCount", place.items.length)}
                       </span>
                     </span>
                   </button>

@@ -21,7 +21,7 @@
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import sharp from "sharp";
 
 import exifr from "exifr";
@@ -30,29 +30,40 @@ import {
   asksForChange,
   canCarryDate,
   claimChangedByStrip,
+  COPY_NOT_HIDDEN,
+  CopyNotHidden,
   dateEditInfo,
   DateEditor,
   META_READ_MAX_BYTES,
   mergeMeta,
   metaChanges,
+  markHiddenWithRetry,
   metaInfo,
   missingTags,
+  placeOf,
+  removesPlace,
   replacedBy,
   replaceOne,
   replacing,
   sameCapture,
   type SentCopy,
   samePlace,
+  TypeRefused,
   withClaimedPlace,
   withClaimedStrip,
   type DateEditDeps,
 } from "./dateEdit.ts";
+import { setHostWriter } from "./hostCall.ts";
 import { readTextMeta } from "./metaEdit.ts";
 import { emptyLabels, rekeyLabels, setLabels } from "./labelStore.ts";
 import { HiddenStore } from "./hidden.ts";
 import { emptyPeople, type PeopleState } from "./faceStore.ts";
 import { curationKey, rekeyPeople } from "./facePeople.ts";
-import { StoreLockedError } from "./store.ts";
+import { clearDataKey, initStore, placeGet, placePut, setDataKey, StoreLockedError } from "./store.ts";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { untilIdle } from "./stallGuard.ts";
 
 const OLD = "vol~old";
@@ -75,7 +86,8 @@ type Fake = {
 };
 
 /** A Drive that keeps nodes in a map, and a session around it that writes down what it was asked. */
-function fake(opts: { albums?: string[]; tags?: number[]; live?: boolean; keepsDate?: boolean; joinFails?: boolean } = {}) {
+function fake(opts: { albums?: string[]; tags?: number[]; live?: boolean; keepsDate?: boolean; joinFails?: boolean; hideFails?: boolean } = {}) {
+  const hidden: string[] = [];
   const f: Fake = { photos: null, uploads: 0, calls: [], nodes: new Map() };
   f.nodes.set(OLD, {
     uid: OLD,
@@ -156,8 +168,12 @@ function fake(opts: { albums?: string[]; tags?: number[]; live?: boolean; keepsD
     carry: async (from, to) => {
       f.calls.push(`carry:${from}>${to}`);
     },
+    keepHidden: async (from, to) => {
+      if (opts.hideFails) throw new CopyNotHidden();
+      hidden.push(`${from}>${to}`);
+    },
   };
-  return { f, deps };
+  return { f, deps, hidden };
 }
 
 describe("changing a Drive photo's date", () => {
@@ -196,6 +212,22 @@ describe("changing a Drive photo's date", () => {
     await expect(replaceOne(deps, { uid: OLD, captureMs: WANT, stage: "queued" } as any, () => {})).rejects.toThrow(/album/);
     expect(f.calls.some((c) => c.startsWith("trash"))).toBe(false);
     expect(f.calls.some((c) => c.startsWith("carry"))).toBe(false);
+  });
+
+  it("hides the copy like its original before it joins albums, so a copy a refused album leaves behind stays hidden", async () => {
+    const { deps, hidden } = fake({ albums: ["vol~a1"], joinFails: true });
+
+    await expect(replaceOne(deps, { uid: OLD, captureMs: WANT, stage: "queued" } as any, () => {})).rejects.toThrow(/album/);
+
+    expect(hidden).toEqual([`${OLD}>${NEW}`]);
+  });
+
+  it("keeps the original, untouched, when the copy cannot be kept hidden", async () => {
+    const { f, deps } = fake({ albums: ["vol~a1"], hideFails: true });
+
+    await expect(replaceOne(deps, { uid: OLD, captureMs: WANT, stage: "queued" } as any, () => {})).rejects.toThrow(COPY_NOT_HIDDEN);
+
+    expect(f.calls).toEqual(["upload"]);
   });
 
   it("keeps the original when Drive did not take the new date", async () => {
@@ -262,7 +294,43 @@ function recording(opts: Parameters<typeof fake>[0] = {}) {
   return { ...made, seen };
 }
 
+/** The fake serving `bytes` of type `mediaType` as the original's file. */
+function serving(f: Fake, bytes: Buffer, mediaType: string): void {
+  f.nodes.get(OLD).mediaType = mediaType;
+  f.photos.getFileDownloader = async () => ({
+    downloadToStream: (stream: WritableStream<Uint8Array>) => ({
+      completion: async () => {
+        const w = stream.getWriter();
+        await w.write(new Uint8Array(bytes));
+        await w.close();
+      },
+    }),
+  });
+}
+
 describe("changing a Drive photo's place", () => {
+  it("takes a PNG's place out of its file as well as out of Drive's record", async () => {
+    const exif = { IFD3: { GPSLatitudeRef: "N", GPSLatitude: "47/1 29/1 52/1", GPSLongitudeRef: "E", GPSLongitude: "19/1 2/1 24/1" } };
+    const png = await sharp({ create: { width: 4, height: 4, channels: 3, background: "#808080" } }).withExif(exif).png().toBuffer();
+    const { f, deps, seen } = recording();
+    serving(f, png, "image/png");
+    f.nodes.get(OLD).activeRevision.value.claimedAdditionalMetadata = { Location: { Latitude: 47.4978, Longitude: 19.04 } };
+    const entry: any = { uid: OLD, captureMs: 0, place: null, stage: "queued" };
+    expect(await replaceOne(deps, entry, () => {})).toBe("changed");
+    expect(seen.meta.additionalMetadata.Location).toBeUndefined();
+    expect(await exifr.gps(seen.bytes!)).toBeUndefined();
+  });
+
+  it("refuses a file whose own place cannot be taken out, uploading nothing", async () => {
+    const xmp = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="47,29N"/></x:xmpmeta>';
+    const gif = Buffer.concat([Buffer.from("GIF89a", "latin1"), Buffer.from([1, 0, 1, 0, 0, 0, 0]), Buffer.from(`XMP DataXMP${xmp}`), Buffer.from([0x3b])]);
+    const { f, deps } = recording();
+    serving(f, gif, "image/gif");
+    const entry: any = { uid: OLD, captureMs: 0, place: { lat: 1, lon: 2 }, stage: "queued" };
+    await expect(replaceOne(deps, entry, () => {})).rejects.toBeInstanceOf(TypeRefused);
+    expect(f.uploads).toBe(0);
+  });
+
   it("writes the place into the JPEG and beside it, keeping the date", async () => {
     const { f, deps, seen } = recording({ albums: ["vol~a1"] });
     const entry: any = { uid: OLD, captureMs: 0, place: { lat: 47.4979, lon: 19.0402 }, stage: "queued" };
@@ -307,6 +375,55 @@ describe("changing a Drive photo's place", () => {
     expect(samePlace(null, null)).toBe(true);
     expect(samePlace([1, 2], null)).toBe(false);
     expect(withClaimedPlace({ Location: { Latitude: 1 }, Camera: {} }, null)).toEqual({ Camera: {} });
+  });
+
+  describe("a place only the photo's file records", () => {
+    beforeAll(() => {
+      setDataKey(randomBytes(32));
+      initStore(mkdtempSync(join(tmpdir(), "pfp-dateedit-place-")));
+    });
+    afterAll(() => clearDataKey());
+
+    it("is the place the editor starts from when Drive's record has none", () => {
+      placePut("vol~read", [10, 20]);
+      expect(placeOf({ activeRevision: { ok: true, value: { claimedAdditionalMetadata: {} } } }, "vol~read")).toEqual([10, 20]);
+      expect(placeOf({ activeRevision: { ok: true, value: { claimedAdditionalMetadata: { Location: { Latitude: 1, Longitude: 2 } } } } }, "vol~read")).toEqual([1, 2]);
+    });
+
+    it("is the place the editor lists for a photo read in a batch", async () => {
+      placePut("vol~batch", [10, 20]);
+      const photos = {
+        iterateNodes: async function* (asked: string[]) {
+          for (const uid of asked) yield { uid, name: { ok: true, value: "a.jpg" }, mediaType: "image/jpeg", photo: { captureTime: new Date(1) } };
+        },
+        getNode: async () => null,
+      };
+      const [info] = await dateEditInfo(photos, ["vol~batch"]);
+      expect(info.place).toEqual([10, 20]);
+    });
+
+    it("can be taken away, and the copy is not read for it again", async () => {
+      placePut(OLD, [10, 20]);
+      const { deps } = recording();
+      const removed: any = { uid: OLD, captureMs: 0, place: null, stage: "queued" };
+      expect(await replaceOne(deps, removed, () => {})).toBe("changed");
+      expect(placeGet(NEW)).toEqual({ geo: null });
+    });
+
+    it("set again as it is, changes nothing", async () => {
+      placePut(OLD, [10, 20]);
+      const { f, deps } = recording();
+      const entry: any = { uid: OLD, captureMs: 0, place: { lat: 10, lon: 20 }, stage: "queued" };
+      expect(await replaceOne(deps, entry, () => {})).toBe("unchanged");
+      expect(f.uploads).toBe(0);
+    });
+
+    it("is taken away by the place editor or a strip of the location, not by other changes", () => {
+      expect(removesPlace({ place: null })).toBe(true);
+      expect(removesPlace({ meta: [{ kind: "strip", location: true, camera: false, text: false }] })).toBe(true);
+      expect(removesPlace({ place: { lat: 1, lon: 2 } })).toBe(false);
+      expect(removesPlace({ meta: [{ kind: "strip", location: false, camera: true, text: false }] })).toBe(false);
+    });
   });
 });
 
@@ -498,6 +615,19 @@ describe("the queue", () => {
     expect(seen.meta.additionalMetadata.Location).toBeUndefined();
   });
 
+  it("reports a file type whose place cannot be changed with a code the window words", async () => {
+    const xmp = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="47,29N"/></x:xmpmeta>';
+    const { f, deps } = recording();
+    serving(f, Buffer.concat([Buffer.from("GIF89a", "latin1"), Buffer.from([1, 0, 1, 0, 0, 0, 0]), Buffer.from(`XMP DataXMP${xmp}`)]), "image/gif");
+    f.nodes.get(OLD).activeRevision.value.claimedAdditionalMetadata = { Location: { Latitude: 47.48, Longitude: 19.04 } };
+    const editor = new DateEditor(() => {});
+    editor.attach(deps, []);
+    editor.start([{ uid: OLD, captureMs: 0, place: null }]);
+    await settled(editor);
+    expect(editor.getStatus().errors).toEqual([{ uid: OLD, error: "This file type cannot be changed", code: "type" }]);
+    expect(f.uploads).toBe(0);
+  });
+
   it("reports a photo asked for again while it is being replaced, never dropping it silently", async () => {
     const { f, deps } = recording();
     let release!: () => void;
@@ -582,6 +712,38 @@ describe("a photo replaced again, and a replacement that fails after its copy is
     expect(f.calls.filter((c) => c === `trash:${OLD}`)).toHaveLength(1);
   });
 
+  describe("the app told which copy took the original's place", () => {
+    let told: unknown[] = [];
+    beforeEach(() => {
+      told = [];
+      setHostWriter((line) => told.push(JSON.parse(line)));
+    });
+    afterEach(() => setHostWriter(null));
+
+    it("once the original is in the trash", async () => {
+      const { deps } = fake();
+      await replaceOne(deps, { uid: OLD, captureMs: WANT, stage: "queued" } as any, () => {});
+      expect(told).toEqual([{ notice: "photoReplaced", oldUid: OLD, newUid: NEW }]);
+    });
+
+    it("when the original was in the trash already", async () => {
+      const { f, deps } = fake();
+      deps.trash = async (uids) => {
+        f.nodes.get(OLD).trashTime = new Date();
+        return uids.map((uid) => ({ uid, ok: false }));
+      };
+      await replaceOne(deps, { uid: OLD, captureMs: WANT, stage: "queued" } as any, () => {});
+      expect(told).toEqual([{ notice: "photoReplaced", oldUid: OLD, newUid: NEW }]);
+    });
+
+    it("never while the original is kept", async () => {
+      const { deps } = fake();
+      deps.trash = async (uids) => uids.map((uid) => ({ uid, ok: false }));
+      await expect(replaceOne(deps, { uid: OLD, captureMs: WANT, stage: "queued" } as any, () => {})).rejects.toThrow(/both are kept/);
+      expect(told).toEqual([]);
+    });
+  });
+
   it("refuses a photo in the trash that no replacement here took the place of", async () => {
     const { f, deps } = fake();
     f.nodes.get(OLD).trashTime = new Date();
@@ -615,6 +777,36 @@ describe("a photo replaced again, and a replacement that fails after its copy is
     expect(editor.getStatus()).toMatchObject({ changed: 1, failed: 0 });
     expect(f.uploads).toBe(1);
     expect(f.calls.at(-1)).toBe(`trash:${OLD}`);
+  });
+
+  it("gives up at once on a copy that cannot be kept hidden, moves it to the trash and keeps the original", async () => {
+    const { f, deps } = fake({ albums: ["vol~a1"], hideFails: true });
+    const editor = new DateEditor(() => {}, 1);
+    editor.attach(deps, []);
+
+    editor.start([{ uid: OLD, captureMs: WANT }]);
+    await settled(editor);
+
+    const status = editor.getStatus();
+    expect(status).toMatchObject({ changed: 0, failed: 1, done: 1 });
+    expect(status.errors[0]).toMatchObject({ uid: OLD, code: "notHidden" });
+    expect(f.calls).toEqual(["upload", `trash:${NEW}`]);
+    expect(f.nodes.get(NEW).trashTime).toBeDefined();
+    expect(f.nodes.get(OLD).trashTime).toBeUndefined();
+  });
+
+  it("reports a copy that cannot be kept hidden nor moved to the trash in full, without the short code", async () => {
+    const { deps } = fake({ hideFails: true });
+    deps.trash = async (uids) => uids.map((uid) => ({ uid, ok: false }));
+    const editor = new DateEditor(() => {}, 1);
+    editor.attach(deps, []);
+
+    editor.start([{ uid: OLD, captureMs: WANT }]);
+    await settled(editor);
+
+    const [error] = editor.getStatus().errors;
+    expect(error.code).toBeUndefined();
+    expect(error.error).toBe(`${COPY_NOT_HIDDEN}. The copy could not be moved to the trash, so both are kept`);
   });
 
   it("moves the copy to the trash and keeps the original when the rest never goes through", async () => {
@@ -990,5 +1182,38 @@ describe("a step that never answers", () => {
       return "done";
     });
     expect(out).toBe("done");
+  });
+});
+
+describe("keeping a copy hidden", () => {
+  it("is done once a try goes through after failed ones", async () => {
+    let tries = 0;
+
+    await markHiddenWithRetry(
+      () => {
+        tries++;
+        if (tries < 3) throw new Error("locked");
+      },
+      3,
+      0,
+    );
+
+    expect(tries).toBe(3);
+  });
+
+  it("fails with the reason the window shows once every try failed", async () => {
+    let tries = 0;
+
+    const kept = markHiddenWithRetry(
+      () => {
+        tries++;
+        throw new Error("disk full");
+      },
+      3,
+      0,
+    );
+
+    await expect(kept).rejects.toThrow(COPY_NOT_HIDDEN);
+    expect(tries).toBe(3);
   });
 });

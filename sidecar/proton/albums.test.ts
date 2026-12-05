@@ -22,7 +22,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { listAlbumsForMount } from "./albums.ts";
+import { addPhotosToAlbum, listAlbumsForMount, photoAlbumUids } from "./albums.ts";
 
 /** A stand-in for the photos client with `count` albums of two photos each. */
 function photosWith(count: number) {
@@ -72,5 +72,45 @@ describe("the albums for the Explorer folder", () => {
     expect(listings()).toBe(1);
     await listAlbumsForMount(client, 0, 12);
     expect(listings()).toBe(2);
+  });
+});
+
+describe("the albums a photo is in", () => {
+  it("lists each album uid once, in the order the node gives them", () => {
+    const node = { photo: { albums: [{ nodeUid: "v~b" }, { nodeUid: "v~a" }, { nodeUid: "v~b" }] } };
+    expect(photoAlbumUids(node)).toEqual(["v~b", "v~a"]);
+  });
+
+  it("is empty for a photo in no album or a node that is not a photo", () => {
+    expect(photoAlbumUids({ photo: { albums: [] } })).toEqual([]);
+    expect(photoAlbumUids({ type: "album" })).toEqual([]);
+  });
+
+  it("skips an entry without a uid", () => {
+    expect(photoAlbumUids({ photo: { albums: [{ nodeUid: "" }, {}, { nodeUid: "v~c" }] } })).toEqual(["v~c"]);
+  });
+});
+
+describe("adding photos to an album", () => {
+  /** A photos client that answers each uid with the given result. */
+  const answering = (answers: Record<string, { ok: boolean; error?: unknown }>) => ({
+    addPhotosToAlbum: async function* (_album: string, uids: string[]) {
+      for (const uid of uids) yield { uid, ...answers[uid] };
+    },
+  });
+
+  it("answers a photo the album already holds as already there, not failed", async () => {
+    const photos = answering({
+      "v~a": { ok: true },
+      "v~b": { ok: false, error: Object.assign(new Error("Photo already exists in the album."), { code: 2500 }) },
+      "v~c": { ok: false, error: Object.assign(new Error("in it"), { name: "PhotoAlreadyInTargetError" }) },
+      "v~d": { ok: false, error: Object.assign(new Error("Album is full"), { code: 2001 }) },
+    });
+    expect(await addPhotosToAlbum(photos, "v~album", ["v~a", "v~b", "v~c", "v~d"])).toEqual([
+      { uid: "v~a", ok: true },
+      { uid: "v~b", ok: false, already: true },
+      { uid: "v~c", ok: false, already: true },
+      { uid: "v~d", ok: false, error: "Album is full" },
+    ]);
   });
 });

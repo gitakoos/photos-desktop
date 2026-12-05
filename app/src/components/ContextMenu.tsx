@@ -29,6 +29,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { CheckIcon } from "./icons";
+import { MENU_OPENED_EVENT } from "./Tooltip";
 import "../styles/ContextMenu.css";
 
 /** How close to the window edge the menu may sit before it flips over the click. */
@@ -48,15 +50,21 @@ export type MenuAction = {
   /** For a choice: whether it is the one in force, marked by a dot at the row's start.
    *  A menu with any such row keeps the dot's room on all of them, so the icons line up. */
   checked?: boolean;
+  /** An on/off setting of its own, marked by a ticked or empty box rather than the dot of one choice among several. */
+  toggle?: boolean;
   /** Leaves the menu open after the row is picked, for choices made several at a time. */
   keepOpen?: boolean;
+  /** The key that does the same outside the menu, shown at the row's end. */
+  hint?: string;
+  /** Why a disabled row cannot be used right now, shown when the pointer rests on it. */
+  reason?: string;
 };
 
 /** Where a right-click landed, and what it landed on. */
 export type MenuAt<T> = { x: number; y: number; target: T };
 
 /** The rows the keys and the focus may land on: everything but the placeholders. */
-const REACHABLE = '[role="menuitem"]:not(:disabled)';
+const REACHABLE = '[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled)';
 
 type Props = {
   x: number;
@@ -79,7 +87,7 @@ type Props = {
  */
 export function ContextMenu({ x, y, actions, onClose, align = "start" }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  const choices = actions.some((a) => a.checked !== undefined);
+  const choices = actions.some((a) => a.checked !== undefined && !a.toggle);
   // Placed only once measured, so it cannot paint at the wrong spot first.
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
@@ -110,13 +118,21 @@ export function ContextMenu({ x, y, actions, onClose, align = "start" }: Props) 
   // never strands the keys on nothing.
   useEffect(() => {
     const from = document.activeElement as HTMLElement | null;
-    return () => from?.focus?.();
+    return () => {
+      // A source that went away or was disabled meanwhile cannot take the keys back, and the
+      // menu's own row would keep them; the page then holds the focus.
+      if (from?.isConnected && !from.matches(":disabled")) from.focus();
+      else (document.activeElement as HTMLElement | null)?.blur?.();
+    };
   }, []);
 
   // Take the focus only once the menu has been placed. It is hidden until then,
   // and a hidden element cannot take the focus: doing this on mount looked right
   // and quietly left the whole menu unreachable by keyboard.
   const placed = pos !== null;
+  useEffect(() => {
+    window.dispatchEvent(new Event(MENU_OPENED_EVENT));
+  }, []);
   useEffect(() => {
     if (!placed) return;
     ref.current?.querySelector<HTMLButtonElement>(REACHABLE)?.focus();
@@ -180,18 +196,27 @@ export function ContextMenu({ x, y, actions, onClose, align = "start" }: Props) 
         <Fragment key={a.key}>
           {a.separator && <div className="cm-sep" role="separator" />}
           <button
-            role="menuitem"
             className={`cm-item ${a.danger ? "danger" : ""}`}
             disabled={a.disabled}
+            title={a.disabled ? a.reason : undefined}
             aria-checked={a.checked}
+            role={a.toggle ? "menuitemcheckbox" : "menuitem"}
+            aria-keyshortcuts={a.hint}
             onClick={() => {
               if (!a.keepOpen) onClose();
               a.onSelect();
             }}
           >
-            {choices && <span className={`cm-dot${a.checked ? " on" : ""}`} aria-hidden />}
+            {a.toggle ? (
+              <span className={`cm-box${a.checked ? " on" : ""}`} aria-hidden>
+                {a.checked && <CheckIcon size={12} />}
+              </span>
+            ) : (
+              choices && <span className={`cm-dot${a.checked ? " on" : ""}`} aria-hidden />
+            )}
             {a.icon && <span className="cm-icon">{a.icon}</span>}
             {a.label}
+            {a.hint && <span className="cm-hint">{a.hint}</span>}
           </button>
         </Fragment>
       ))}
