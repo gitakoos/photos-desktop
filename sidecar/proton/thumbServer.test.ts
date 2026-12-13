@@ -23,7 +23,8 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { createServer, request } from "node:http";
 
-import { NOT_STREAMABLE_STATUS, listenInDynamicRange, serverLogTick, startThumbServer, stopThumbServer, takeServerStats } from "./thumbServer.ts";
+import { NOT_STREAMABLE_STATUS, listenInDynamicRange, serverLogTick, startThumbServer, stopThumbServer, takeServerStats, videoLength } from "./thumbServer.ts";
+import { PENDING } from "./videoTracks.ts";
 import { diag } from "./diag.ts";
 import { NOT_STREAMABLE, videoFromBytes, type VideoSource } from "./videoStream.ts";
 
@@ -268,6 +269,45 @@ describe("the loopback thumbnail server", () => {
       expect(closed).toEqual(["empty~uid", UID]);
       expect(asked).toHaveLength(4);
       expect(shared).not.toHaveBeenCalled();
+      vi.unstubAllEnvs();
+    });
+
+    it("reads the length of a video Drive keeps none of from its file, closes it, and keeps it", async () => {
+      vi.stubEnv("PFP_FFMPEG", process.execPath);
+      const mvhd = Buffer.alloc(108);
+      mvhd.writeUInt32BE(108, 0);
+      mvhd.write("mvhd", 4, "latin1");
+      mvhd.writeUInt32BE(1000, 20);
+      mvhd.writeUInt32BE(2_453_984, 24);
+      const moov = Buffer.concat([Buffer.from([0, 0, 0, 116]), Buffer.from("moov", "latin1"), mvhd]);
+      const mdat = Buffer.concat([Buffer.from([0, 0, 0x10, 0x08]), Buffer.from("mdat", "latin1"), Buffer.alloc(4096)]);
+      const file = Buffer.concat([mdat, moov]);
+      const closed: string[] = [];
+      let reads = 0;
+      const bytes = videoFromBytes(file, "video/mp4");
+      await startThumbServer(source, undefined, undefined, async (uid) => ({
+        size: file.length,
+        mime: "video/mp4",
+        read: (start, end, gone) => {
+          reads++;
+          return bytes.read(start, end, gone);
+        },
+        close: () => closed.push(uid),
+      }));
+      const answer = async () => {
+        for (let i = 0; i < 100; i++) {
+          const got = videoLength(UID, false);
+          if (got !== PENDING) return got;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error("still reading");
+      };
+
+      expect(await answer()).toBe(2453.984);
+      const readsOnce = reads;
+      expect(await answer()).toBe(2453.984);
+      expect(reads).toBe(readsOnce);
+      expect(closed).toEqual([UID, UID]);
       vi.unstubAllEnvs();
     });
 

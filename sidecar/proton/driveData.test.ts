@@ -900,3 +900,61 @@ describe("saving this install's copy", () => {
     await expect(saveCopy(d.client, "Labels", "labels-x.pfplb", Buffer.from("x"), new Date(1))).rejects.toThrow("exists");
   });
 });
+
+describe("saving over a draft revision a cut-short save left", () => {
+  /** A Drive holding this install's copy as `vol~file-1`, whose first `refusals` new revisions are refused with `error`. */
+  function drive(error: object, refusals: number) {
+    const calls: string[] = [];
+    let refused = 0;
+    const client = {
+      getMyFilesRootFolder: async () => ({ uid: "vol~root" }),
+      iterateFolderChildren: async function* (uid: string) {
+        if (uid === "vol~root") yield { uid: "vol~app", type: "folder", name: { ok: true, value: "Photos for Proton" } };
+        if (uid === "vol~app") yield { uid: "vol~ml", type: "folder", name: { ok: true, value: "ML data" } };
+        if (uid === "vol~ml") yield { uid: "vol~file-1", type: "file", name: { ok: true, value: "search-x.pfpml" } };
+      },
+      getFileRevisionUploader: async (uid: string) => {
+        calls.push(`revision ${uid}`);
+        return {
+          uploadFromStream: async () => {
+            if (refused < refusals) {
+              refused++;
+              throw Object.assign(new Error("A file or folder with that name already exists"), error);
+            }
+            return { completion: async () => ({ nodeUid: uid }) };
+          },
+        };
+      },
+      deleteRevision: async (uid: string) => {
+        calls.push(`delete ${uid}`);
+      },
+    };
+    return { calls, client };
+  }
+
+  const draftConflict = { name: "ValidationError", code: 2500, details: { ConflictLinkID: "file-1", ConflictDraftRevisionID: "draft-9", ConflictDraftClientUID: null } };
+
+  it("deletes the draft and saves the copy", async () => {
+    const d = drive(draftConflict, 1);
+    expect(await saveCopy(d.client, "ML data", "search-x.pfpml", Buffer.from("x"), new Date(1))).toBe("vol~file-1");
+    expect(d.calls).toEqual(["revision vol~file-1", "delete vol~file-1~draft-9", "revision vol~file-1"]);
+  });
+
+  it("gives up when the save is refused again after the draft went", async () => {
+    const d = drive(draftConflict, 2);
+    await expect(saveCopy(d.client, "ML data", "search-x.pfpml", Buffer.from("x"), new Date(1))).rejects.toThrow("already exists");
+    expect(d.calls).toEqual(["revision vol~file-1", "delete vol~file-1~draft-9", "revision vol~file-1"]);
+  });
+
+  it("deletes nothing for a refusal that names no draft", async () => {
+    const d = drive({ name: "ValidationError", code: 2500, details: { ConflictLinkID: "file-1", ConflictRevisionID: "rev-2" } }, 1);
+    await expect(saveCopy(d.client, "ML data", "search-x.pfpml", Buffer.from("x"), new Date(1))).rejects.toThrow("already exists");
+    expect(d.calls).toEqual(["revision vol~file-1"]);
+  });
+
+  it("deletes nothing for an error with another code", async () => {
+    const d = drive({ name: "ValidationError", code: 2001, details: { ConflictDraftRevisionID: "draft-9" } }, 1);
+    await expect(saveCopy(d.client, "ML data", "search-x.pfpml", Buffer.from("x"), new Date(1))).rejects.toThrow("already exists");
+    expect(d.calls).toEqual(["revision vol~file-1"]);
+  });
+});

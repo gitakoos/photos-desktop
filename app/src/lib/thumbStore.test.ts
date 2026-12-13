@@ -29,6 +29,12 @@ import { rpc } from "./rpc";
 import {
   afterStreamFailed,
   cachedThumbnail,
+  connectThumbServer,
+  forgetThumb,
+  HELD_THUMBS_MAX,
+  heldThumbCount,
+  heldThumbUrl,
+  keepThumb,
   previewVersion,
   previewsKept,
   putThumbnail,
@@ -134,5 +140,75 @@ describe("a picture the server had none of", () => {
 
   it("leaves other pictures alone", () => {
     expect(thumbKnownMissing("http://127.0.0.1:1/t/token/never~asked", 1_000)).toBe(false);
+  });
+});
+
+describe("a served tile drawn again", () => {
+  const base = "http://127.0.0.1:1/t/tok/";
+
+  it("finds the URL it was loaded from, retry included", () => {
+    keepThumb(base, "again~one", 0, base + "again~one?a=2");
+    expect(heldThumbUrl(base, "again~one", 0)).toBe(base + "again~one?a=2");
+  });
+
+  it("finds nothing for a photo never drawn", () => {
+    expect(heldThumbUrl(base, "never~drawn", 0)).toBeNull();
+  });
+
+  it("finds nothing once the sidecar made a newer picture of it", () => {
+    keepThumb(base, "newer~one", 0, base + "newer~one");
+    expect(heldThumbUrl(base, "newer~one", 1)).toBeNull();
+  });
+
+  it("finds nothing on a server with another token", () => {
+    keepThumb(base, "token~one", 0, base + "token~one");
+    expect(heldThumbUrl("http://127.0.0.1:1/t/other/", "token~one", 0)).toBeNull();
+  });
+
+  it("finds nothing after it failed to draw", () => {
+    keepThumb(base, "failed~one", 0, base + "failed~one");
+    forgetThumb("failed~one");
+    expect(heldThumbUrl(base, "failed~one", 0)).toBeNull();
+  });
+
+  it("keeps the webview's copy alive with an image of the same URL", () => {
+    const made: { src: string }[] = [];
+    vi.stubGlobal(
+      "Image",
+      class {
+        src = "";
+        constructor() {
+          made.push(this);
+        }
+      },
+    );
+    keepThumb(base, "alive~one", 0, base + "alive~one");
+    keepThumb(base, "alive~one", 0, base + "alive~one");
+    vi.unstubAllGlobals();
+    expect(made.map((image) => image.src)).toEqual([base + "alive~one"]);
+  });
+
+  it("holds at most its bound, dropping the tile drawn longest ago", () => {
+    keepThumb(base, "first~drawn", 0, base + "first~drawn");
+    keepThumb(base, "redrawn~one", 0, base + "redrawn~one");
+    for (let i = 0; i < HELD_THUMBS_MAX - 1; i++) keepThumb(base, `fill-${i}`, 0, base + `fill-${i}`);
+    keepThumb(base, "redrawn~one", 0, base + "redrawn~one");
+    keepThumb(base, "last~drawn", 0, base + "last~drawn");
+
+    expect(heldThumbCount()).toBe(HELD_THUMBS_MAX);
+    expect(heldThumbUrl(base, "first~drawn", 0)).toBeNull();
+    expect(heldThumbUrl(base, "redrawn~one", 0)).toBe(base + "redrawn~one");
+    expect(heldThumbUrl(base, "last~drawn", 0)).toBe(base + "last~drawn");
+  });
+
+  it("is let go when the server mints a new token at unlock", async () => {
+    vi.mocked(rpc).mockResolvedValueOnce({ base });
+    await connectThumbServer();
+    keepThumb(base, "locked~one", 0, base + "locked~one");
+    vi.mocked(rpc).mockResolvedValueOnce({ base: "http://127.0.0.1:1/t/fresh/" });
+
+    await connectThumbServer();
+
+    expect(heldThumbCount()).toBe(0);
   });
 });

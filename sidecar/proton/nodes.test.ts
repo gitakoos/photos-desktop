@@ -21,7 +21,8 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { activeRevisionOf, nodeLocation, validGeo } from "./nodes.ts";
+import { NodesDebouncer } from "@protontech/drive-sdk/dist/internal/nodes/debouncer.js";
+import { activeRevisionOf, nodeLocation, nodeNow, validGeo } from "./nodes.ts";
 
 const withExtra = (extra: unknown) => ({ activeRevision: { uid: "rev-1", claimedAdditionalMetadata: extra } });
 
@@ -67,5 +68,53 @@ describe("validGeo", () => {
     expect(validGeo(Number.NaN, 10)).toBeNull();
     expect(validGeo("47.5", 19)).toBeNull();
     expect(validGeo(undefined, undefined)).toBeNull();
+  });
+});
+
+describe("a node read for the viewer", () => {
+  const telemetry = { getLogger: () => ({ debug() {}, info() {}, warn() {}, error() {} }), recordMetric() {} };
+
+  /** A client whose batch has the node marked as loading, as the SDK's batch reads leave it while they decrypt. */
+  function clientInBatch(found: unknown) {
+    const debouncer = new NodesDebouncer(telemetry as never);
+    debouncer.loadingNode("vid");
+    return {
+      debouncer,
+      nodes: { access: { debouncer } },
+      async *iterateNodes(uids: string[]) {
+        for (const uid of uids) yield found ?? { missingUid: uid };
+      },
+      async getNode(uid: string) {
+        await debouncer.waitForLoadingNode(uid);
+        return { uid, from: "getNode" };
+      },
+    };
+  }
+
+  it("comes at once from a lookup of its own while a batch still holds it", async () => {
+    const client = clientInBatch({ uid: "vid", mediaType: "video/x-matroska" });
+    const started = performance.now();
+
+    const node = await nodeNow(client, "vid");
+
+    expect(node).toEqual({ uid: "vid", mediaType: "video/x-matroska" });
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("lets the downloads opened after it read the node without waiting for that batch", async () => {
+    const client = clientInBatch({ uid: "vid" });
+    await nodeNow(client, "vid");
+    const started = performance.now();
+
+    await client.getNode("vid");
+
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("is asked of getNode when the lookup says Drive has no such node", async () => {
+    const client = clientInBatch(null);
+    client.debouncer.finishedLoadingNode("vid");
+
+    expect(await nodeNow(client, "vid")).toEqual({ uid: "vid", from: "getNode" });
   });
 });

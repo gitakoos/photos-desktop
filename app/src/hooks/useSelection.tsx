@@ -41,6 +41,7 @@ import {
   CloseIcon,
   DeleteForeverIcon,
   DownloadIcon,
+  ZipIcon,
   ImageIcon,
   LabelIcon,
   LibraryAddIcon,
@@ -471,6 +472,7 @@ export function SelectionBar({
   onCancel,
   onTrash,
   onDownload,
+  onDownloadZip,
   onFreeUp,
   onOfflineAdd,
   onOfflineRemove,
@@ -501,6 +503,8 @@ export function SelectionBar({
   onCancel: () => void;
   onTrash?: () => void;
   onDownload?: () => void;
+  /** Saves the selection into one ZIP file, plain or with a password. */
+  onDownloadZip?: () => void;
   onFreeUp?: () => void;
   /**
    * Keep the selection inside the app for offline use. A different place from
@@ -562,6 +566,7 @@ export function SelectionBar({
     add(onCompress, "compress", <CompressIcon size={18} />);
     add(onSetCover, "setCover", <ImageIcon size={18} />);
     add(onDownload, "download", <DownloadIcon size={18} />);
+    add(onDownloadZip, "downloadZip", <ZipIcon size={18} />);
     add(onFreeUp, "freeUp", <SweepIcon size={18} />);
     add(onOfflineAdd, "offlineAdd", <OfflinePinIcon size={18} />);
     add(onOfflineRemove, "offlineRemove", <OfflinePinIcon size={18} />);
@@ -584,6 +589,7 @@ export function SelectionBar({
     onCompress,
     onSetCover,
     onDownload,
+    onDownloadZip,
     onFreeUp,
     onOfflineAdd,
     onOfflineRemove,

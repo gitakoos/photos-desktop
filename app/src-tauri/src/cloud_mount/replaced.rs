@@ -170,9 +170,28 @@ fn fetching() -> &'static Mutex<HashSet<String>> {
     F.get_or_init(Default::default)
 }
 
+/// Both the sidecar and the folder's own edit report a replacement made from the folder.
+const TOLD_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Whether the replacement of `old` by `new` is told for the first time within TOLD_FOR, noting it.
+fn first_told(
+    told: &mut HashMap<(String, String), std::time::Instant>,
+    old: &str,
+    new: &str,
+    now: std::time::Instant,
+) -> bool {
+    told.retain(|_, at| now.duration_since(*at) < TOLD_FOR);
+    told.insert((old.to_string(), new.to_string()), now).is_none()
+}
+
 /// Runs on the thread that reads the sidecar, which a fill waits on: the work goes to the worker.
+/// Each replacement once, however many tell of it.
 pub(crate) fn photo_replaced(app: &tauri::AppHandle, old: &str, new: &str) {
     if old.is_empty() || new.is_empty() || old == new || !show_in_explorer_enabled() {
+        return;
+    }
+    static TOLD: OnceLock<Mutex<HashMap<(String, String), std::time::Instant>>> = OnceLock::new();
+    if !first_told(&mut TOLD.get_or_init(Default::default).lock().unwrap(), old, new, std::time::Instant::now()) {
         return;
     }
     let (pairs, wake) = queue();
@@ -353,7 +372,7 @@ fn download_copy(path: &std::path::Path, uid: &str) -> bool {
 }
 
 /// "Always keep on this device", set through a no-recall handle so the mark itself downloads nothing.
-fn set_pin_mark(path: &std::path::Path) -> bool {
+pub(super) fn set_pin_mark(path: &std::path::Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -377,6 +396,23 @@ mod tests {
 
     fn carried(uid: &str, folder: &str, pinned: bool, at: u64) -> Carried {
         Carried { uid: uid.into(), folder: folder.into(), pinned, at }
+    }
+
+    #[test]
+    fn a_replacement_told_twice_is_acted_on_once() {
+        let mut told = HashMap::new();
+        let now = std::time::Instant::now();
+        assert!(first_told(&mut told, "v~a", "v~b", now));
+        assert!(!first_told(&mut told, "v~a", "v~b", now + std::time::Duration::from_secs(1)));
+        assert!(first_told(&mut told, "v~b", "v~c", now));
+    }
+
+    #[test]
+    fn a_replacement_told_again_long_after_is_acted_on_again() {
+        let mut told = HashMap::new();
+        let now = std::time::Instant::now();
+        assert!(first_told(&mut told, "v~a", "v~b", now));
+        assert!(first_told(&mut told, "v~a", "v~b", now + TOLD_FOR));
     }
 
     #[test]

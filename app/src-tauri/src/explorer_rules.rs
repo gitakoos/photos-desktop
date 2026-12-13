@@ -137,6 +137,8 @@ pub enum Change {
     /// It left one path and arrived at another under the same file id: a rename when
     /// the folder stayed the same, a move otherwise.
     Moved { from: String, to: String, dir: bool },
+    /// Written in place, or a new file put where one of the same name left; the caller tells whether the bytes changed.
+    Edited { rel: String },
 }
 
 /// Reads a batch of watcher events as the changes they add up to.
@@ -185,8 +187,7 @@ pub fn read_batch(events: &[RawEvent]) -> Vec<Change> {
 
     // A file that left and a file that arrived under the same name is one file saved
     // over: an editor writes a new file and puts it in the old one's place. That is an
-    // edit of the photo, not a deletion of it and a new photo beside it, so neither half
-    // is acted on.
+    // edit of the photo, not a deletion of it and a new photo beside it.
     let arrived_at: std::collections::HashSet<String> = changes
         .iter()
         .filter_map(|c| match c {
@@ -201,12 +202,28 @@ pub fn read_batch(events: &[RawEvent]) -> Vec<Change> {
             _ => None,
         })
         .collect();
-    changes.retain(|c| match c {
-        Change::Removed { rel, dir: false } | Change::Added { rel, dir: false, .. } => {
-            !replaced.contains(&rel.to_lowercase())
+    let mut edited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    changes = changes
+        .into_iter()
+        .filter_map(|c| match c {
+            Change::Removed { ref rel, dir: false } if replaced.contains(&rel.to_lowercase()) => None,
+            Change::Added { rel, dir: false, .. } if replaced.contains(&rel.to_lowercase()) => {
+                edited.insert(rel.to_lowercase());
+                Some(Change::Edited { rel })
+            }
+            other => Some(other),
+        })
+        .collect();
+
+    // A file written where it is, which did not come or go in the same batch.
+    for e in events {
+        if e.kind != RawKind::Modified || e.dir || left.contains_key(&e.file_id) || arrived.contains_key(&e.file_id) {
+            continue;
         }
-        _ => true,
-    });
+        if edited.insert(e.rel.to_lowercase()) {
+            changes.push(Change::Edited { rel: e.rel.clone() });
+        }
+    }
 
     // A removed folder speaks for everything that was removed inside it.
     let removed_dirs: Vec<String> = changes
@@ -256,6 +273,24 @@ pub fn hold_departures(events: Vec<RawEvent>) -> (Vec<RawEvent>, Vec<RawEvent>) 
         .partition(|e| !(open.contains(&e.file_id) && matches!(e.kind, RawKind::Removed | RawKind::RenamedOld)))
 }
 
+/// What a file that arrives again does while an earlier upload of it is on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadAgain {
+    Upload,
+    Skip,
+    /// The earlier copy has not begun going up and the file changed since: it goes up in its stead.
+    WithdrawEarlier,
+}
+
+/// `earlier`: the earlier upload's state and whether the file is still exactly as it was staged.
+pub fn upload_again(earlier: Option<(&str, bool)>) -> UploadAgain {
+    match earlier {
+        Some(("pending" | "uploading", true)) => UploadAgain::Skip,
+        Some(("pending", false)) => UploadAgain::WithdrawEarlier,
+        _ => UploadAgain::Upload,
+    }
+}
+
 /// What the library is asked to do, by uid. `album` is an album's uid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -279,6 +314,8 @@ pub enum Action {
     Upload { rel: String, album: Option<String>, new_album: Option<String>, favorite: bool },
     /// A folder made in `Albums\`: an album to be, made with its first photo.
     NewFolder { rel: String },
+    /// A photo's file that may have changed in the folder: changed bytes go up in the photo's place.
+    Replace { rel: String, photo: String },
     /// Something the library cannot take: put back as it was at the next refresh.
     PutBack { rel: String },
     /// Nothing for the library to do.
@@ -338,6 +375,13 @@ pub fn action_for(change: &Change, lib: &dyn Library) -> Action {
             Place::Album(folder) => match lib.album_named(&folder) {
                 Some(album) => Action::Upload { rel: rel.clone(), album: Some(album), new_album: None, favorite: false },
                 None => Action::Upload { rel: rel.clone(), album: None, new_album: Some(folder), favorite: false },
+            },
+            _ => Action::Nothing,
+        },
+        Change::Edited { rel } => match place_of_parent(rel) {
+            Place::Photos | Place::Favorites | Place::Album(_) | Place::Root => match lib.photo_at(rel) {
+                Some(photo) => Action::Replace { rel: rel.clone(), photo },
+                None => Action::Nothing,
             },
             _ => Action::Nothing,
         },
@@ -420,7 +464,8 @@ pub fn without_edits(action: Action) -> Action {
         | Action::Unfavorite { .. }
         | Action::RenamePhoto { .. }
         | Action::RenameAlbum { .. }
-        | Action::DeleteAlbum { .. } => Action::Nothing,
+        | Action::DeleteAlbum { .. }
+        | Action::Replace { .. } => Action::Nothing,
         Action::IntoAlbum { album, photo, .. } => Action::IntoAlbum { album, photo, leaving: None },
         other => other,
     }
@@ -440,6 +485,24 @@ pub fn removed_here_only(change: &Change, action: &Action, deletes_to_trash: boo
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn an_unchanged_file_already_queued_or_going_up_is_not_uploaded_again() {
+        assert_eq!(upload_again(Some(("pending", true))), UploadAgain::Skip);
+        assert_eq!(upload_again(Some(("uploading", true))), UploadAgain::Skip);
+    }
+
+    #[test]
+    fn a_file_changed_before_its_upload_began_goes_up_in_the_earlier_ones_stead() {
+        assert_eq!(upload_again(Some(("pending", false))), UploadAgain::WithdrawEarlier);
+    }
+
+    #[test]
+    fn a_file_changed_while_going_up_or_after_a_failure_uploads_again() {
+        assert_eq!(upload_again(Some(("uploading", false))), UploadAgain::Upload);
+        assert_eq!(upload_again(Some(("failed", true))), UploadAgain::Upload);
+        assert_eq!(upload_again(None), UploadAgain::Upload);
+    }
 
     struct Lib {
         photos: HashMap<String, String>,
@@ -521,12 +584,68 @@ mod tests {
     }
 
     #[test]
-    fn a_photo_saved_over_in_place_is_neither_deleted_nor_uploaded_again() {
+    fn a_photo_saved_over_is_one_edit_neither_deleted_nor_uploaded_again() {
         let changes = read_batch(&[
-            ev(RawKind::Removed, "Photos\\a.jpg", 7, false, false),
+            ev(RawKind::Removed, "Photos\\a.jpg", 7, false, true),
             ev(RawKind::RenamedNew, "Photos\\a.jpg", 8, false, false),
         ]);
-        assert!(changes.is_empty(), "{changes:?}");
+        assert_eq!(changes, vec![Change::Edited { rel: "Photos\\a.jpg".into() }]);
+    }
+
+    #[test]
+    fn a_photo_saved_over_is_replaced_as_the_photo_its_file_carried() {
+        let changes = read_batch(&[
+            ev(RawKind::Removed, "Photos\\Saved-Over.jpg", 7, false, true),
+            ev(RawKind::RenamedNew, "Photos\\Saved-Over.jpg", 8, false, false),
+        ]);
+        let photos: HashMap<String, String> = [("photos\\saved-over.jpg".to_string(), "p-a".to_string())].into_iter().collect();
+        let l = Lib { photos, albums: HashMap::new() };
+        assert_eq!(
+            action_for(&changes[0], &l),
+            Action::Replace { rel: "Photos\\Saved-Over.jpg".into(), photo: "p-a".into() }
+        );
+    }
+
+    #[test]
+    fn a_file_written_where_it_is_is_an_edit_once_per_batch() {
+        let changes = read_batch(&[
+            ev(RawKind::Modified, "Albums\\Trip\\b.jpg", 4, false, true),
+            ev(RawKind::Modified, "Albums\\Trip\\b.jpg", 4, false, true),
+            ev(RawKind::Modified, "Albums\\Trip", 3, true, true),
+        ]);
+        assert_eq!(changes, vec![Change::Edited { rel: "Albums\\Trip\\b.jpg".into() }]);
+        assert_eq!(
+            action_for(&changes[0], &lib()),
+            Action::Replace { rel: "Albums\\Trip\\b.jpg".into(), photo: "p-b".into() }
+        );
+    }
+
+    #[test]
+    fn a_file_written_while_it_arrives_or_leaves_is_no_edit() {
+        let changes = read_batch(&[
+            ev(RawKind::Added, "Photos\\new.jpg", 10, false, false),
+            ev(RawKind::Modified, "Photos\\new.jpg", 10, false, false),
+            ev(RawKind::Modified, "Photos\\a.jpg", 7, false, true),
+            ev(RawKind::RenamedOld, "Photos\\a.jpg", 7, false, true),
+            ev(RawKind::RenamedNew, "Photos\\b.jpg", 7, false, true),
+        ]);
+        assert!(changes.iter().all(|c| !matches!(c, Change::Edited { .. })), "{changes:?}");
+    }
+
+    #[test]
+    fn an_edit_where_the_library_takes_none_does_nothing() {
+        let l = lib();
+        let edited = |rel: &str| action_for(&Change::Edited { rel: rel.into() }, &l);
+        assert_eq!(edited("Shared\\theirs.jpg"), Action::Nothing);
+        assert_eq!(edited("Trash\\old.jpg"), Action::Nothing);
+        assert_eq!(edited("Albums\\Trip\\deeper\\a.jpg"), Action::Nothing);
+        assert_eq!(edited("Photos\\unknown.jpg"), Action::Nothing);
+        assert_eq!(edited("Photos\\Favorites\\a.jpg"), Action::Replace { rel: "Photos\\Favorites\\a.jpg".into(), photo: "p-a".into() });
+    }
+
+    #[test]
+    fn with_edits_off_a_changed_file_replaces_nothing() {
+        assert_eq!(without_edits(Action::Replace { rel: "Photos\\a.jpg".into(), photo: "p-a".into() }), Action::Nothing);
     }
 
     #[test]

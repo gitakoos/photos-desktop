@@ -993,7 +993,19 @@ export async function saveCopy(client: any, folder: string, name: string, sealed
     const { nodeUid } = await controller.completion();
     return nodeUid as string;
   };
-  if (existing) return send(await client.getFileRevisionUploader(existing.uid, metadata));
+  const sendRevision = async (fileUid: string) => {
+    try {
+      return await send(await client.getFileRevisionUploader(fileUid, metadata));
+    } catch (e) {
+      // A save cut short (a quit, a lost connection) leaves a draft that blocks every new revision for hours.
+      const draft = leftoverDraftRevision(e);
+      if (!draft) throw e;
+      await client.deleteRevision(`${fileUid}~${draft}`);
+      process.stderr.write("[backup] removed the draft a cut-short save left on Drive\n");
+      return send(await client.getFileRevisionUploader(fileUid, metadata));
+    }
+  };
+  if (existing) return sendRevision(existing.uid);
   try {
     return await send(await client.getFileUploader(ml.uid, name, metadata));
   } catch (e) {
@@ -1009,8 +1021,15 @@ export async function saveCopy(client: any, folder: string, name: string, sealed
         if (!(result as { ok?: boolean })?.ok) throw new Error("the copy in the trash could not be restored");
       }
     }
-    return send(await client.getFileRevisionUploader(conflict.existingNodeUid, metadata));
+    return sendRevision(conflict.existingNodeUid);
   }
+}
+
+/** The draft revision a refused new revision names, when Drive refused it for that draft ("already exists"). */
+export function leftoverDraftRevision(e: unknown): string | null {
+  const error = e as { code?: number; details?: { ConflictDraftRevisionID?: unknown } } | null;
+  const draft = error?.code === 2500 ? error.details?.ConflictDraftRevisionID : null;
+  return typeof draft === "string" && draft.length > 0 ? draft : null;
 }
 
 // ---- The search snapshot ----

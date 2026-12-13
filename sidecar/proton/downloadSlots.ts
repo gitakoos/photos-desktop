@@ -215,6 +215,10 @@ export const UNVERIFIED = "unverified";
 export type VerifiedSeekable = OpenedSeekable & {
   /** True once a block did not match the signed list: the read gives nothing more. */
   refused(): boolean;
+  /** Another stream of the same file, its blocks checked as this one's, to read blocks side by side. */
+  another?: () => OpenedSeekable["stream"];
+  /** The size of each block as the revision claims it, in order. */
+  blockSizes?: number[];
 };
 
 /** A revision's block hashes, by block index, from a listing whose manifest signature checked out. */
@@ -226,6 +230,7 @@ const signedLists = new Map<string, SignedBlocks>();
 /** Forgets the block lists checked so far: at lock and sign-out. */
 export function forgetSignedBlockLists(): void {
   signedLists.clear();
+  listing.clear();
 }
 
 const isIntegrityError = (error: unknown) => {
@@ -260,22 +265,79 @@ function checkableInRanges(d: any): boolean {
 }
 
 /** The revision's block list with its manifest signature checked, as the SDK checks it after a whole download. */
+/** Pages of the block list read side by side: Drive gives 20 blocks a page, so a 5 GB file is some 65 pages. */
+export const BLOCK_LIST_LANES = 8;
+const BLOCKS_PAGE = 20;
+
+/** The first block index of each lane over `count` blocks, the last entry one past the end; whole pages each. */
+export function blockListLanes(count: number, lanes = BLOCK_LIST_LANES): number[] {
+  const pages = Math.max(1, Math.ceil(count / BLOCKS_PAGE));
+  const perLane = Math.ceil(pages / Math.min(lanes, pages)) * BLOCKS_PAGE;
+  const starts: number[] = [];
+  for (let from = 1; from <= count; from += perLane) starts.push(from);
+  return [...(starts.length ? starts : [1]), count + 1];
+}
+
 async function signedBlockList(d: any, signal: AbortSignal): Promise<SignedBlocks> {
-  const manifest: Uint8Array[] = [];
-  const blocks: SignedBlocks = new Map();
+  const starts = blockListLanes(d.revision.claimedBlockSizes.length);
   let signature: string | undefined;
-  for await (const block of d.apiService.iterateRevisionBlocks(d.revision.uid, signal)) {
-    if (block.type === "manifestSignature") {
-      signature = block.armoredManifestSignature;
-      continue;
+  const thumbnails: Uint8Array[] = [];
+  const lane = async (from: number, to: number) => {
+    const found: [number, string][] = [];
+    for await (const block of d.apiService.iterateRevisionBlocks(d.revision.uid, signal, from)) {
+      if (block.type === "manifestSignature") {
+        if (from === 1) signature = block.armoredManifestSignature;
+      } else if (block.type !== "block") {
+        if (from === 1) thumbnails.push(Buffer.from(block.base64sha256Hash, "base64"));
+      } else if (block.index >= to) {
+        break;
+      } else if (block.index >= from) {
+        found.push([block.index, block.base64sha256Hash]);
+      }
     }
-    manifest.push(Buffer.from(block.base64sha256Hash, "base64"));
-    if (block.type === "block") blocks.set(block.index, block.base64sha256Hash);
-  }
+    return found;
+  };
+  const lanes = await Promise.all(starts.slice(0, -1).map((from, i) => lane(from, i === starts.length - 2 ? Infinity : starts[i + 1])));
   // The listing stops quietly when aborted: a short list is no verdict on the file.
   if (signal.aborted) throw new Error("AbortError");
+  const blocks: SignedBlocks = new Map(lanes.flat());
+  const manifest = [...thumbnails, ...lanes.flat().map(([, hash]) => Buffer.from(hash, "base64"))];
   await d.cryptoService.verifyManifest(d.revision, d.nodeKey.key, manifest, signature);
   return blocks;
+}
+
+/** Block lists being read now, by revision: a second reader of the same file waits for that read instead of listing it again. */
+const listing = new Map<string, Promise<SignedBlocks>>();
+
+/** The revision's checked block list: kept, being read by another reader, or read here. */
+export async function sharedSignedList(revisionUid: string, read: () => Promise<SignedBlocks>, signal: AbortSignal): Promise<SignedBlocks> {
+  const kept = signedLists.get(revisionUid);
+  if (kept) return kept;
+  const running = listing.get(revisionUid);
+  if (running) {
+    try {
+      return await untilAborted(running, signal);
+    } catch (error) {
+      // A list that did not check out is the verdict for this reader too; one that stopped is read again here.
+      if (isIntegrityError(error) || signal.aborted) throw error;
+    }
+  }
+  const mine = read();
+  listing.set(revisionUid, mine);
+  try {
+    return await mine;
+  } finally {
+    if (listing.get(revisionUid) === mine) listing.delete(revisionUid);
+  }
+}
+
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error("AbortError"));
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new Error("AbortError"));
+    signal.addEventListener("abort", stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
 }
 
 function keepSignedList(revisionUid: string, blocks: SignedBlocks): void {
@@ -325,7 +387,7 @@ function checkBlocksAgainst(d: any, signed: SignedBlocks, onMismatch: () => void
 export async function openVerifiedSeekable(client: any, uid: string, signal?: AbortSignal): Promise<VerifiedSeekable | typeof UNVERIFIED | null> {
   const stop = new AbortController();
   const ended = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
-  const downloader = await client.getFileDownloader(uid, ended);
+  const downloader: any = await diag.time("drive", "video_downloader", () => client.getFileDownloader(uid, ended), { in_use: slotsInUse().count });
   const letGo = holdSlot();
   const unused = () => releaseUnusedDownloader(downloader.downloadToStream?.bind(downloader), stop, letGo);
   if (!checkableInRanges(downloader)) {
@@ -335,7 +397,9 @@ export async function openVerifiedSeekable(client: any, uid: string, signal?: Ab
   const revisionUid: string = downloader.revision.uid;
   let signed: SignedBlocks;
   try {
-    signed = signedLists.get(revisionUid) ?? (await signedBlockList(downloader, ended));
+    const listedAt = performance.now();
+    signed = await sharedSignedList(revisionUid, () => signedBlockList(downloader, ended), ended);
+    diag.record("drive", "video_signed_list", performance.now() - listedAt, true, { blocks: signed.size });
   } catch (error) {
     const verdict = isIntegrityError(error) && !ended.aborted;
     unused();
@@ -366,5 +430,7 @@ export async function openVerifiedSeekable(client: any, uid: string, signal?: Ab
     size: Number(downloader.getClaimedSizeInBytes?.() ?? 0),
     close: () => stop.abort(),
     refused: () => refused,
+    another: () => downloader.getSeekableStream(),
+    blockSizes: [...downloader.revision.claimedBlockSizes],
   };
 }

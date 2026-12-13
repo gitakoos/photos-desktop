@@ -961,13 +961,13 @@ describe("getOriginal / releaseOriginal", () => {
     },
   );
 
-  it.runIf(process.platform !== "win32")("does not fetch a HEIC where the host cannot decode it", async () => {
+  it.runIf(process.platform !== "win32")("fetches a HEIC for the app's ffmpeg away from Windows", async () => {
     const photos = viewPhotos({ "uid-H": { name: "IMG_1.heic", mediaType: "image/heic" } });
 
-    const status = await settleOriginal(photos, "uid-H");
+    const status = await getOriginal(photos, "uid-H");
+    releaseOriginal("uid-H");
 
-    expect(status.state).toBe("unsupported");
-    expect(photos.downloaded).toEqual([]);
+    expect(status.state).toBe("loading");
   });
 
   it("transcodes a TIFF to an upright JPEG in memory at its own size", async () => {
@@ -1397,10 +1397,11 @@ describe("a pinned original the webview cannot draw", () => {
     },
   );
 
-  it.runIf(process.platform !== "win32")("keeps the preview for a pinned HEIC off Windows", async () => {
-    const status = await settleOriginal(noNetwork, "uid-heic");
+  it.runIf(process.platform !== "win32")("draws a pinned HEIC with the app's ffmpeg off Windows, with NO network", async () => {
+    const status = await getOriginal(noNetwork, "uid-heic");
+    releaseOriginal("uid-heic");
 
-    expect(status.state).toBe("unsupported");
+    expect(status.state).toBe("loading");
   });
 });
 

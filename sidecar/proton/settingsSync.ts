@@ -69,6 +69,7 @@ export const DESKTOP_REGISTRY: Registry = {
     { id: "appearance.theme", scope: "shared", valid: oneOf(THEMES) },
     { id: "appearance.palette", scope: "shared", valid: oneOf(PALETTES) },
     { id: "appearance.amoled", scope: "shared", valid: bool },
+    { id: "appearance.seasonalLogo", scope: "shared", valid: bool },
     { id: "albums.hidePhotosInAlbums", scope: "shared", valid: bool },
     { id: "albums.sortMode", scope: "shared", valid: oneOf(ALBUM_SORTS) },
     { id: "albums.order", scope: "shared", valid: albumIds },

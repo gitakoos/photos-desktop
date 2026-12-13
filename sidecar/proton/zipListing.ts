@@ -23,8 +23,22 @@
 // A zip file's entries read from its central directory alone: nothing is decompressed and
 // nothing is extracted, so a zip bomb costs no more than its directory, which is capped too.
 
-/** One entry of a zip: a folder when its path ends in a slash. */
-export type ZipEntry = { path: string; size: number; compressedSize: number; modifiedMs: number | null; folder: boolean };
+/** One entry of a zip: a folder when its path ends in a slash; `readable` when this app can unpack it. */
+export type ZipEntry = {
+  path: string;
+  size: number;
+  compressedSize: number;
+  modifiedMs: number | null;
+  folder: boolean;
+  encrypted: boolean;
+  readable: boolean;
+};
+
+/** WinZip AES: key strength 1-3 (128, 192, 256 bits), the method under the encryption, AE-1 or AE-2. */
+export type ZipAes = { strength: number; method: number; version: number };
+
+/** An entry with where its data starts and how it is packed, as its directory record says. */
+export type ZipRecord = ZipEntry & { flags: number; method: number; crc: number; localOffset: number; aes: ZipAes | null };
 
 /** A zip's entries in the order it lists them, the first `ZIP_ENTRY_CAP` of them. */
 export type ZipListing = { entries: ZipEntry[]; total: number; truncated: boolean };
@@ -107,9 +121,9 @@ function dosTime(date: number, time: number): number | null {
   return Number.isNaN(at.getTime()) ? null : at.getTime();
 }
 
-type Extras = { size?: number; compressedSize?: number; modifiedMs?: number; path?: string };
+type Extras = { size?: number; compressedSize?: number; localOffset?: number; modifiedMs?: number; path?: string; aes?: ZipAes };
 
-function readExtras(extra: Uint8Array, wide: { size: boolean; compressed: boolean }): Extras {
+function readExtras(extra: Uint8Array, wide: { size: boolean; compressed: boolean; offset: boolean }): Extras {
   const out: Extras = {};
   for (let at = 0; at + 4 <= extra.length; ) {
     const id = u16(extra, at);
@@ -121,7 +135,13 @@ function readExtras(extra: Uint8Array, wide: { size: boolean; compressed: boolea
         out.size = u64(body, p);
         p += 8;
       }
-      if (wide.compressed && p + 8 <= body.length) out.compressedSize = u64(body, p);
+      if (wide.compressed && p + 8 <= body.length) {
+        out.compressedSize = u64(body, p);
+        p += 8;
+      }
+      if (wide.offset && p + 8 <= body.length) out.localOffset = u64(body, p);
+    } else if (id === 0x9901 && body.length >= 7 && body[2] === 0x41 && body[3] === 0x45) {
+      out.aes = { version: u16(body, 0), strength: body[4], method: u16(body, 5) };
     } else if (id === 0x5455 && body.length >= 5 && body[0] & 1) {
       out.modifiedMs = u32(body, 1) * 1000;
     } else if (id === 0x7075 && body.length > 5 && body[0] === 1) {
@@ -136,13 +156,41 @@ function readExtras(extra: Uint8Array, wide: { size: boolean; compressed: boolea
   return out;
 }
 
+const STORED = 0;
+const DEFLATED = 8;
+const AES_METHOD = 99;
+const ENCRYPTED = 0x0001;
+const STRONG_ENCRYPTION = 0x0040;
+
+/** Stored or deflated, open or under ZipCrypto or WinZip AES: what `zipEntry.ts` unpacks. */
+function canUnpack(flags: number, method: number, aes: ZipAes | null): boolean {
+  if (flags & STRONG_ENCRYPTION) return false;
+  if (method === AES_METHOD) return !!aes && aes.strength >= 1 && aes.strength <= 3 && (aes.method === STORED || aes.method === DEFLATED);
+  return method === STORED || method === DEFLATED;
+}
+
 /** Lists a zip of `size` bytes from its central directory, read through `read`. */
 export async function listZip(read: RangeRead, size: number): Promise<ZipListing> {
+  const { records, total, truncated } = await readZipRecords(read, size);
+  const entries = records.map(({ path, size, compressedSize, modifiedMs, folder, encrypted, readable }): ZipEntry => ({
+    path,
+    size,
+    compressedSize,
+    modifiedMs,
+    folder,
+    encrypted,
+    readable,
+  }));
+  return { entries, total, truncated };
+}
+
+/** A zip's directory records, the first `ZIP_ENTRY_CAP` of them, in the order the listing shows them. */
+export async function readZipRecords(read: RangeRead, size: number): Promise<{ records: ZipRecord[]; total: number; truncated: boolean }> {
   if (size < END_SIZE) throw new Error(NOT_A_ZIP);
   const directory = await directoryOf(read, size);
   const wanted = Math.min(directory.length, ZIP_DIRECTORY_CAP);
   const bytes = wanted > 0 ? await read(directory.offset, wanted) : new Uint8Array(0);
-  const entries: ZipEntry[] = [];
+  const entries: ZipRecord[] = [];
   let at = 0;
   let cut = directory.length > wanted;
   while (at + ENTRY_SIZE <= bytes.length && u32(bytes, at) === ENTRY) {
@@ -159,25 +207,36 @@ export async function listZip(read: RangeRead, size: number): Promise<ZipListing
       cut = true;
       break;
     }
+    const method = u16(bytes, at + 10);
     const compressed = u32(bytes, at + 20);
     const plain = u32(bytes, at + 24);
+    const offset = u32(bytes, at + 42);
     const nameAt = at + ENTRY_SIZE;
     const extras = readExtras(bytes.subarray(nameAt + nameLength, nameAt + nameLength + extraLength), {
       size: plain === 0xffffffff,
       compressed: compressed === 0xffffffff,
+      offset: offset === 0xffffffff,
     });
     const path = clean(extras.path ?? decodeName(bytes.subarray(nameAt, nameAt + nameLength), (flags & 0x800) !== 0));
+    const aes = method === AES_METHOD ? (extras.aes ?? null) : null;
     entries.push({
       path,
       size: extras.size ?? plain,
       compressedSize: extras.compressedSize ?? compressed,
       modifiedMs: extras.modifiedMs ?? dosTime(u16(bytes, at + 14), u16(bytes, at + 12)),
       folder: path.endsWith("/"),
+      encrypted: (flags & ENCRYPTED) !== 0,
+      readable: canUnpack(flags, method, aes),
+      flags,
+      method,
+      crc: u32(bytes, at + 16),
+      localOffset: extras.localOffset ?? offset,
+      aes,
     });
     at = next;
   }
   if (entries.length === 0 && directory.total > 0) throw new Error(NOT_A_ZIP);
-  return { entries, total: Math.max(directory.total, entries.length), truncated: cut || entries.length < directory.total };
+  return { records: entries, total: Math.max(directory.total, entries.length), truncated: cut || entries.length < directory.total };
 }
 
 /** A `RangeRead` over bytes held whole. */

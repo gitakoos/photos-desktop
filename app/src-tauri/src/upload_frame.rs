@@ -98,6 +98,18 @@ impl MediaInfo {
     fn is_empty(&self) -> bool {
         self.width.is_none() && self.height.is_none() && self.duration_sec.is_none()
     }
+
+    /// This answer with what `other` knew filled in where this has nothing, the size as a pair.
+    fn or_from(mut self, other: MediaInfo) -> MediaInfo {
+        if self.width.is_none() || self.height.is_none() {
+            self.width = other.width;
+            self.height = other.height;
+        }
+        if self.duration_sec.is_none() {
+            self.duration_sec = other.duration_sec;
+        }
+        self
+    }
 }
 
 /// What one call yields: the pictures, and what the shell knew about the same files.
@@ -412,6 +424,10 @@ fn grab_chunk(jobs: &[FrameJob], out: &mut [(bool, MediaInfo)]) {
                 *info = probe_media(&item);
                 *made = grab_one(&factory, &item, &job.dest).is_ok();
             }
+            // The shell draws a Matroska or WebM video it cannot size, which Drive then keeps without one.
+            if *made && (info.width.is_none() || info.duration_sec.is_none()) && is_video(job) {
+                *info = std::mem::take(info).or_from(ff_video_info(&job.src).0);
+            }
             if !*made {
                 let (drawn, own) = drawn_here(job);
                 *made = drawn;
@@ -558,6 +574,17 @@ fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
 /// on the other systems. The picture is taken a tenth of the way in and never later than a second,
 /// past the black of a fade-in, as GStreamer takes it on Linux.
 fn ff_video_frame(src: &Path, dest: &Path) -> (bool, MediaInfo) {
+    let (info, at) = ff_video_info(src);
+    (crate::video_compress::picture(src, dest, FRAME_EDGE as u32, at), info)
+}
+
+#[cfg(windows)]
+fn is_video(job: &FrameJob) -> bool {
+    crate::file_types::is_video_extension(&local_file::extension_of(&job.src.to_string_lossy()))
+}
+
+/// A video's size and length as the app's ffprobe reads them, and where its picture is taken.
+fn ff_video_info(src: &Path) -> (MediaInfo, f64) {
     let mut info = MediaInfo::default();
     let mut at = 0.0;
     if let Ok(read) = crate::video_compress::probe(&src.to_string_lossy()) {
@@ -574,7 +601,7 @@ fn ff_video_frame(src: &Path, dest: &Path) -> (bool, MediaInfo) {
             at = (ms as f64 / 10_000.0).min(1.0);
         }
     }
-    (crate::video_compress::picture(src, dest, FRAME_EDGE as u32, at), info)
+    (info, at)
 }
 
 /// What GStreamer can say about one file, and the picture it can draw of it.
@@ -837,6 +864,34 @@ pub(crate) fn prepare(app: &AppHandle, paths: &[String]) -> FramePrep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info(width: Option<u32>, height: Option<u32>, duration_sec: Option<f64>) -> MediaInfo {
+        MediaInfo { width, height, duration_sec }
+    }
+
+    #[test]
+    fn a_shell_answer_without_a_size_takes_the_probed_one() {
+        let merged = info(None, None, Some(2453.984)).or_from(info(Some(3840), Some(2160), Some(2454.0)));
+        assert_eq!((merged.width, merged.height, merged.duration_sec), (Some(3840), Some(2160), Some(2453.984)));
+    }
+
+    #[test]
+    fn a_shell_answer_with_a_size_keeps_it() {
+        let merged = info(Some(1920), Some(1080), None).or_from(info(Some(3840), Some(2160), Some(60.0)));
+        assert_eq!((merged.width, merged.height, merged.duration_sec), (Some(1920), Some(1080), Some(60.0)));
+    }
+
+    #[test]
+    fn a_half_size_is_never_kept_beside_a_probed_one() {
+        let merged = info(Some(1920), None, Some(5.0)).or_from(info(Some(3840), Some(2160), None));
+        assert_eq!((merged.width, merged.height, merged.duration_sec), (Some(3840), Some(2160), Some(5.0)));
+    }
+
+    #[test]
+    fn nothing_probed_leaves_the_shell_answer_as_it_was() {
+        let merged = info(None, None, Some(12.5)).or_from(MediaInfo::default());
+        assert_eq!((merged.width, merged.height, merged.duration_sec), (None, None, Some(12.5)));
+    }
 
     /// A directory holding the named empty files, removed when the guard drops.
     struct TempTree(PathBuf);

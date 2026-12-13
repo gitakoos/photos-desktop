@@ -91,9 +91,9 @@ describe("listing a zip", () => {
     const zip = makeZip([{ name: "docs/" }, { name: "docs/notes.txt", data: "hello" }, { name: "Árvíztűrő.md", data: "ab", utf8: true }]);
     expect(await list(zip)).toEqual({
       entries: [
-        { path: "docs/", size: 0, compressedSize: 0, modifiedMs: new Date(2024, 2, 15, 10, 20, 30).getTime(), folder: true },
-        { path: "docs/notes.txt", size: 5, compressedSize: 5, modifiedMs: new Date(2024, 2, 15, 10, 20, 30).getTime(), folder: false },
-        { path: "Árvíztűrő.md", size: 2, compressedSize: 2, modifiedMs: new Date(2024, 2, 15, 10, 20, 30).getTime(), folder: false },
+        { path: "docs/", size: 0, compressedSize: 0, modifiedMs: new Date(2024, 2, 15, 10, 20, 30).getTime(), folder: true, encrypted: false, readable: true },
+        { path: "docs/notes.txt", size: 5, compressedSize: 5, modifiedMs: new Date(2024, 2, 15, 10, 20, 30).getTime(), folder: false, encrypted: false, readable: true },
+        { path: "Árvíztűrő.md", size: 2, compressedSize: 2, modifiedMs: new Date(2024, 2, 15, 10, 20, 30).getTime(), folder: false, encrypted: false, readable: true },
       ],
       total: 3,
       truncated: false,
@@ -122,7 +122,7 @@ describe("listing a zip", () => {
     const wide = join(le(0x0001, 2), le(16, 2), le(6_000_000_000, 8), le(5_000_000_000, 8));
     const zip = makeZip([{ name: "big.iso", size: 0xffffffff, compressed: 0xffffffff, extra: wide }], "", true);
     expect(await list(zip)).toEqual({
-      entries: [{ path: "big.iso", size: 6_000_000_000, compressedSize: 5_000_000_000, modifiedMs: new Date(2024, 2, 15, 10, 20, 30).getTime(), folder: false }],
+      entries: [{ path: "big.iso", size: 6_000_000_000, compressedSize: 5_000_000_000, modifiedMs: new Date(2024, 2, 15, 10, 20, 30).getTime(), folder: false, encrypted: false, readable: true }],
       total: 1,
       truncated: false,
     });

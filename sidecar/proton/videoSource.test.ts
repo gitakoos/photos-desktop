@@ -36,6 +36,13 @@ vi.mock("./store.ts", async (importOriginal) => ({
   metaGet: () => ({ mediaType: "video/mp4" }),
 }));
 
+const HUGE = 4_500_000_000;
+vi.mock("./downloadSlots.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./downloadSlots.ts")>()),
+  openVerifiedSeekable: async (_client: unknown, uid: string) =>
+    uid === "movie" ? { size: HUGE, stream: { seek: () => {}, read: async () => ({ value: new Uint8Array(0), done: true }) }, close: () => {}, refused: () => false } : null,
+}));
+
 import { ProtonSession } from "./session.ts";
 import { NOT_STREAMABLE, type VideoSource } from "./videoStream.ts";
 
@@ -47,6 +54,10 @@ function signedIn(node: { mediaType: string }, claimed: number) {
     async getNode() {
       asked.nodes++;
       return node;
+    },
+    async *iterateNodes() {
+      asked.nodes++;
+      yield node;
     },
     async getFileDownloader() {
       asked.downloaders++;
@@ -76,6 +87,23 @@ describe("the video the viewer streams", () => {
     const v = (await videos.get("kept-small")) as VideoSource;
     expect(v.size).toBe(4);
     expect(asked.nodes).toBe(0);
+  });
+
+  it("plays one too large to hold from Drive in checked ranges, giving the whole download's slot back", async () => {
+    const { asked, videos } = signedIn({ mediaType: "video/x-matroska" }, HUGE);
+
+    const v = (await videos.get("movie")) as VideoSource;
+
+    expect(v.size).toBe(HUGE);
+    expect(v.heldBytes).toBe(16 * 1024 * 1024);
+    expect(asked.released).toBe(1);
+  });
+
+  it("refuses one too large to hold whose revision cannot be read in ranges", async () => {
+    const { session, videos } = signedIn({ mediaType: "video/mp4" }, HUGE);
+
+    expect(await videos.get("unranged")).toBe(NOT_STREAMABLE);
+    expect(session.videoNotStreamable("unranged")).toBe(true);
   });
 
   it("refuses one that is not a video, or whose size Proton does not give, giving its slot back", async () => {

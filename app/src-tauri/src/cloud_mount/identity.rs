@@ -42,7 +42,7 @@ use windows::Win32::Storage::CloudFilters::{
     CfConvertToPlaceholder, CfDehydratePlaceholder, CfGetPlaceholderInfo, CfSetInSyncState, CfUpdatePlaceholder,
     CF_CONVERT_FLAG_DEHYDRATE, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA,
     CF_IN_SYNC_STATE_IN_SYNC, CF_PLACEHOLDER_INFO_STANDARD, CF_PLACEHOLDER_STANDARD_INFO, CF_SET_IN_SYNC_FLAG_NONE,
-    CF_UPDATE_FLAG_MARK_IN_SYNC,
+    CF_UPDATE_FLAG_CLEAR_IN_SYNC, CF_UPDATE_FLAG_MARK_IN_SYNC,
 };
 use windows::Win32::Storage::FileSystem::FILE_BASIC_INFO;
 
@@ -127,6 +127,11 @@ fn filling() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
 
 fn fill_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
+}
+
+/// Whether a download is filling the placeholder at `path` right now.
+pub(super) fn is_filling(path: &Path) -> bool {
+    filling().lock().unwrap_or_else(|p| p.into_inner()).contains(&fill_key(path))
 }
 
 /// A download into one placeholder, from its first byte to its last.
@@ -346,6 +351,78 @@ fn free_if(path: &Path, uid: &str, same: impl FnOnce(&std::fs::File) -> std::io:
     } else {
         Freed::NotFreed
     }
+}
+
+/// What became of a file holding an edit of a photo, once the edit went up as another photo.
+#[derive(Debug, PartialEq)]
+pub(super) enum Adopted {
+    /// It is the new photo's copy, in sync: it holds the bytes that went up.
+    InSync,
+    /// It is the new photo's, but holds other bytes than went up: changed again since.
+    Changed,
+    /// Left as it was: being downloaded, in use, or another photo's.
+    No,
+}
+
+/// A placeholder of `old` takes `new` as identity, an ordinary file becomes one; in sync only while its SHA-1 is still `sha1`.
+pub(super) fn adopt_as(path: &Path, old: &str, new: &str, sha1: &[u8; 20]) -> Adopted {
+    if is_filling(path) {
+        return Adopted::No;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(OPEN_NO_RECALL)
+        .open(path)
+    else {
+        return Adopted::No;
+    };
+    let placeholder = info_of(&file);
+    match &placeholder {
+        Some(info) if info.is(new) && info.in_sync => return Adopted::InSync,
+        Some(info) if info.is(new) => return Adopted::Changed,
+        Some(info) if !info.is(old) => return Adopted::No,
+        _ => {}
+    }
+    let same = match sha1_of(&file) {
+        Ok(local) => &local == sha1,
+        Err(_) => return Adopted::No,
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let blob = new.as_bytes();
+    let identity = Some(blob.as_ptr() as *const core::ffi::c_void);
+    let done = match (placeholder.is_some(), same) {
+        (true, true) => unsafe {
+            CfUpdatePlaceholder(handle, None, identity, blob.len() as u32, None, CF_UPDATE_FLAG_MARK_IN_SYNC, None, None)
+        }
+        .is_ok(),
+        (true, false) => unsafe {
+            CfUpdatePlaceholder(handle, None, identity, blob.len() as u32, None, CF_UPDATE_FLAG_CLEAR_IN_SYNC, None, None)
+        }
+        .is_ok(),
+        (false, true) => unsafe {
+            CfConvertToPlaceholder(handle, identity, blob.len() as u32, CF_CONVERT_FLAG_MARK_IN_SYNC, None, None)
+        }
+        .is_ok(),
+        (false, false) => true,
+    };
+    match (done, same) {
+        (false, _) => Adopted::No,
+        (true, true) => Adopted::InSync,
+        (true, false) => Adopted::Changed,
+    }
+}
+
+/// Read without downloading anything; None for an ordinary file.
+pub(super) fn photo_of(path: &Path) -> Option<String> {
+    read(path).and_then(|info| String::from_utf8(info.identity).ok()).filter(|uid| !uid.is_empty())
+}
+
+/// The SHA-1 of the file at `path`, read through a handle that downloads nothing.
+pub(super) fn sha1_of_path(path: &Path) -> Option<[u8; 20]> {
+    let file = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).custom_flags(OPEN_NO_RECALL).open(path).ok()?;
+    sha1_of(&file).ok()
 }
 
 /// The SHA-1 of what a reader holds, to its end, by the system's own implementation.

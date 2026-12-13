@@ -2146,6 +2146,7 @@ export function MyFiles({
         <Lightbox
           myFile={{
             items: media,
+            siblings: view?.items,
             index: viewerIndex(media, preview),
             thumbs,
             missing,

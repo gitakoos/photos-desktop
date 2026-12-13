@@ -159,6 +159,16 @@ function fake(
 const run = (deps: any, entry: any) => compressOne(deps, entry, () => {}, new AbortController().signal, () => {});
 
 describe("Compress on Drive", () => {
+  it("marks the lighter copy as replacing the original, not as replacing what the original replaced", async () => {
+    const { deps, seen, nodes } = fake({});
+    nodes.get(OLD).activeRevision.value.claimedAdditionalMetadata = { Location: { Latitude: 1, Longitude: 2 }, PhotosForProton: { Replaces: "older" } };
+    const entry: any = { uid: OLD, stage: "queued" };
+
+    expect(await run(deps, entry)).toBe("compressed");
+
+    expect(seen.meta.additionalMetadata.PhotosForProton).toEqual({ Replaces: "old" });
+  });
+
   it("replaces a photo with a lighter copy that keeps its date, place and albums, the original trashed last", async () => {
     const { deps, calls, seen } = fake({ tags: [0], albums: ["vol~a"] });
     const entry: any = { uid: OLD, stage: "queued" };
@@ -167,6 +177,7 @@ describe("Compress on Drive", () => {
     expect(seen.name).toBe("IMG_9.jpg");
     expect(seen.meta.captureTime.getTime()).toBe(TAKEN);
     expect(seen.meta.additionalMetadata.Location).toEqual({ Latitude: 1, Longitude: 2 });
+    expect(seen.meta.additionalMetadata.PhotosForProton).toEqual({ Replaces: "old" });
     expect(seen.size).toBeLessThan(heavy.length * 0.9);
     expect(entry.saved).toBe(heavy.length - seen.size);
     expect(calls).toEqual(["upload", "tags:0", "album:vol~a", `carry:${OLD}>${NEW}`, `trash:${OLD}`]);

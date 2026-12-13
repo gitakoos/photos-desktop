@@ -21,6 +21,8 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { copyQuery, needsCopy, sameCopy, type CopyTracks } from "../lib/videoTracks";
+import { localTracksSource, stageTracks, useTrackCopy } from "../lib/videoTrackSources";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { forgetThumbnail, useFolderMedia } from "../hooks/useFolderMedia";
 import { useUploads } from "../hooks/useUploads";
@@ -161,7 +163,12 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
   // without waiting for the host; the real media type settles it once it lands.
   const isVideo = info ? info.mime.startsWith("video/") : looksLikeVideo(current);
   const playNow = play.path === current ? play : { path: current, ...NATIVE };
-  const converting = isWindows && isVideo && isConverted(playNow.step);
+  // A chosen sound track or drawn-in subtitle plays from a copy, on Linux too.
+  const trackCopy = useTrackCopy(current);
+  const copiesTracks = needsCopy(trackCopy.tracks);
+  const converting = (isWindows || copiesTracks) && isVideo && isConverted(playNow.step);
+  const [resumeAt, setResumeAt] = useState<{ path: string; at: number } | null>(null);
+  const tracksSource = useMemo(() => (isVideo ? localTracksSource(current, name) : null), [isVideo, current, name]);
 
   // A type the webview says it cannot play goes to the copy as soon as the host names it; the
   // details of the file stepped away from are not this one's.
@@ -190,8 +197,30 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
   }, [current, converting, copy?.path]);
 
   /** The next step down the ladder for the video on screen; the message once none is left. */
+  function afterTracks(copied: boolean, atS: number) {
+    if (copied || (isWindows && !nativeMayPlay(mime, canPlayType))) {
+      setPlay({ path: current, step: playNow.step === "encoded" ? "encoded" : "converted", startS: atS, playedS: null });
+    } else {
+      setPlay({ path: current, ...NATIVE });
+      setResumeAt({ path: current, at: atS });
+    }
+  }
+
+  function playTracks(next: CopyTracks, atS: number) {
+    const was = trackCopy.tracks;
+    if (sameCopy(was, next)) return;
+    trackCopy.set(next);
+    afterTracks(needsCopy(next), atS);
+  }
+
   function playDown(atS = 0) {
-    const next = afterTrouble(playNow, atS, isWindows);
+    const next = afterTrouble(playNow, atS, isWindows || copiesTracks);
+    if (next.step === "failed" && copiesTracks) {
+      trackCopy.fail();
+      setError(t("viewer.trackFailed"));
+      afterTracks(false, playNow.startS + (Number.isFinite(atS) && atS > 0 ? atS : 0));
+      return;
+    }
     setPlay({ path: current, ...next });
     if (next.step === "failed") {
       setVideoUrl(null);
@@ -423,11 +452,13 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
             ? null
             : converting
               ? copy?.path === current
-                ? convertedUrl(copy.url, playNow.step, playNow.startS, playsHevc(canPlayType))
+                ? convertedUrl(copy.url, playNow.step, playNow.startS, playsHevc(canPlayType), copyQuery(trackCopy.tracks))
                 : null
               : playNow.step === "failed"
                 ? null
                 : videoUrl,
+          startAt: !converting && resumeAt?.path === current ? resumeAt.at : undefined,
+          tracks: editingVideo ? undefined : stageTracks(tracksSource, trackCopy.failures, playTracks),
           timeline:
             converting && copy?.path === current
               ? {
@@ -528,8 +559,11 @@ export function LocalViewer({ path, delivery = 0, onClose, onSignIn, onRetarget 
       ownsWindow
       onRename={info?.canRename === false ? undefined : rename}
       onVideoError={(at) => playDown(at)}
-      onVideoNoPicture={isWindows ? () => playDown() : undefined}
-      onVideoPlaying={() => setPlay((p) => (p.path === current ? afterPlaying(p) : p))}
+      onVideoNoPicture={isWindows || copiesTracks ? () => playDown() : undefined}
+      onVideoPlaying={() => {
+        setPlay((p) => (p.path === current ? afterPlaying(p) : p));
+        setResumeAt(null);
+      }}
       fileSize={info?.size ?? null}
       toolbar={
         // The reason this is unavailable is the whole point of the label, and the

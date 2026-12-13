@@ -143,6 +143,68 @@ describe("one run, one reading", () => {
   });
 });
 
+/** A detector region by its four corners, as the pipeline measured it. */
+const at = (corners: [number, number][]): Quad => corners.map(([x, y]) => ({ x, y })) as Quad;
+
+describe("a strip two readings of one line share", () => {
+  it("keeps the end of a word the next reading also picked up once", () => {
+    const cleaned = cleanTextBlocks([
+      block("Market street", 0.995, at([[73, 736.6], [631.5, 739.1], [631, 831.1], [72.6, 828.6]])),
+      block("t 1", 0.992, at([[586.9, 748.9], [670.1, 748.9], [670.1, 813.2], [586.9, 813.2]])),
+    ]);
+    expect(cleaned.map((b) => b.text)).toEqual(["Market street 1"]);
+  });
+
+  it("keeps the start of a word the reading before also picked up once", () => {
+    const receipt = cleanTextBlocks([
+      block("PFPTEST r", 0.91, at([[68.2, 125.2], [642.9, 129.7], [641.9, 254.5], [67.2, 250]])),
+      block("receipt 1296", 0.997, at([[566.2, 123.5], [1229, 119.4], [1229.9, 266.7], [567.1, 270.7]])),
+    ]);
+    expect(receipt.map((b) => b.text)).toEqual(["PFPTEST receipt 1296"]);
+    const number = cleanTextBlocks([
+      block("receipt 2", 0.985, at([[590.4, 130.2], [1007.5, 136.4], [1005.6, 264], [588.5, 257.8]])),
+      block("2295", 1, at([[936.3, 137.8], [1217.1, 131.2], [1219.9, 248.6], [939.1, 255.2]])),
+    ]);
+    expect(number.map((b) => b.text)).toEqual(["receipt 2295"]);
+    const thanks = cleanTextBlocks([
+      block("thank y", 0.976, at([[69.9, 985.3], [354.4, 989.3], [353, 1089.1], [68.5, 1085.1]])),
+      block("you A17", 0.98, at([[295.1, 988.5], [656.8, 980.8], [659.1, 1085.9], [297.4, 1093.6]])),
+    ]);
+    expect(thanks.map((b) => b.text)).toEqual(["thank you A17"]);
+  });
+
+  it("puts back the space a reading swallowed before the shared start of the next word", () => {
+    const cleaned = cleanTextBlocks([
+      block("total5", 0.932, at([[69, 438.1], [356, 438.1], [356, 546.7], [69, 546.7]])),
+      block("57.33", 1, at([[294.6, 433.9], [615.4, 433.9], [615.4, 546.1], [294.6, 546.1]])),
+      block("EUR", 1, at([[585.1, 433.3], [861.9, 433.3], [861.9, 545.7], [585.1, 545.7]])),
+    ]);
+    expect(cleaned.map((b) => b.text)).toEqual(["total 57.33", "EUR"]);
+  });
+
+  it("joins words of one line whose regions overlap with a space when they share no characters", () => {
+    const cleaned = cleanTextBlocks([
+      block("total", 1, at([[70, 438.2], [356, 438.2], [356, 546.7], [70, 546.7]])),
+      block("3.07", 0.977, at([[295.9, 437.7], [541.8, 434.5], [543.2, 542.8], [297.3, 545.9]])),
+    ]);
+    expect(cleaned.map((b) => b.text)).toEqual(["total 3.07"]);
+    expect(cleaned[0].confidence).toBeCloseTo(0.9898, 3);
+  });
+
+  it("keeps two columns with a gap between them apart", () => {
+    const cleaned = cleanTextBlocks([
+      block("Market street", 0.997, at([[73.3, 736.8], [621.3, 739.6], [620.8, 830.8], [72.8, 828]])),
+      block("17", 1, at([[623.5, 741.7], [730.5, 741.7], [730.5, 821.5], [623.5, 821.5]])),
+    ]);
+    expect(cleaned.map((b) => b.text)).toEqual(["Market street", "17"]);
+  });
+
+  it("does not read a letter that only matches in another case as shared", () => {
+    const joined = fusedRuns([block("Frozen", 0.9, uprightQuad(100, 100, 400, 160)), block("No More", 0.8, uprightQuad(260, 100, 520, 160))]);
+    expect(joined[0].text).toBe("Frozen No More");
+  });
+});
+
 describe("what counts as text", () => {
   it("drops the empty, the unsure and marks with no letter or digit", () => {
     expect(looksReadable("", 0.99)).toBe(false);

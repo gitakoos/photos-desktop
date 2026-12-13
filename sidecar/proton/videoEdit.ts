@@ -38,7 +38,7 @@ import { Readable } from "node:stream";
 
 import sharp from "sharp";
 
-import { cameraOf, locationOf } from "./editor.ts";
+import { cameraOf, locationOf, markedFor } from "./editor.ts";
 import { activeRevisionOf, nodeName, toMillis } from "./nodes.ts";
 import { mediaAttributes, photoTagsFor, thumbnailPair } from "./upload.ts";
 
@@ -365,7 +365,7 @@ async function sendEdit(uploader: any, edit: EditUpload): Promise<{ nodeUid: str
 export async function saveEditedMedia(
   photos: any,
   input: SaveEditInput,
-  carry: { asOriginal?: boolean; tags?: number[] } = {},
+  carry: { asOriginal?: boolean; tags?: number[]; replaces?: string } = {},
 ): Promise<{ uid: string; size: number }> {
   const edit = await editUpload(input, new Date());
   const name = carry.asOriginal ? sameStemName(input.name || "video", edit.ext) : edit.name;
@@ -379,7 +379,7 @@ export async function saveEditedMedia(
       modificationTime: new Date(),
       captureTime: new Date(input.captureTime && input.captureTime > 0 ? input.captureTime : Date.now()),
       tags,
-      additionalMetadata: edit.attributes,
+      additionalMetadata: markedFor(edit.attributes, carry.replaces),
     },
     new AbortController().signal,
   );

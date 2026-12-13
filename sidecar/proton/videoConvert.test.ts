@@ -27,9 +27,11 @@ import { createServer, get, type Server } from "node:http";
 import {
   askFromQuery,
   choosePlan,
+  containerLengthS,
   convertArgs,
   feedStart,
   offsetFor,
+  lastTimeFrom,
   packetBytes,
   pipeOrder,
   probedFrom,
@@ -91,11 +93,22 @@ const ECHO = "process.stdin.pipe(process.stdout)";
 
 describe("what a converted video's address asks for", () => {
   it("starts at the beginning, copying what the webview plays, when nothing is said", () => {
-    expect(askFromQuery(new URLSearchParams(""))).toEqual({ startS: 0, hevcPlays: false, encode: false });
+    expect(askFromQuery(new URLSearchParams(""))).toEqual({ startS: 0, hevcPlays: false, encode: false, audio: 0, burn: null });
   });
 
   it("reads the start, HEVC playback and a forced encode", () => {
-    expect(askFromQuery(new URLSearchParams("ss=12.5&hevc=1&enc=1"))).toEqual({ startS: 12.5, hevcPlays: true, encode: true });
+    expect(askFromQuery(new URLSearchParams("ss=12.5&hevc=1&enc=1"))).toEqual({ startS: 12.5, hevcPlays: true, encode: true, audio: 0, burn: null });
+  });
+
+  it("reads the sound track and the picture subtitle to draw in", () => {
+    expect(askFromQuery(new URLSearchParams("ss=3&a=2&sub=0"))).toMatchObject({ audio: 2, burn: 0 });
+  });
+
+  it("refuses a track that is no number or past the highest one", () => {
+    expect(askFromQuery(new URLSearchParams("a=64"))).toBeNull();
+    expect(askFromQuery(new URLSearchParams("a=-1"))).toBeNull();
+    expect(askFromQuery(new URLSearchParams("sub=x"))).toBeNull();
+    expect(askFromQuery(new URLSearchParams("sub="))).toBeNull();
   });
 
   it("refuses a start that is negative, not a number, or past two days", () => {
@@ -136,6 +149,20 @@ describe("how a video is converted", () => {
   it("encodes a video ffprobe could not read", () => {
     expect(choosePlan(null, true, false)).toEqual({ video: "x264", audio: "aac" });
   });
+
+  it("copies or encodes the sound by the track chosen", () => {
+    const two = { video: "h264", audio: "aac", audios: ["aac", "dts"] };
+    expect(choosePlan(two, false, false, 1)).toEqual({ video: "copy", audio: "aac" });
+    expect(choosePlan(two, false, false, 0)).toEqual({ video: "copy", audio: "copy-aac" });
+  });
+
+  it("leaves the sound out when the chosen track is not there", () => {
+    expect(choosePlan({ video: "h264", audio: "aac", audios: ["aac"] }, false, false, 3)).toEqual({ video: "copy", audio: "none" });
+  });
+
+  it("encodes the picture a subtitle is drawn onto", () => {
+    expect(choosePlan({ video: "h264", audio: "aac" }, true, false, 0, true)).toEqual({ video: "x264", audio: "copy-aac" });
+  });
 });
 
 describe("what ffprobe read off a video", () => {
@@ -151,13 +178,31 @@ describe("what ffprobe read off a video", () => {
   });
 
   it("says null for a stream the video does not have, and for output that is not JSON", () => {
-    expect(probedFrom(JSON.stringify({ streams: [{ codec_type: "audio", codec_name: "aac" }] }))).toEqual({ video: null, audio: "aac", format: null, startS: null });
+    expect(probedFrom(JSON.stringify({ streams: [{ codec_type: "audio", codec_name: "aac" }] }))).toEqual({ video: null, audio: "aac", format: null, startS: null, audios: ["aac"], durationS: null });
     expect(probedFrom("not json")).toBeNull();
   });
 
   it("reads the container and the time of its first packet", () => {
     const json = JSON.stringify({ streams: [], format: { format_name: "mpegts", start_time: "1.400000" } });
-    expect(probedFrom(json)).toEqual({ video: null, audio: null, format: "mpegts", startS: 1.4 });
+    expect(probedFrom(json)).toEqual({ video: null, audio: null, format: "mpegts", startS: 1.4, audios: [], durationS: null });
+  });
+
+  it("reads the length the container's header gives", () => {
+    const json = JSON.stringify({ streams: [], format: { format_name: "avi", duration: "2453.984000" } });
+    expect(probedFrom(json)?.durationS).toBe(2453.984);
+    expect(probedFrom(JSON.stringify({ format: { duration: "N/A" } }))?.durationS).toBeNull();
+  });
+
+  it("lists every sound track's codec in file order", () => {
+    const json = JSON.stringify({
+      streams: [
+        { codec_type: "video", codec_name: "h264" },
+        { codec_type: "audio", codec_name: "aac" },
+        { codec_type: "subtitle", codec_name: "subrip" },
+        { codec_type: "audio", codec_name: "dts" },
+      ],
+    });
+    expect(probedFrom(json)?.audios).toEqual(["aac", "dts"]);
   });
 });
 
@@ -184,6 +229,19 @@ describe("ffmpeg's arguments for a converted video", () => {
 
   it("copies AAC without the transport stream's headers, which an MP4 cannot hold", () => {
     expect(convertArgs({ video: "copy", audio: "copy-aac" }, 0).join(" ")).toContain("-c:a copy -bsf:a aac_adtstoasc");
+  });
+
+  it("maps the sound track chosen", () => {
+    expect(convertArgs({ video: "copy", audio: "aac" }, 0, 2).join(" ")).toContain("-map 0:v:0 -map 0:a:2?");
+  });
+
+  it("draws a picture subtitle onto the encoded picture, scaled after it", () => {
+    const args = convertArgs({ video: "x264", audio: "aac" }, 0, 1, 3).join(" ");
+    expect(args).toContain(
+      "-filter_complex [0:v:0][0:s:3]overlay=eof_action=pass,scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2[v] -map [v] -map 0:a:1?",
+    );
+    expect(args).toContain("-c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac");
+    expect(args).not.toContain("-vf");
   });
 
   it("maps no sound for a video that has none", () => {
@@ -249,7 +307,7 @@ describe("reading a video's codecs from memory", () => {
 
     const probed = await probeSource("ffprobe", videoFromBytes(Buffer.alloc(1000, 1), "video/x-ms-wmv"), new AbortController().signal, tool(script));
 
-    expect(probed).toEqual({ video: "wmv2", audio: "wmav2", format: null, startS: null });
+    expect(probed).toEqual({ video: "wmv2", audio: "wmav2", format: null, startS: null, audios: ["wmav2"], durationS: null });
   });
 
   it("says nothing when ffprobe fails", async () => {
@@ -442,6 +500,28 @@ describe("a Drive video read in ranges", () => {
     expect(drive.seeks).toEqual([0]);
   });
 
+  it("reads a file that names its blocks over more streams, giving the same bytes", async () => {
+    const drive = seekable(VIDEO);
+    const more: number[] = [];
+    const another = () => {
+      const extra = seekable(VIDEO);
+      more.push(1);
+      return extra.opened.stream;
+    };
+    const blockSizes = [2 * 1024 * 1024, VIDEO.length - 2 * 1024 * 1024];
+    const source = rangedSource({ ...drive.opened, blockSizes, another }, "video/mp4");
+
+    expect((await collect(source.read(1_000_000, VIDEO.length - 1, gone))).equals(VIDEO.subarray(1_000_000))).toBe(true);
+    expect(more.length).toBeGreaterThan(0);
+  });
+
+  it("holds sixteen pieces at most, however large the video", () => {
+    const drive = seekable(VIDEO);
+
+    expect(rangedSource({ ...drive.opened, size: 4_500_000_000 }, "video/x-matroska").heldBytes).toBe(16 * 1024 * 1024);
+    expect(rangedSource(drive.opened, "video/mp4").heldBytes).toBe(VIDEO.length);
+  });
+
   it("gives its download slot back on close", () => {
     const drive = seekable(VIDEO);
     rangedSource(drive.opened, "video/mp4").close?.();
@@ -512,6 +592,24 @@ describe("starting the feed near a seek", () => {
     return { size, mime: "video/mp2t", durationS, read: whole.read.bind(whole) };
   }
 
+  it("feeds a Matroska file from the cluster its Cues name, after its head", async () => {
+    const el = (id: number[], body: number[]) => [...id, 0x08, (body.length >>> 24) & 0xff, (body.length >>> 16) & 0xff, (body.length >>> 8) & 0xff, body.length & 0xff, ...body];
+    const u32 = (n: number) => [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+    const cluster = el([0x1f, 0x43, 0xb6, 0x75], new Array(500).fill(0));
+    const cue = (ms: number, at: number) => el([0xbb], [...el([0xb3], u32(ms)), ...el([0xb7], el([0xf1], u32(at)))]);
+    const cuesLength = 4 + 5 + 2 * cue(0, 0).length;
+    const cues = el([0x1c, 0x53, 0xbb, 0x6b], [...cue(0, cuesLength), ...cue(30_000, cuesLength + cluster.length)]);
+    const header = el([0x1a, 0x45, 0xdf, 0xa3], []);
+    const bytes = Buffer.from([...header, ...el([0x18, 0x53, 0x80, 0x67], [...cues, ...cluster, ...cluster])]);
+    const whole = videoFromBytes(bytes, "video/x-matroska");
+    const source = { size: bytes.length, mime: "video/x-matroska", durationS: 60, read: whole.read.bind(whole) };
+    const segmentAt = header.length + 9;
+
+    const fed = await feedStart("ffprobe", source, { video: "hevc", audio: "eac3", format: "matroska,webm", startS: 0 }, 42, gone);
+
+    expect(fed).toEqual({ from: segmentAt + cuesLength + cluster.length, cutS: 12, head: segmentAt + cuesLength });
+  });
+
   it("feeds a transport stream from the offset whose time falls just before the place asked for", async () => {
     const size = 188 * 10_000;
     const source = stream(size, 100);
@@ -552,5 +650,72 @@ describe("starting the feed near a seek", () => {
     expect(await feedStart("ffprobe", source, { ...ts, startS: null }, 60, gone, tool(wrapped))).toEqual({ from: 0, cutS: 60 });
     expect(await feedStart("ffprobe", source, ts, 0, gone, tool(wrapped))).toEqual({ from: 0, cutS: 0 });
     expect(await feedStart("ffprobe", source, ts, 60, gone, tool("process.exit(1)"))).toEqual({ from: 0, cutS: 60 });
+  });
+});
+
+describe("where the last packet ends", () => {
+  it("is the latest packet time plus its length, whatever order the packets come in", () => {
+    const json = JSON.stringify({ packets: [{ pts_time: "2452.9", duration_time: "0.04" }, { pts_time: "2453.5", duration_time: "0.021" }, { pts_time: "2453.0", duration_time: "0.04" }] });
+    expect(lastTimeFrom(json)).toBeCloseTo(2453.521, 6);
+  });
+
+  it("is null when no packet has a time", () => {
+    expect(lastTimeFrom(JSON.stringify({ packets: [{ pts_time: "N/A" }] }))).toBeNull();
+    expect(lastTimeFrom(JSON.stringify({ packets: [] }))).toBeNull();
+    expect(lastTimeFrom("not json")).toBeNull();
+  });
+});
+
+describe("how long a video with no length in Drive plays, read from its container", () => {
+  const gone = new AbortController().signal;
+  const never = tool("process.exit(1)");
+
+  function mvhd(scale: number, units: number): Buffer {
+    const body = Buffer.alloc(100);
+    body.writeUInt32BE(scale, 12);
+    body.writeUInt32BE(units, 16);
+    return box("mvhd", body);
+  }
+
+  it("reads an MP4's movie header behind its pictures without ffprobe", async () => {
+    const file = Buffer.concat([box("ftyp", Buffer.from("isom")), box("mdat", Buffer.alloc(5000)), box("moov", mvhd(1000, 2_453_984))]);
+
+    expect(await containerLengthS("ffprobe", videoFromBytes(file, "video/mp4"), gone, undefined, never)).toBe(2453.984);
+  });
+
+  it("reads a Matroska file's Info duration without ffprobe", async () => {
+    const el = (id: number[], body: number[]) => [...id, 0x08, (body.length >>> 24) & 0xff, (body.length >>> 16) & 0xff, (body.length >>> 8) & 0xff, body.length & 0xff, ...body];
+    const duration = Buffer.alloc(8);
+    duration.writeDoubleBE(2_453_984);
+    const info = el([0x15, 0x49, 0xa9, 0x66], [...el([0x2a, 0xd7, 0xb1], [0x00, 0x0f, 0x42, 0x40]), ...el([0x44, 0x89], [...duration])]);
+    const file = Buffer.from([...el([0x1a, 0x45, 0xdf, 0xa3], []), ...el([0x18, 0x53, 0x80, 0x67], [...info, ...el([0x1f, 0x43, 0xb6, 0x75], new Array(100).fill(0))])]);
+
+    expect(await containerLengthS("ffprobe", videoFromBytes(file, "video/x-matroska"), gone, undefined, never)).toBe(2453.984);
+  });
+
+  it("takes a transport stream's length from the times of the packets at its end", async () => {
+    const size = 188 * 20_000;
+    const bytes = Buffer.alloc(size);
+    for (let i = 0; i < size; i += 188) bytes[i] = 0x47;
+    // The tail ffprobe is fed is the last 2 MiB; its last packet ends 1801.4 s on the stream's clock.
+    const script = `let n=0;process.stdin.on("data",c=>n+=c.length);process.stdin.on("end",()=>process.stdout.write(JSON.stringify(n===${2 * 1024 * 1024}?{packets:[{pts_time:"1801.0",duration_time:"0.4"},{pts_time:"1790.0"}]}:{})))`;
+    const probed = { video: "h264", audio: "aac", format: "mpegts", startS: 1.4, durationS: 77 };
+
+    expect(await containerLengthS("ffprobe", videoFromBytes(bytes, "video/mp2t"), gone, probed, tool(script))).toBeCloseTo(1800, 6);
+  });
+
+  it("takes the length ffprobe reads from the head of any other container", async () => {
+    const answer = JSON.stringify({ streams: [{ codec_type: "video", codec_name: "mpeg4" }], format: { format_name: "avi", duration: "1200.5" } });
+    const script = `process.stdin.resume();process.stdin.on("end",()=>process.stdout.write(${JSON.stringify(answer)}))`;
+
+    expect(await containerLengthS("ffprobe", videoFromBytes(Buffer.alloc(4000, 1), "video/x-msvideo"), gone, undefined, tool(script))).toBe(1200.5);
+  });
+
+  it("is null when nothing in the file says how long it plays", async () => {
+    const tsWithoutStart = { video: "h264", audio: "aac", format: "mpegts", startS: null };
+
+    expect(await containerLengthS("ffprobe", videoFromBytes(Buffer.alloc(4000, 1), "video/x-msvideo"), gone, undefined, never)).toBeNull();
+    expect(await containerLengthS("ffprobe", videoFromBytes(Buffer.alloc(4000, 1), "video/mp2t"), gone, tsWithoutStart, never)).toBeNull();
+    expect(await containerLengthS("ffprobe", videoFromBytes(Buffer.alloc(0), "video/mp4"), gone, undefined, never)).toBeNull();
   });
 });

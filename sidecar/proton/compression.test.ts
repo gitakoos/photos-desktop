@@ -199,6 +199,18 @@ describe("a video's plan", () => {
     expect(planVideo(probe({ size: 0 }), on, all)).toEqual({ skipped: "unreadable" });
   });
 
+  it("goes up as it is when it carries a second sound track, which a copy would drop", () => {
+    expect(planVideo(probe({ audioTracks: 2 }), on, all)).toEqual({ skipped: "tracks" });
+  });
+
+  it("goes up as it is when it carries a subtitle track, which a copy would drop", () => {
+    expect(planVideo(probe({ audioTracks: 1, subtitleTracks: 1 }), on, all)).toEqual({ skipped: "tracks" });
+  });
+
+  it("is compressed with one sound track and no subtitles", () => {
+    expect(planVideo(probe({ audioTracks: 1, subtitleTracks: 0 }), { ...on, codec: "avc" }, all)).toMatchObject({ codec: "avc" });
+  });
+
   it("takes the codec asked for when this PC has its encoder, else the next one down", () => {
     const none = { ...all, hevc: false, av1: false };
     expect(resolveCodec("auto", "avc", all)).toBe("hevc");

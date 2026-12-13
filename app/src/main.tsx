@@ -68,7 +68,7 @@ if (isTrayPopup || isViewer) {
       const raw = await invoke<string | null>("store_get", { name: "settings" });
       if (raw) {
         const s = JSON.parse(raw);
-        applyTheme((s.theme as ThemeMode) ?? "dark", s.palette, s.amoled === true);
+        applyTheme((s.theme as ThemeMode) ?? "dark", s.palette, s.amoled === true, false);
       }
     } catch {
       /* keep the default dark theme */

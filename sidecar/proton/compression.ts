@@ -116,6 +116,7 @@ export type SkipReason =
   | "too-short"
   | "efficient"
   | "codec"
+  | "tracks"
   | "failed";
 
 /** Why a video's copy was dropped after the plan: no room, a wrong copy, no gain, or a stop. */
@@ -308,6 +309,9 @@ export type VideoProbe = {
   bitDepth: number;
   /** Dolby Vision with no base picture other players show right: no copy here has its colours. */
   dolbyVisionOnly: boolean;
+  /** How many sound and subtitle tracks it carries; a copy keeps only the first sound track. */
+  audioTracks?: number;
+  subtitleTracks?: number;
   size: number;
 };
 
@@ -401,6 +405,7 @@ export function planVideo(probe: VideoProbe, settings: CompressionSettings, enco
   if (probe.width <= 0 || probe.height <= 0 || probe.size <= 0 || probe.durationMs <= 0) return { skipped: "unreadable" };
   if (probe.durationMs < MIN_DURATION_MS) return { skipped: "too-short" };
   if (probe.dolbyVisionOnly) return { skipped: "hdr" };
+  if ((probe.audioTracks ?? 0) > 1 || (probe.subtitleTracks ?? 0) > 0) return { skipped: "tracks" };
   const codec = resolveCodec(settings.codec, probe.codec, encoders);
   if (!codec) return { skipped: "codec" };
   const hdr: HdrHandling = !probe.hdr ? "none" : keepsHdr(codec, encoders) ? "keep" : "tone-map";

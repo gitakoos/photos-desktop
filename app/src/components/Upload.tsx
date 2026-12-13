@@ -20,7 +20,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -44,6 +44,7 @@ import { myFilesApi } from "../lib/myFilesApi";
 import type { MyFilesUploadInto, MyFilesUploadStatus } from "../lib/myFiles";
 import { computersApi, type SyncedFolder } from "../lib/computers";
 import { myFilesPlace, rowShown, UPLOAD_FILTERS, uploadRows, uploadTotals, type UploadFilter, type UploadRow } from "../lib/uploadRows";
+import { countUploading, NO_SPEED, queuesFraction, sampleSpeed, speedOf, type SpeedRow } from "../lib/uploadProgress";
 import { UPLOAD_EXTENSIONS } from "../lib/fileTypes";
 import "../styles/Upload.css";
 
@@ -153,8 +154,35 @@ function useSyncUploads(): SyncedFolder[] {
   return folders;
 }
 
+const SPEED_READ_MS = 500;
+
+const speedRowOf = (row: UploadRow): SpeedRow => ({
+  id: `${row.key[0]}|${JSON.stringify(row.destination)}|${row.name}`,
+  status: row.status,
+  size: row.size,
+  sent: row.compressing === undefined ? row.sent : undefined,
+});
+
+/** Bytes a second the shown files go up at, read twice a second; null while nothing is sending. */
+function useUploadSpeed(rows: readonly UploadRow[], resetKey: string): number | null {
+  const latest = useRef(rows);
+  latest.current = rows;
+  const [speed, setSpeed] = useState<number | null>(null);
+  useEffect(() => {
+    let state = NO_SPEED;
+    const read = () => {
+      state = sampleSpeed(state, latest.current.map(speedRowOf), Date.now());
+      setSpeed(speedOf(state));
+    };
+    read();
+    const id = window.setInterval(read, SPEED_READ_MS);
+    return () => window.clearInterval(id);
+  }, [resetKey]);
+  return speed;
+}
+
 /** Which of the queue's rows are shown: all of them, or one kind picked from the summary. */
-type Show = "all" | "done" | "skipped" | "failed" | "waiting";
+type Show = "all" | "done" | "uploading" | "skipped" | "failed" | "waiting";
 
 /** What is moving first, then what needs a look, then what waits, then what is finished. */
 const RANK: Record<UploadItem["status"], number> = {
@@ -167,7 +195,7 @@ const RANK: Record<UploadItem["status"], number> = {
 
 function itemShown(it: Pick<UploadItem, "status">, show: Show): boolean {
   if (show === "all") return true;
-  if (show === "waiting") return it.status === "pending" || it.status === "uploading";
+  if (show === "waiting") return it.status === "pending";
   return it.status === show;
 }
 
@@ -349,14 +377,25 @@ export function Upload({
     !myFiles?.running &&
     (myFiles?.items.some((it) => (it.status === "failed" || it.status === "pending") && it.folderUid) ?? false);
   const settled = totals.done + totals.skipped + totals.failed;
-  const waiting = Math.max(0, totals.total - settled);
+  const queued = [...(sourceShown !== "myfiles" ? status.items : []), ...(sourceShown !== "photos" ? (myFiles?.items ?? []) : [])];
+  const uploading = Math.min(countUploading(queued), Math.max(0, totals.total - settled));
+  const waiting = Math.max(0, totals.total - settled - uploading);
   // Before anything is queued the bar belongs to the import, even over the totals of an
   // upload that finished earlier: its bytes while a zip downloads or unpacks, and a moving
   // bar, with no percentage, through the steps that have no count.
   const importOnly = sourceShown !== "myfiles" && importOwnsBar(importing, running) && !myFilesRunning;
   const importShare = importOnly ? importFraction(importing) : null;
   const importUncounted = importOnly && importShare === null;
-  const progress = importShare ?? (totals.total > 0 ? settled / totals.total : 0);
+  const progress =
+    importShare ??
+    queuesFraction([
+      ...(sourceShown !== "myfiles"
+        ? [{ files: status.total, settled: status.done + status.skipped + status.failed, weightTotal: status.weightTotal ?? 0, weightDone: status.weightDone ?? 0, moving: status.items }]
+        : []),
+      ...(sourceShown !== "photos" && myFiles
+        ? [{ files: myFiles.total, settled: myFiles.done + myFiles.failed, weightTotal: myFiles.bytesTotal, weightDone: myFiles.bytesDone, moving: myFiles.items }]
+        : []),
+    ]);
   const moved = sourceShown !== "myfiles" ? status.moveResult : undefined;
   const busy = photosBusy || !!myFiles || syncSending;
   const importErrorKeys: Record<string, string> = {
@@ -376,6 +415,7 @@ export function Upload({
 
   const counts: Record<Exclude<Show, "all">, number> = {
     done: totals.done,
+    uploading,
     waiting,
     skipped: totals.skipped,
     failed: totals.failed,
@@ -384,18 +424,24 @@ export function Upload({
   const showing: Show = show !== "all" && counts[show] === 0 ? "all" : show;
   const chips: [Exclude<Show, "all">, string][] = [
     ["done", tn("upload.doneCount", totals.done)],
+    ["uploading", tn("upload.uploadingCount", uploading)],
     ["waiting", tn("upload.waitingCount", waiting)],
     ["skipped", tn("upload.alreadyThere", totals.skipped)],
     ["failed", tn("upload.failedCount", totals.failed)],
   ];
 
+  const sourceRows = useMemo(
+    () => uploadRows(status.items, myFiles?.items ?? [], syncUploads).filter((it) => rowShown(it, sourceShown)),
+    [status.items, myFiles?.items, syncUploads, sourceShown],
+  );
+  const speed = useUploadSpeed(sourceRows, sourceShown);
   const rows = useMemo(
     () =>
-      uploadRows(status.items, myFiles?.items ?? [], syncUploads)
+      sourceRows
         .map((it, i) => ({ it, i }))
-        .filter(({ it }) => rowShown(it, sourceShown) && itemShown(it, showing))
+        .filter(({ it }) => itemShown(it, showing))
         .sort((a, b) => RANK[a.it.status] - RANK[b.it.status] || a.i - b.i),
-    [status.items, myFiles?.items, syncUploads, sourceShown, showing],
+    [sourceRows, showing],
   );
   const shownRows = (sourceShown !== "myfiles" ? status.items.length : 0) + (sourceShown !== "photos" ? (myFiles?.items.length ?? 0) : 0);
   const allRows =
@@ -568,6 +614,7 @@ export function Upload({
                       })}
                     </span>
                   )}
+                  {anyRunning && speed !== null && speed > 0 && <span className="up-sumsub">{`${formatBytes(speed)}/s`}</span>}
                   {sourceShown !== "myfiles" &&
                     status.albumNotes?.map((n, i) => (
                       <span key={i} className="up-sumsub">

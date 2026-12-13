@@ -27,6 +27,7 @@
 // and alone it is no term.
 
 import { parseDateQuery, type DateQuery } from "./dateQuery";
+import { relativeDateAtEnd, type DatePhrases } from "./relativeDates";
 import { foldText } from "../../../sidecar/proton/searchFold.ts";
 
 export { foldText };
@@ -263,9 +264,14 @@ export function restAfterPill(q: string, readable: string, readableRest: string)
   return dropTrailingWords(q, wordCount(readable) - wordCount(readableRest));
 }
 
-/** The date at the end of `q` outside quotes, its `rest` the query without the date's words. */
-export function dateAtEnd(q: string, lang: string): DateQuery | null {
+/** What a relative date ("yesterday", "2 weeks ago") is read with: the phrases, today, and the week's first day. */
+export type RelativeContext = { phrases: DatePhrases; today: Date; firstDay: number };
+
+/** The date at the end of `q` outside quotes (a relative phrase first, then a month or year), `rest` without its words. */
+export function dateAtEnd(q: string, lang: string, relative?: RelativeContext): DateQuery | null {
   const readable = pillText(q);
-  const date = parseDateQuery(readable, lang);
+  const date =
+    (relative && relativeDateAtEnd(readable, relative.phrases, relative.today, relative.firstDay)) ??
+    parseDateQuery(readable, lang);
   return date ? { ...date, rest: restAfterPill(q, readable, date.rest) } : null;
 }

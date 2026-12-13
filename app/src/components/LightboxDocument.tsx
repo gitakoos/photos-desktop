@@ -439,7 +439,19 @@ export function LightboxDocument({ source }: { source: DocumentSource }) {
       : (lastStage.current ?? { kind: "document", node: null });
   } else {
     if (current.state === "audio" || current.state === "zip" || current.state === "bytes") {
-      node = <DocumentBody kind={kind!} uid={uid} name={entry.name} icon={opening.icon} shown={current} zoom={zoom} onFailed={failed} onNoPreview={() => setLoaded({ uid, state: "none" })} />;
+      node = (
+        <DocumentBody
+          kind={kind!}
+          uid={uid}
+          name={entry.name}
+          icon={opening.icon}
+          shown={current}
+          zoom={zoom}
+          onFailed={failed}
+          onNoPreview={() => setLoaded({ uid, state: "none" })}
+          zipOpens={!version}
+        />
+      );
     } else if (editing && kind !== "markdown") {
       node = (
         <div className="dv-edit">

@@ -289,6 +289,26 @@ impl NameBook {
         name
     }
 
+    /// Wherever `old` still goes by its own name, `new` takes it, so a file saved over a photo keeps its name.
+    fn hand_over(&mut self, old: &str, new: &str) {
+        for names in self.folders.values_mut() {
+            let Some(given) = names.by_uid.remove(old) else { continue };
+            let lower = given.name.to_lowercase();
+            if names.owner.get(&lower).map(String::as_str) != Some(old) {
+                names.by_uid.insert(old.to_string(), given);
+                continue;
+            }
+            names.owner.insert(lower, new.to_string());
+            names.by_uid.insert(new.to_string(), given);
+            self.dirty = true;
+        }
+    }
+
+    /// What the name `uid` goes by in `folder` was made from, if it has one there.
+    fn given_base(&self, folder: &str, uid: &str) -> Option<String> {
+        self.folders.get(folder)?.by_uid.get(uid).map(|g| g.base.clone())
+    }
+
     /// A name the file manager chose for `uid` by renaming it through the drive.
     fn rename(&mut self, folder: &str, uid: &str, name: &str) {
         let (day, seen) = (today(), self.generation);
@@ -572,10 +592,16 @@ impl Index {
     }
 
     /// The name photo `at` goes by in the folder of album `album_uid`, whose names so far
-    /// are `taken`: made from its name on the timeline.
+    /// are `taken`: made from its own name; one an earlier version made from the timeline's name stays.
     fn album_file_name(&self, album_uid: &str, at: usize, taken: &HashMap<String, usize>) -> String {
         let p = &self.photos[at];
-        self.book.lock().unwrap().name(&album_names_of(album_uid), &p.uid, &p.name, |c| taken.contains_key(c))
+        let folder = album_names_of(album_uid);
+        let mut book = self.book.lock().unwrap();
+        let base = match book.given_base(&folder, &p.uid) {
+            Some(given) if given == p.name => p.name.clone(),
+            _ => p.base.clone(),
+        };
+        book.name(&folder, &p.uid, &base, |c| taken.contains_key(c))
     }
 
     /// The trash and the shared folders, from `listExtrasForMount`.
@@ -867,6 +893,49 @@ struct Staged {
     time_ms: i64,
 }
 
+/// Until the next listing shows the photo it became, a file saved over a landed copy's name is that photo's edit.
+struct Landed {
+    dir: String,
+    name: String,
+    path: PathBuf,
+    at: Instant,
+}
+
+/// How long a landed copy stands for its photo, long past the next listing.
+const LANDED_FOR: Duration = Duration::from_secs(15 * 60);
+const MAX_LANDED: usize = 500;
+
+/// Moves the staged copies gone from disk to `landed`, and lets go of landed ones past LANDED_FOR.
+fn prune_staged(staged: &mut Vec<Staged>, landed: &mut Vec<Landed>, exists: impl Fn(&Path) -> bool, now: Instant) {
+    landed.retain(|l| now.duration_since(l.at) < LANDED_FOR);
+    staged.retain(|s| {
+        if exists(&s.path) {
+            return true;
+        }
+        landed.push(Landed { dir: s.dir.clone(), name: s.name.clone(), path: s.path.clone(), at: now });
+        false
+    });
+    let over = landed.len().saturating_sub(MAX_LANDED);
+    landed.drain(..over);
+}
+
+/// The staged path of a finished upload put in as `name` in `dir`, newest first.
+fn landed_named(staged: &[Staged], landed: &[Landed], dir: &str, name: &str, exists: impl Fn(&Path) -> bool, now: Instant) -> Option<PathBuf> {
+    let lower = name.to_lowercase();
+    staged
+        .iter()
+        .rev()
+        .find(|s| s.dir == dir && s.name.to_lowercase() == lower && !exists(&s.path))
+        .map(|s| s.path.clone())
+        .or_else(|| {
+            landed
+                .iter()
+                .rev()
+                .find(|l| l.dir == dir && l.name.to_lowercase() == lower && now.duration_since(l.at) < LANDED_FOR)
+                .map(|l| l.path.clone())
+        })
+}
+
 struct Hydrated {
     uid: String,
     path: PathBuf,
@@ -903,6 +972,8 @@ struct Drive {
     slots: Slots,
     folders: Mutex<HashMap<String, Folder>>,
     staged: Mutex<Vec<Staged>>,
+    /// Staged copies whose upload finished, until a listing shows the photo (see `Landed`).
+    landed: Mutex<Vec<Landed>>,
     /// Deletes being counted into one notice each (see `tell`).
     notices: Mutex<HashMap<Notice, usize>>,
     /// Whether this process has already retried the staged uploads an earlier one left.
@@ -1002,6 +1073,7 @@ pub fn start(app: &AppHandle) {
         slots: Slots::default(),
         folders: Mutex::new(HashMap::new()),
         staged: Mutex::new(Vec::new()),
+        landed: Mutex::new(Vec::new()),
         retried: AtomicBool::new(false),
         listed: Mutex::new(std::collections::HashSet::new()),
         notices: Mutex::new(HashMap::new()),
@@ -1094,6 +1166,15 @@ pub fn session_ended() {
     d.folders.lock().unwrap().clear();
     d.staged.lock().unwrap().clear();
     sweep_hydrated(&d, true);
+}
+
+/// From the app, the drive or another device: the new photo takes the old one's names.
+pub fn photo_replaced(old: &str, new: &str) {
+    if old.is_empty() || new.is_empty() || old == new {
+        return;
+    }
+    process_names().lock().unwrap().hand_over(old, new);
+    library_changed();
 }
 
 /// Something in the app changed the library; the listing catches up shortly after.
@@ -2228,7 +2309,7 @@ fn children(d: &Drive, index: &Index, dir: &Dir, segs: &[String]) -> Vec<Node> {
     }
     let mut staged = d.staged.lock().unwrap();
     // A staged file the upload has finished with is gone from disk, and from here with it.
-    staged.retain(|s| s.path.exists());
+    prune_staged(&mut staged, &mut d.landed.lock().unwrap(), |p| p.exists(), Instant::now());
     // One name per folder. An edited photo saved back arrives under its original's name,
     // and two entries of one name would leave the file manager guessing which it is
     // opening; the photo in the library is shown until the new copy has uploaded and
@@ -2624,6 +2705,29 @@ fn put(d: &Arc<Drive>, request: &mut Request, segs: &[String]) -> Answer {
         tell(d, Notice::NotMedia);
         return text(415, "Only photos and videos can be uploaded to Proton Photos");
     }
+    let target = target_of(&dir);
+    let favorite = matches!(dir, Dir::Favorites);
+    // A photo saved over where it is: the edit takes the photo's place, as one saved in the app does.
+    if let Some(uid) = edited_photo(d, &dir, segs) {
+        // Kept beside the copy, so a replacement the app did not finish is not sent up as a new photo.
+        if std::fs::write(folder.join(REPLACES_NOTE), &uid).is_err() {
+            let _ = std::fs::remove_dir_all(&folder);
+            return text(507, "No room to take this file");
+        }
+        let d = d.clone();
+        std::thread::spawn(move || replace_staged(&d, path, uid, target, favorite));
+        return text(201, "Created");
+    }
+    let over = staged_at(d, &dir, segs);
+    if let Some(old) = &over {
+        // Kept beside the copy so a save waiting on the earlier one still does after a restart; one already uploaded is replaced at once.
+        if old.exists() && note_earlier(&folder, old).is_err() {
+            let _ = std::fs::remove_dir_all(&folder);
+            return text(507, "No room to take this file");
+        }
+        // The file the drive had just taken under this name is listed no more: this one stands for it.
+        d.staged.lock().unwrap().retain(|s| &s.path != old);
+    }
     d.staged.lock().unwrap().push(Staged {
         dir: key_of(parent),
         name: name.clone(),
@@ -2635,11 +2739,241 @@ fn put(d: &Arc<Drive>, request: &mut Request, segs: &[String]) -> Answer {
             .unwrap_or_else(now_ms),
     });
 
-    let target = target_of(&dir);
-    let favorite = matches!(dir, Dir::Favorites);
     let d = d.clone();
-    std::thread::spawn(move || upload_staged(&d, path, target, favorite));
+    match over {
+        Some(old) => std::thread::spawn(move || after_staged(&d, old, path, target, favorite)),
+        None => std::thread::spawn(move || upload_staged(&d, path, target, favorite)),
+    };
     text(201, "Created")
+}
+
+/// One put in through the drive and not yet in the library's listing.
+fn staged_at(d: &Drive, dir: &Dir, segs: &[String]) -> Option<PathBuf> {
+    if !d.edits.load(Ordering::SeqCst) {
+        return None;
+    }
+    // A folder made here holds what was just put in it, album or not yet.
+    if !takes_edits(dir) && !matches!(dir, Dir::Folder(_)) {
+        return None;
+    }
+    let index = d.index.read().unwrap();
+    match resolve(d, &index, segs) {
+        Some(Node::Staged { path, .. }) => Some(path),
+        Some(_) => None,
+        // Uploaded, and not in a listing yet: the file is still that photo's.
+        None => {
+            let (name, parent) = segs.split_last()?;
+            let staged = d.staged.lock().unwrap();
+            landed_named(&staged, &d.landed.lock().unwrap(), &key_of(parent), name, |p| p.exists(), Instant::now())
+        }
+    }
+}
+
+/// What a file saved over a staged copy does, by where that copy's upload stands.
+#[derive(Debug, PartialEq)]
+enum OverStaged {
+    /// It goes up in the staged copy's stead, which goes: not begun, failed, or unknown here.
+    Instead,
+    /// It waits for the staged copy's upload to end.
+    Wait,
+    /// It takes the place of the photo the staged copy went up as.
+    Replace(String),
+}
+
+fn over_staged(withdrawn: bool, state: Option<&serde_json::Value>) -> OverStaged {
+    if withdrawn {
+        return OverStaged::Instead;
+    }
+    let field = |key: &str| state.and_then(|s| s.get(key)).and_then(|v| v.as_str());
+    match (field("state"), field("uid")) {
+        (Some("done"), Some(uid)) if !uid.is_empty() => OverStaged::Replace(uid.to_string()),
+        (Some("pending" | "uploading"), _) => OverStaged::Wait,
+        _ => OverStaged::Instead,
+    }
+}
+
+/// Beside a staged copy saved over another the drive had just taken: that one's staged path.
+const AFTER_NOTE: &str = ".after";
+/// Beside it too: a link to or copy of that one's bytes, to find its photo once its staged copy is gone.
+const EARLIER_COPY: &str = ".earlier";
+
+/// Notes in the staging `folder` of a save over the staged copy `old` which copy it waits on.
+fn note_earlier(folder: &Path, old: &Path) -> std::io::Result<()> {
+    let copy = folder.join(EARLIER_COPY);
+    if std::fs::hard_link(old, &copy).is_err() {
+        std::fs::copy(old, &copy)?;
+    }
+    let mut note = File::create(folder.join(AFTER_NOTE))?;
+    std::io::Write::write_all(&mut note, old.to_string_lossy().as_bytes())?;
+    note.sync_all()
+}
+
+fn forget_earlier(folder: &Path) {
+    let _ = std::fs::remove_file(folder.join(AFTER_NOTE));
+    let _ = std::fs::remove_file(folder.join(EARLIER_COPY));
+}
+
+/// What a save over an earlier staged copy, left by an earlier run, does at the next unlock.
+#[derive(Debug, PartialEq)]
+enum AfterEarlier {
+    /// The earlier copy is still staged, uploaded again now: the save waits on it as it did.
+    Chain,
+    /// The earlier copy went up as this photo: the save takes its place.
+    Replace(String),
+    /// The earlier copy is not in the library: the save goes up as a new photo.
+    Upload,
+    /// Drive cannot be asked now: tried again at the next unlock.
+    Later,
+}
+
+/// `found`: the photo of the earlier copy's name and bytes; Err when Drive could not be asked.
+fn after_earlier(earlier_staged: bool, found: Result<Option<String>, ()>) -> AfterEarlier {
+    if earlier_staged {
+        return AfterEarlier::Chain;
+    }
+    match found {
+        Ok(Some(uid)) if !uid.is_empty() => AfterEarlier::Replace(uid),
+        Ok(_) => AfterEarlier::Upload,
+        Err(()) => AfterEarlier::Later,
+    }
+}
+
+/// Longest a file saved over a staged copy waits for that copy's upload.
+const OVER_STAGED_WAIT: Duration = Duration::from_secs(6 * 3600);
+
+/// In the staged copy's stead when its upload has not begun or failed, else in the place of the photo it became.
+fn after_staged(d: &Arc<Drive>, old: PathBuf, path: PathBuf, target: Option<Arc<Mutex<Target>>>, favorite: bool) {
+    let key = serde_json::json!({ "path": old.to_string_lossy() });
+    let withdrawn = crate::sidecar_rpc(&d.app, "withdrawDrop", key.clone())
+        .ok()
+        .and_then(|v| v.get("withdrawn").and_then(|w| w.as_bool()))
+        .unwrap_or(false);
+    let gave_up = Instant::now() + OVER_STAGED_WAIT;
+    let mut next = over_staged(withdrawn, crate::sidecar_rpc(&d.app, "dropUploadState", key.clone()).ok().as_ref());
+    while next == OverStaged::Wait && Instant::now() < gave_up && d.live.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_secs(2));
+        next = over_staged(false, crate::sidecar_rpc(&d.app, "dropUploadState", key.clone()).ok().as_ref());
+    }
+    match next {
+        OverStaged::Replace(uid) => {
+            let noted = path.parent().is_some_and(|folder| std::fs::write(folder.join(REPLACES_NOTE), &uid).is_ok());
+            if let Some(folder) = path.parent() {
+                forget_earlier(folder);
+            }
+            if noted {
+                crate::note(&d.app, "[drive] a file saved over a photo just put in takes its place");
+                replace_staged(d, path, uid, target, favorite);
+            } else {
+                upload_staged(d, path, target, favorite);
+            }
+        }
+        OverStaged::Instead => {
+            // A damaged copy is never deleted (see `retry_staged`), whatever stands for it now.
+            let gone_with = |folder: &&Path| staged_folder(&d.drop_root, &old).is_some() && !matches!(leftover(folder), Leftover::Damaged(_));
+            if let Some(folder) = old.parent().filter(gone_with) {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+            if let Some(folder) = path.parent() {
+                forget_earlier(folder);
+            }
+            crate::note(&d.app, "[drive] a file saved over one just put in goes up in its stead");
+            upload_staged(d, path, target, favorite);
+        }
+        // Still uploading after the wait, or the drive stopped: it stays staged and goes up at the next unlock.
+        OverStaged::Wait => crate::note(&d.app, "[drive] a file saved over one being put in waits for the next unlock"),
+    }
+}
+
+/// Only where the library takes edits (timeline, favourites, own albums) and with edits on.
+fn edited_photo(d: &Drive, dir: &Dir, segs: &[String]) -> Option<String> {
+    if !d.edits.load(Ordering::SeqCst) {
+        return None;
+    }
+    if !takes_edits(dir) {
+        return None;
+    }
+    let index = d.index.read().unwrap();
+    match resolve(d, &index, segs)? {
+        Node::Photo { uid, .. } => Some(uid),
+        _ => None,
+    }
+}
+
+/// A folder made here counts once it stands for an album.
+fn takes_edits(dir: &Dir) -> bool {
+    match dir {
+        Dir::Photos | Dir::Year(_) | Dir::Month(..) | Dir::Favorites | Dir::Album { .. } => true,
+        Dir::Folder(_) => album_of(dir).is_some(),
+        _ => false,
+    }
+}
+
+/// Refused: goes up as a new photo, as the file manager was told it was kept. Must wait: stays staged for the next unlock.
+fn replace_staged(d: &Arc<Drive>, path: PathBuf, uid: String, target: Option<Arc<Mutex<Target>>>, favorite: bool) {
+    let sent = send_replace(&d.app, &uid, &path);
+    match sent {
+        Sent::Replaced | Sent::Copied => {
+            if let Some(folder) = path.parent() {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+            crate::note(&d.app, "[drive] a photo saved over went up in its place");
+            library_changed();
+            tell(d, if sent == Sent::Copied { Notice::EditCopied } else { Notice::Replaced });
+        }
+        Sent::Wait => crate::note(&d.app, "[drive] a photo saved over must wait, its staged copy stays for the next try"),
+        Sent::NotTaken => {
+            crate::note(&d.app, "[drive] a photo saved over did not take its place, uploaded as a new photo");
+            if let Some(folder) = path.parent() {
+                let _ = std::fs::remove_file(folder.join(REPLACES_NOTE));
+            }
+            upload_staged(d, path, target, favorite);
+        }
+    }
+}
+
+/// What became of a file sent up in a photo's place.
+#[derive(Debug, PartialEq)]
+enum Sent {
+    /// It took the photo's place.
+    Replaced,
+    /// It went up as a copy beside the photo.
+    Copied,
+    /// Nothing went up and it may not go up as a new photo now: tried again later.
+    Wait,
+    /// Nothing went up: it goes up as a new photo.
+    NotTaken,
+}
+
+/// What `replaceFromFile`'s final answer says became of the file.
+fn sent_of(result: Option<&serde_json::Value>) -> Sent {
+    let field = |key: &str| result.and_then(|r| r.get(key)).and_then(|v| v.as_str());
+    match (field("status"), field("reason")) {
+        (Some("replaced"), _) => Sent::Replaced,
+        (Some("kept"), _) => Sent::Copied,
+        (Some("refused"), Some("hidden" | "busy")) => Sent::Wait,
+        _ => Sent::NotTaken,
+    }
+}
+
+/// Runs `replaceFromFile` to its end.
+fn send_replace(app: &tauri::AppHandle, uid: &str, path: &Path) -> Sent {
+    let key = path.to_string_lossy().into_owned();
+    let prep = crate::upload_frame::prepare(app, std::slice::from_ref(&key));
+    let mut params = serde_json::to_value(&prep).unwrap_or_else(|_| serde_json::json!({}));
+    params["uid"] = serde_json::json!(uid);
+    params["path"] = serde_json::json!(key);
+    let Some(job) = crate::sidecar_rpc(app, "replaceFromFile", params).ok().and_then(|v| v.get("job")?.as_u64()) else {
+        return Sent::NotTaken;
+    };
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let Ok(answer) = crate::sidecar_rpc(app, "replaceFromFileStatus", serde_json::json!({ "job": job })) else {
+            return Sent::Wait;
+        };
+        if answer.get("done").and_then(|v| v.as_bool()) == Some(true) {
+            return sent_of(answer.get("result"));
+        }
+    }
 }
 
 /// Beside a staged copy that arrived whole: its length, written before the copy takes its
@@ -2731,6 +3065,8 @@ fn leftover(folder: &Path) -> Leftover {
 const ALBUM_NOTE: &str = ".album";
 /// Beside a staged copy dropped into Favorites, so a retried upload is a favourite too.
 const FAVORITE_NOTE: &str = ".favorite";
+/// Beside a staged copy saved over a photo: the photo it takes the place of, by uid.
+const REPLACES_NOTE: &str = ".replaces";
 
 /// Upload one staged copy through the sidecar's queue. The sidecar deletes the copy once
 /// it is in the library (or already was); a copy whose upload fails stays staged, since
@@ -2838,7 +3174,10 @@ fn keep_original_in(
 fn retry_staged(d: &Arc<Drive>) {
     let Ok(folders) = std::fs::read_dir(&d.drop_root) else { return };
     let mut retried = 0usize;
-    for folder in folders.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+    // Saves over an earlier staged copy go last, once that copy is on its way again.
+    let mut folders: Vec<PathBuf> = folders.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    folders.sort_by_key(|f| f.join(AFTER_NOTE).exists() && !f.join(REPLACES_NOTE).exists());
+    for folder in folders {
         let path = match leftover(&folder) {
             Leftover::Whole(path) => path,
             Leftover::CutShort => {
@@ -2855,22 +3194,90 @@ fn retry_staged(d: &Arc<Drive>) {
             .map(|uid| uid.trim().to_string())
             .filter(|uid| !uid.is_empty())
             .map(|uid| Arc::new(Mutex::new(Target::Existing(uid))));
-        let size = path.metadata().map(|m| m.len()).unwrap_or(0);
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        d.staged.lock().unwrap().push(Staged {
-            dir: PHOTOS.to_lowercase(),
-            name,
-            path: path.clone(),
-            size,
-            time_ms: now_ms(),
-        });
         let favorite = folder.join(FAVORITE_NOTE).exists();
+        if folder.join(REPLACES_NOTE).exists() {
+            forget_earlier(&folder);
+        } else if let Ok(earlier) = std::fs::read_to_string(folder.join(AFTER_NOTE)) {
+            let earlier = PathBuf::from(earlier.trim());
+            let earlier_staged = staged_folder(&d.drop_root, &earlier).is_some();
+            let found = if earlier_staged {
+                Ok(None)
+            } else {
+                let name = earlier.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let copy = folder.join(EARLIER_COPY);
+                crate::sidecar_rpc(&d.app, "stagedDropPhoto", serde_json::json!({ "path": copy.to_string_lossy(), "name": name }))
+                    .map(|v| v.get("uid").and_then(|u| u.as_str()).map(str::to_string))
+                    .map_err(|_| ())
+            };
+            match after_earlier(earlier_staged, found) {
+                AfterEarlier::Chain => {
+                    push_retried(d, &path);
+                    let d = d.clone();
+                    std::thread::spawn(move || after_staged(&d, earlier, path, target, favorite));
+                    retried += 1;
+                    continue;
+                }
+                AfterEarlier::Replace(uid) => {
+                    if std::fs::write(folder.join(REPLACES_NOTE), &uid).is_err() {
+                        continue;
+                    }
+                    forget_earlier(&folder);
+                    crate::note(&d.app, "[drive] a file saved over one put in before takes the place of its photo");
+                    let d = d.clone();
+                    std::thread::spawn(move || replace_staged(&d, path, uid, target, favorite));
+                    retried += 1;
+                    continue;
+                }
+                AfterEarlier::Upload => forget_earlier(&folder),
+                AfterEarlier::Later => continue,
+            }
+        }
+        if let Ok(uid) = std::fs::read_to_string(folder.join(REPLACES_NOTE)) {
+            let uid = uid.trim().to_string();
+            let next = crate::sidecar_rpc(
+                &d.app,
+                "stagedReplaceNext",
+                serde_json::json!({ "uid": uid, "path": path.to_string_lossy() }),
+            )
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+            match next.as_deref() {
+                Some("drop") => {
+                    crate::note(&d.app, "[drive] a photo saved over had taken its place already, its staged copy goes");
+                    let _ = std::fs::remove_dir_all(&folder);
+                    continue;
+                }
+                Some("replace") => {
+                    let d = d.clone();
+                    std::thread::spawn(move || replace_staged(&d, path, uid, target, favorite));
+                    retried += 1;
+                    continue;
+                }
+                Some("upload") => {
+                    let _ = std::fs::remove_file(folder.join(REPLACES_NOTE));
+                }
+                Some("conflict") => {
+                    crate::note(&d.app, "[drive] a photo saved over was replaced on another device meanwhile, the edit goes up beside it");
+                    let _ = std::fs::remove_file(folder.join(REPLACES_NOTE));
+                    tell(d, Notice::EditConflict);
+                }
+                _ => continue,
+            }
+        }
+        push_retried(d, &path);
         upload_staged(d, path, target, favorite);
         retried += 1;
     }
     if retried > 0 {
         crate::note(&d.app, &format!("[drive] retrying {retried} staged upload(s)"));
     }
+}
+
+/// Lists a staged copy an earlier run left on the timeline until it is in the library.
+fn push_retried(d: &Drive, path: &Path) {
+    let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    d.staged.lock().unwrap().push(Staged { dir: PHOTOS.to_lowercase(), name, path: path.to_path_buf(), size, time_ms: now_ms() });
 }
 
 /// A photo copied or dragged onto an album's folder inside the drive is added to that
@@ -3714,6 +4121,91 @@ mod tests {
         Dir::Album { uid: uid.into(), name: uid.into() }
     }
 
+    fn staged(dir: &str, name: &str, path: &str) -> Staged {
+        Staged { dir: dir.into(), name: name.into(), path: PathBuf::from(path), size: 1, time_ms: 0 }
+    }
+
+    #[test]
+    fn a_copy_whose_upload_finished_stands_for_its_photo_until_long_past_the_next_listing() {
+        let now = Instant::now();
+        let mut list = vec![staged("photos", "IMG.jpg", "/d/a/IMG.jpg"), staged("photos", "b.jpg", "/d/b/b.jpg")];
+        let mut landed = Vec::new();
+        let on_disk = |p: &Path| p == Path::new("/d/b/b.jpg");
+        assert_eq!(landed_named(&list, &landed, "photos", "img.JPG", on_disk, now), Some(PathBuf::from("/d/a/IMG.jpg")));
+        prune_staged(&mut list, &mut landed, on_disk, now);
+        assert_eq!(list.len(), 1);
+        assert_eq!(landed_named(&list, &landed, "photos", "IMG.jpg", on_disk, now), Some(PathBuf::from("/d/a/IMG.jpg")));
+        assert_eq!(landed_named(&list, &landed, "albums/trip", "IMG.jpg", on_disk, now), None);
+        assert_eq!(landed_named(&list, &landed, "photos", "IMG.jpg", on_disk, now + LANDED_FOR), None);
+        prune_staged(&mut list, &mut landed, on_disk, now + LANDED_FOR);
+        assert!(landed.is_empty());
+    }
+
+    #[test]
+    fn a_copy_still_uploading_is_no_landed_one() {
+        let list = vec![staged("photos", "IMG.jpg", "/d/a/IMG.jpg")];
+        assert_eq!(landed_named(&list, &[], "photos", "IMG.jpg", |_| true, Instant::now()), None);
+    }
+
+    #[test]
+    fn an_album_s_names_clash_only_with_the_album_s_own_photos() {
+        let mut index = Index::default();
+        index.push_photo("u1", "IMG.jpg", 10, 0);
+        index.push_photo("u2", "IMG.jpg", 20, 0);
+        assert_eq!(index.photos[1].name, "IMG (2).jpg");
+        index.set_albums(&[serde_json::json!({ "uid": "a1", "name": "Trip", "uids": ["u2"] })]);
+        assert_eq!(index.albums[0].files[0].0, "IMG.jpg");
+    }
+
+    #[test]
+    fn an_album_name_an_earlier_version_made_from_the_timeline_stays() {
+        let mut index = Index::default();
+        index.push_photo("u1", "IMG.jpg", 10, 0);
+        index.push_photo("u2", "IMG.jpg", 20, 0);
+        index.book.lock().unwrap().name(&album_names_of("a1"), "u2", "IMG (2).jpg", |_| false);
+        index.set_albums(&[serde_json::json!({ "uid": "a1", "name": "Trip", "uids": ["u2"] })]);
+        assert_eq!(index.albums[0].files[0].0, "IMG (2).jpg");
+    }
+
+    #[test]
+    fn a_folder_made_here_takes_edits_once_it_stands_for_an_album() {
+        assert!(takes_edits(&folder(Target::New { name: "Trip".into(), uid: Some("a1".into()) })));
+        assert!(takes_edits(&folder(Target::Existing("a1".into()))));
+        assert!(!takes_edits(&folder(Target::New { name: "Trip".into(), uid: None })));
+        assert!(!takes_edits(&folder(Target::Timeline)));
+        assert!(takes_edits(&album("a1")));
+        assert!(!takes_edits(&Dir::Trash));
+    }
+
+    #[test]
+    fn a_replacing_photo_keeps_the_name_of_the_photo_it_replaced() {
+        let mut book = NameBook::default();
+        assert_eq!(book.name(TIMELINE_NAMES, "v~old", "IMG.jpg", |_| false), "IMG.jpg");
+        assert_eq!(book.name("album/a1", "v~old", "IMG.jpg", |_| false), "IMG.jpg");
+        book.hand_over("v~old", "v~new");
+        assert_eq!(book.name(TIMELINE_NAMES, "v~new", "IMG.jpg", |_| false), "IMG.jpg");
+        assert_eq!(book.name("album/a1", "v~new", "IMG.jpg", |_| false), "IMG.jpg");
+        // The original, listed once more before it leaves, does not take the name back.
+        assert_eq!(book.name(TIMELINE_NAMES, "v~old", "IMG.jpg", |_| false), "IMG (2).jpg");
+    }
+
+    #[test]
+    fn an_unrelated_photo_of_the_same_name_still_gets_a_name_of_its_own() {
+        let mut book = NameBook::default();
+        book.name(TIMELINE_NAMES, "v~old", "IMG.jpg", |_| false);
+        book.hand_over("v~old", "v~new");
+        assert_eq!(book.name(TIMELINE_NAMES, "v~other", "IMG.jpg", |_| false), "IMG (2).jpg");
+    }
+
+    #[test]
+    fn a_replacing_photo_takes_the_name_the_original_goes_by_now() {
+        let mut book = NameBook::default();
+        book.name(TIMELINE_NAMES, "v~old", "IMG.jpg", |_| false);
+        book.rename(TIMELINE_NAMES, "v~mine", "IMG.jpg");
+        book.hand_over("v~old", "v~new");
+        assert_eq!(book.name(TIMELINE_NAMES, "v~new", "IMG.jpg", |_| false), "IMG (2).jpg");
+    }
+
     fn photo(uid: &str) -> Node {
         Node::Photo { uid: uid.into(), name: format!("{uid}.jpg"), size: 1, time_ms: 0 }
     }
@@ -4251,5 +4743,89 @@ mod tests {
         assert_eq!(std::fs::read(&kept).unwrap(), b"photo");
         assert!(!other.join(KEPT_NOTE).exists());
         assert_eq!(std::fs::read_dir(cache.join(ORIGINALS_DIR)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_hidden_photo_s_edit_that_could_not_stay_hidden_waits_for_the_next_try() {
+        let answer = serde_json::json!({ "status": "refused", "reason": "hidden" });
+        assert_eq!(sent_of(Some(&answer)), Sent::Wait);
+        assert_eq!(sent_of(Some(&serde_json::json!({ "status": "refused", "reason": "busy" }))), Sent::Wait);
+    }
+
+    #[test]
+    fn an_edit_the_library_refuses_goes_up_as_a_new_photo() {
+        assert_eq!(sent_of(Some(&serde_json::json!({ "status": "refused", "reason": "live" }))), Sent::NotTaken);
+        assert_eq!(sent_of(None), Sent::NotTaken);
+    }
+
+    #[test]
+    fn an_edit_says_whether_it_took_the_photo_s_place() {
+        assert_eq!(sent_of(Some(&serde_json::json!({ "status": "replaced", "uid": "v~n" }))), Sent::Replaced);
+        assert_eq!(sent_of(Some(&serde_json::json!({ "status": "kept", "uid": "v~n", "reason": "other" }))), Sent::Copied);
+    }
+}
+
+#[cfg(test)]
+mod over_staged_tests {
+    use super::{after_earlier, note_earlier, over_staged, AfterEarlier, OverStaged, AFTER_NOTE, EARLIER_COPY};
+
+    #[test]
+    fn a_save_left_waiting_on_a_copy_still_staged_waits_on_it_again() {
+        assert_eq!(after_earlier(true, Ok(None)), AfterEarlier::Chain);
+    }
+
+    #[test]
+    fn a_save_left_waiting_on_a_copy_that_went_up_replaces_its_photo() {
+        assert_eq!(after_earlier(false, Ok(Some("v~new".into()))), AfterEarlier::Replace("v~new".into()));
+    }
+
+    #[test]
+    fn a_save_left_waiting_on_a_copy_not_in_the_library_goes_up_as_a_new_photo() {
+        assert_eq!(after_earlier(false, Ok(None)), AfterEarlier::Upload);
+        assert_eq!(after_earlier(false, Ok(Some(String::new()))), AfterEarlier::Upload);
+    }
+
+    #[test]
+    fn a_save_left_waiting_stays_when_drive_cannot_be_asked() {
+        assert_eq!(after_earlier(false, Err(())), AfterEarlier::Later);
+    }
+
+    #[test]
+    fn a_save_over_a_staged_copy_keeps_its_path_and_bytes_beside_it() {
+        let dir = std::env::temp_dir().join(format!("pfp-after-{}", std::process::id()));
+        let (old_dir, new_dir) = (dir.join("old"), dir.join("new"));
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let old = old_dir.join("IMG.jpg");
+        std::fs::write(&old, b"first").unwrap();
+        note_earlier(&new_dir, &old).unwrap();
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(std::fs::read_to_string(new_dir.join(AFTER_NOTE)).unwrap(), old.to_string_lossy());
+        assert_eq!(std::fs::read(new_dir.join(EARLIER_COPY)).unwrap(), b"first");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_over_a_copy_not_begun_goes_up_in_its_stead() {
+        assert_eq!(over_staged(true, None), OverStaged::Instead);
+    }
+
+    #[test]
+    fn a_save_over_a_copy_uploading_waits_for_it() {
+        assert_eq!(over_staged(false, Some(&serde_json::json!({ "state": "uploading" }))), OverStaged::Wait);
+        assert_eq!(over_staged(false, Some(&serde_json::json!({ "state": "pending" }))), OverStaged::Wait);
+    }
+
+    #[test]
+    fn a_save_over_a_copy_in_the_library_replaces_the_photo_it_became() {
+        let done = serde_json::json!({ "state": "done", "uid": "v~new" });
+        assert_eq!(over_staged(false, Some(&done)), OverStaged::Replace("v~new".to_string()));
+    }
+
+    #[test]
+    fn a_save_over_a_failed_or_unknown_copy_goes_up_in_its_stead() {
+        assert_eq!(over_staged(false, Some(&serde_json::json!({ "state": "failed" }))), OverStaged::Instead);
+        assert_eq!(over_staged(false, Some(&serde_json::Value::Null)), OverStaged::Instead);
+        assert_eq!(over_staged(false, None), OverStaged::Instead);
     }
 }

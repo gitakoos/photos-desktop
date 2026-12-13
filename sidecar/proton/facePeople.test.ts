@@ -53,6 +53,7 @@ import {
   removePhotosFromPerson,
   rekeyPeople,
   renamePerson,
+  splitSharedPhotos,
   Stopped,
   takeHeldOver,
 } from "./facePeople.ts";
@@ -353,6 +354,20 @@ describe("people", () => {
     expect(unnamed.length).toBe(1);
   });
 
+  it("count a group's photos, not its faces", async () => {
+    const store = new FaceStore();
+    store.load();
+    const rand = seeded(5);
+    const someone = direction(rand);
+    store.put("collage", [0, 1, 2, 3].map((i) => face("collage", i, faceOf(someone, rand))));
+    await placeNew(store);
+    expect(listPeople(store).unnamed).toEqual([]);
+
+    store.put("single", [face("single", 0, faceOf(someone, rand))]);
+    await placeNew(store);
+    expect(listPeople(store).unnamed.map((p) => p.uids.length)).toEqual([2]);
+  });
+
   it("put two people together when one is given the other's name", async () => {
     const store = new FaceStore();
     store.load();
@@ -511,6 +526,25 @@ describe("people", () => {
     expect(listPeople(store).named[0].uids.length).toBe(6);
     expect(p.confirmed["n0#0"]).toBeUndefined();
     expect(p.confirmed["a0#0"]).toBe("Anna");
+  });
+
+  it("never merge a group into a named person they share a photo with by themselves", () => {
+    const store = new FaceStore();
+    store.load();
+    const rand = seeded(22);
+    const anna = direction(rand);
+    const near = steer(anna, direction(rand), 0.7);
+    store.put("a0", [face("a0", 0, faceOf(anna, rand, 0.1)), face("a0", 1, faceOf(near, rand, 0.1))]);
+    for (let i = 1; i < 3; i++) store.put(`a${i}`, [face(`a${i}`, 0, faceOf(anna, rand, 0.1))]);
+    for (let i = 0; i < 2; i++) store.put(`n${i}`, [face(`n${i}`, 0, faceOf(near, rand, 0.1))]);
+    const p = store.people;
+    p.people.push({ id: "p1", name: "Anna", isOther: false }, { id: "p2", name: null, isOther: false });
+    for (let i = 0; i < 3; i++) p.assign[`a${i}#0`] = "p1";
+    for (const id of ["a0#1", "n0#0", "n1#0"]) p.assign[id] = "p2";
+    expect(listSuggestions(store)[0].similarity).toBeGreaterThan(0.58);
+    expect(autoMerge(store)).toBe(0);
+    expect(p.assign["n0#0"]).toBe("p2");
+    expect(listSuggestions(store)).toHaveLength(1);
   });
 
   it("never merge two named people by themselves", async () => {
@@ -679,6 +713,15 @@ describe("folding split groups", () => {
   it("never fold two names, nor a group marked as not being the name", async () => {
     expect(await mergeSplitGroups(splitStore(["Anna", "Bela"]))).toBe(0);
     expect(await mergeSplitGroups(splitStore(["Anna", null], true))).toBe(0);
+  });
+
+  it("never fold two groups that share a photo", async () => {
+    const store = splitStore([null, null]);
+    const rand = seeded(32);
+    store.put("a0", [...store.facesOf("a0"), face("a0", 1, faceOf(direction(rand), rand))]);
+    store.facesOf("a0")[1].embedding = store.facesOf("b0")[0].embedding;
+    store.people.assign["a0#1"] = "p2";
+    expect(await mergeSplitGroups(store)).toBe(0);
   });
 
   it("change nothing when the user edits meanwhile", async () => {
@@ -911,5 +954,63 @@ describe("writing a large library's people", () => {
     expect(await autoMergeAsync(turned)).toBe(count);
     expect(turned.people.assign).toEqual(straight.people.assign);
     expect(turned.people.people).toEqual(straight.people.people);
+  });
+});
+
+describe("faces of one photo", () => {
+  it("place two new faces of one photo with two people", async () => {
+    const store = new FaceStore();
+    store.load();
+    const { anna, rand } = library(store);
+    await placeNew(store);
+    store.put("n0", [face("n0", 0, faceOf(anna, rand)), face("n0", 1, faceOf(anna, rand))]);
+    await placeNew(store);
+    const p = store.people;
+    expect(p.assign["n0#0"]).toBe(p.assign["a0#0"]);
+    expect(p.assign["n0#1"]).not.toBe(p.assign["n0#0"]);
+  });
+
+  it("take apart once an unnamed group holding two faces of one photo, leaving named and confirmed faces alone", async () => {
+    const store = new FaceStore();
+    store.load();
+    const rand = seeded(60);
+    const someone = direction(rand);
+    const anna = direction(rand);
+    store.put("x", [
+      face("x", 0, faceOf(someone, rand, 0.4)),
+      face("x", 1, faceOf(someone, rand, 0.05)),
+      face("x", 2, faceOf(someone, rand, 0.4)),
+    ]);
+    for (const uid of ["y", "z"]) store.put(uid, [face(uid, 0, faceOf(someone, rand, 0.05))]);
+    store.put("w", [face("w", 0, faceOf(anna, rand)), face("w", 1, faceOf(anna, rand))]);
+    store.put("v", [face("v", 0, faceOf(someone, rand, 0.05)), face("v", 1, faceOf(someone, rand, 0.05))]);
+    const p = store.people;
+    p.people.push(
+      { id: "p1", name: null, isOther: false },
+      { id: "p2", name: "Anna", isOther: false },
+      { id: "p3", name: null, isOther: false },
+    );
+    for (const id of ["x#0", "x#1", "x#2", "y#0", "z#0"]) p.assign[id] = "p1";
+    for (const id of ["w#0", "w#1"]) p.assign[id] = "p2";
+    for (const id of ["v#0", "v#1"]) {
+      p.assign[id] = "p3";
+      p.confirmed[id] = "Bela";
+    }
+    p.grouped = true;
+    p.nextId = 4;
+
+    await placeNew(store);
+
+    expect(p.assign["x#1"]).toBe("p1");
+    expect(p.assign["x#0"]).not.toBe("p1");
+    expect(p.assign["x#2"]).not.toBe("p1");
+    expect(p.assign["x#0"]).not.toBe(p.assign["x#2"]);
+    expect([p.assign["w#0"], p.assign["w#1"]]).toEqual(["p2", "p2"]);
+    expect([p.assign["v#0"], p.assign["v#1"]]).toEqual(["p3", "p3"]);
+    expect(p.sharedPhotosSplit).toBe(true);
+
+    p.assign["x#0"] = "p1";
+    expect(splitSharedPhotos(store)).toBe(0);
+    expect(p.assign["x#0"]).toBe("p1");
   });
 });

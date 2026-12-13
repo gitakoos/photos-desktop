@@ -45,6 +45,10 @@ describe("the selection bar's order", () => {
     expect(keys(["deleteForever", "restore"])).toEqual(["restore", "deleteForever"]);
   });
 
+  it("puts Download as ZIP right after Download", () => {
+    expect(keys(["freeUp", "downloadZip", "download"])).toEqual(["download", "downloadZip", "freeUp"]);
+  });
+
   it("gives nothing back for nothing", () => {
     expect(keys([])).toEqual([]);
   });

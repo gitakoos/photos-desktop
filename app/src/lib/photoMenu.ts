@@ -41,6 +41,7 @@ export type PhotoMenuKey =
   | "share"
   | "offline"
   | "download"
+  | "downloadZip"
   | "reveal"
   | "hide"
   | "unhide"
@@ -51,7 +52,7 @@ export const PHOTO_MENU_GROUPS: readonly (readonly PhotoMenuKey[])[] = [
   ["open"],
   ["album", "removeFromAlbum", "cover", "labels", "favorite"],
   ["editDate", "editPlace", "editText", "stripMeta", "rename", "compress", "makeGif", "makeCollage"],
-  ["share", "offline", "download", "reveal"],
+  ["share", "offline", "download", "downloadZip", "reveal"],
   ["hide", "unhide"],
   ["trash"],
 ];

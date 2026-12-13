@@ -120,6 +120,12 @@ export const SETTINGS_SYNC_FILE = "settings-sync.enc";
 export const ALBUM_ORDER_FILE = "album-order.enc";
 /** Which original each lighter copy uploaded from here was made from (compressedUploads.ts). */
 export const COMPRESSED_UPLOADS_FILE = "compressed-uploads.enc";
+/** The replacements made on other devices that this computer has followed (replaceFollow.ts). The account's own, so `wipeCache` takes it. */
+export const REPLACE_FOLLOW_FILE = "replace-follow.enc";
+/** The replaces marks seen on photos (`replaceFollow.ts`). */
+export const REPLACE_MARKS_FILE = "replace-marks.enc";
+/** The photos finished drive drops went up as, for a short while (`dropDone.ts`). */
+export const DROP_DONE_FILE = "drop-done.enc";
 /** The user key ids of the account the store belongs to, so a sign-in again after the saved session
  *  was lost can tell whether it is the same account. The account's own, so `wipeCache` takes it. */
 export const ACCOUNT_FILE = "account.enc";
@@ -261,6 +267,9 @@ export function wipeCache(): void {
     rmSync(join(dataDir, SETTINGS_SYNC_FILE), { force: true });
     rmSync(join(dataDir, ALBUM_ORDER_FILE), { force: true });
     rmSync(join(dataDir, COMPRESSED_UPLOADS_FILE), { force: true });
+    rmSync(join(dataDir, REPLACE_FOLLOW_FILE), { force: true });
+    rmSync(join(dataDir, REPLACE_MARKS_FILE), { force: true });
+    rmSync(join(dataDir, DROP_DONE_FILE), { force: true });
     rmSync(join(dataDir, ACCOUNT_FILE), { force: true });
     rmSync(join(dataDir, PHOTO_EVENTS_FILE), { force: true });
     rmSync(join(dataDir, SCAN_MISSES_FILE), { force: true });
@@ -316,6 +325,9 @@ export function setAsideVault(files: string[]): string | null {
     SETTINGS_SYNC_FILE,
     ALBUM_ORDER_FILE,
     COMPRESSED_UPLOADS_FILE,
+    REPLACE_FOLLOW_FILE,
+    REPLACE_MARKS_FILE,
+    DROP_DONE_FILE,
     ACCOUNT_FILE,
     PHOTO_EVENTS_FILE,
     SCAN_MISSES_FILE,

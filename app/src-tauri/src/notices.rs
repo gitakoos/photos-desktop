@@ -51,6 +51,19 @@ pub(crate) enum Notice {
     /// A file put in that is not a photo or video, so nothing was uploaded for it. Its
     /// line depends on the count, so it is worded by `notice_lines`, not `notice_text`.
     NotMedia,
+    /// A photo saved over in the file manager, which took the photo's place in the library.
+    Replaced,
+    /// A photo saved over that went up as a new photo beside the original, which could not be replaced.
+    EditCopied,
+    /// A photo saved over whose edit did not go up: the file stays, the photo is unchanged. Windows only.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    EditNotTaken,
+    /// A photo saved over whose original another device replaced meanwhile: the edit went up beside it. Linux only.
+    #[cfg_attr(windows, allow(dead_code))]
+    EditConflict,
+    /// A photo saved over whose edit still did not go up after every try: the file stays. Windows only.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    EditGaveUp,
 }
 
 /// The notice's title and text, in the app's language: `{n}` is how many photos, `{album}`
@@ -64,9 +77,14 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
         Notice::Restored => 4,
         Notice::TrashKept => 5,
         Notice::ReadOnly => 6,
+        Notice::Replaced => 7,
+        Notice::EditCopied => 8,
+        Notice::EditNotTaken => 9,
+        Notice::EditConflict => 10,
+        Notice::EditGaveUp => 11,
         Notice::NotMedia => return ("", ""),
     };
-    let table: [(&str, &str); 7] = match lang {
+    let table: [(&str, &str); 12] = match lang {
         "hu" => [
             ("A Proton kukájába került ({n})", "Ha tévedés volt, visszaállíthatod a Trash mappából."),
             ("Kikerült a(z) „{album}” albumból ({n})", "Csak az albumból: a fotók a Photos mappában megvannak."),
@@ -75,6 +93,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Visszaállítva a kukából ({n})", "A fotók újra a Photos mappában vannak."),
             ("A Proton kukájában maradt ({n})", "A Trash mappából a Fájlokban semmi nem törlődik. Visszaállításhoz húzd a Photos mappába, a kukát az appban ürítheted."),
             ("Ide nem lehet feltölteni ({n})", "A Shared és a Trash mappa csak olvasható. A fotókat a Photos mappába vagy egy albummappába húzd."),
+            ("Lecserélve a szerkesztett változatra ({n})", "Az eredeti a Proton kukájában van."),
+            ("A szerkesztés másolatként mentve ({n})", "Az eredetit nem lehetett lecserélni, így mindkettő megvan."),
+            ("A szerkesztés nem lett feltöltve ({n})", "A módosított fájl a mappában marad, a Protonban lévő fotó nem változott."),
+            ("A szerkesztés új fotóként mentve ({n})", "A fotót közben egy másik eszközön módosították, ezért a szerkesztésed mellette megmaradt."),
+            ("A szerkesztés végleg nem lett feltöltve ({n})", "Többszöri próba után sem sikerült. A módosított fájl a mappában marad; mentsd újra, ha még kell."),
         ],
         "de" => [
             ("In den Proton-Papierkorb verschoben ({n})", "Falls das ein Versehen war: aus Trash wiederherstellen."),
@@ -84,6 +107,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Aus dem Papierkorb wiederhergestellt ({n})", "Die Fotos sind wieder in Photos."),
             ("Im Proton-Papierkorb behalten ({n})", "Aus Trash wird in Dateien nichts gelöscht. Zum Wiederherstellen nach Photos ziehen; geleert wird der Papierkorb in der App."),
             ("Hier kann nichts hinzugefügt werden ({n})", "Shared und Trash sind schreibgeschützt. Fotos nach Photos oder in einen Albumordner ziehen."),
+            ("Durch deine Bearbeitung ersetzt ({n})", "Das Original liegt im Proton-Papierkorb."),
+            ("Bearbeitung als Kopie gespeichert ({n})", "Das Original ließ sich nicht ersetzen, daher sind beide vorhanden."),
+            ("Bearbeitung nicht hochgeladen ({n})", "Die geänderte Datei bleibt im Ordner, das Foto in Proton ist unverändert."),
+            ("Bearbeitung als neues Foto gespeichert ({n})", "Das Foto wurde inzwischen auf einem anderen Gerät geändert, deine Bearbeitung bleibt daneben erhalten."),
+            ("Bearbeitung endgültig nicht hochgeladen ({n})", "Auch nach mehreren Versuchen nicht. Die geänderte Datei bleibt im Ordner; speichere sie erneut, falls nötig."),
         ],
         "es" => [
             ("Movido a la papelera de Proton ({n})", "Si fue un error, restáuralo desde Trash."),
@@ -93,6 +121,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Restaurado de la papelera ({n})", "Las fotos vuelven a estar en Photos."),
             ("Se queda en la papelera de Proton ({n})", "Desde Archivos no se elimina nada de Trash. Para restaurar, arrastra a Photos; la papelera se vacía en la app."),
             ("Aquí no se puede añadir nada ({n})", "Shared y Trash son de solo lectura. Suelta las fotos en Photos o en la carpeta de un álbum."),
+            ("Sustituido por tu edición ({n})", "El original está en la papelera de Proton."),
+            ("Tu edición se guardó como copia ({n})", "No se pudo sustituir el original, así que están los dos."),
+            ("Edición no subida ({n})", "El archivo modificado se queda en la carpeta; la foto en Proton no cambia."),
+            ("Edición guardada como foto nueva ({n})", "La foto se cambió mientras tanto en otro dispositivo, así que tu edición se conserva a su lado."),
+            ("La edición no se subió ({n})", "Tras varios intentos no fue posible. El archivo modificado sigue en la carpeta; guárdalo de nuevo si lo necesitas."),
         ],
         "fr" => [
             ("Placé dans la corbeille Proton ({n})", "En cas d'erreur, restaurez depuis Trash."),
@@ -102,6 +135,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Restauré depuis la corbeille ({n})", "Les photos sont de retour dans Photos."),
             ("Conservé dans la corbeille Proton ({n})", "Rien n'est supprimé de Trash depuis Fichiers. Pour restaurer, faites glisser vers Photos ; la corbeille se vide dans l'app."),
             ("Rien ne peut être ajouté ici ({n})", "Shared et Trash sont en lecture seule. Déposez les photos dans Photos ou dans le dossier d'un album."),
+            ("Remplacé par votre modification ({n})", "L'original est dans la corbeille Proton."),
+            ("Modification enregistrée comme copie ({n})", "L'original n'a pas pu être remplacé : les deux sont conservés."),
+            ("Modification non envoyée ({n})", "Le fichier modifié reste dans le dossier ; la photo dans Proton est inchangée."),
+            ("Modification enregistrée comme nouvelle photo ({n})", "La photo a été changée entre-temps sur un autre appareil, ta modification est donc gardée à côté."),
+            ("Modification non envoyée ({n})", "Aucun des essais n’a réussi. Le fichier modifié reste dans le dossier ; enregistre-le à nouveau si besoin."),
         ],
         "it" => [
             ("Spostato nel cestino di Proton ({n})", "Se è stato un errore, ripristina da Trash."),
@@ -111,6 +149,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Ripristinato dal cestino ({n})", "Le foto sono di nuovo in Photos."),
             ("Rimasto nel cestino di Proton ({n})", "Da File non si elimina nulla da Trash. Per ripristinare trascina in Photos; il cestino si svuota nell'app."),
             ("Qui non si può aggiungere nulla ({n})", "Shared e Trash sono di sola lettura. Trascina le foto in Photos o nella cartella di un album."),
+            ("Sostituito con la tua modifica ({n})", "L'originale è nel cestino di Proton."),
+            ("Modifica salvata come copia ({n})", "Non è stato possibile sostituire l'originale, quindi ci sono entrambi."),
+            ("Modifica non caricata ({n})", "Il file modificato resta nella cartella; la foto in Proton non cambia."),
+            ("Modifica salvata come nuova foto ({n})", "Nel frattempo la foto è stata cambiata su un altro dispositivo, quindi la tua modifica resta accanto."),
+            ("Modifica non caricata ({n})", "Nessun tentativo è riuscito. Il file modificato resta nella cartella; salvalo di nuovo se serve."),
         ],
         "nl" => [
             ("Naar de Proton-prullenbak verplaatst ({n})", "Was dat een vergissing? Herstel vanuit Trash."),
@@ -120,6 +163,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Hersteld uit de prullenbak ({n})", "De foto's staan weer in Photos."),
             ("In de Proton-prullenbak gebleven ({n})", "Uit Trash wordt in Bestanden niets verwijderd. Sleep naar Photos om te herstellen; legen doe je in de app."),
             ("Hier kan niets worden toegevoegd ({n})", "Shared en Trash zijn alleen-lezen. Zet foto's in Photos of in een albummap."),
+            ("Vervangen door je bewerking ({n})", "Het origineel staat in de Proton-prullenbak."),
+            ("Bewerking als kopie opgeslagen ({n})", "Het origineel kon niet worden vervangen, dus beide staan er."),
+            ("Bewerking niet geüpload ({n})", "Het gewijzigde bestand blijft in de map; de foto in Proton is ongewijzigd."),
+            ("Bewerking opgeslagen als nieuwe foto ({n})", "De foto is intussen op een ander apparaat gewijzigd, dus je bewerking blijft ernaast bewaard."),
+            ("Bewerking definitief niet geüpload ({n})", "Ook na meerdere pogingen niet. Het gewijzigde bestand blijft in de map; sla het opnieuw op als het nog nodig is."),
         ],
         "pl" => [
             ("Przeniesiono do kosza Proton ({n})", "Jeśli to pomyłka, przywróć z Trash."),
@@ -129,6 +177,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Przywrócono z kosza ({n})", "Zdjęcia znów są w Photos."),
             ("Pozostało w koszu Proton ({n})", "W Plikach nic nie jest usuwane z Trash. Aby przywrócić, przeciągnij do Photos; kosz opróżnisz w aplikacji."),
             ("Tu nie można nic dodać ({n})", "Shared i Trash są tylko do odczytu. Upuść zdjęcia w Photos lub w folderze albumu."),
+            ("Zastąpiono Twoją edycją ({n})", "Oryginał jest w koszu Proton."),
+            ("Edycję zapisano jako kopię ({n})", "Nie udało się zastąpić oryginału, więc są oba."),
+            ("Nie przesłano edycji ({n})", "Zmieniony plik zostaje w folderze, a zdjęcie w Proton się nie zmienia."),
+            ("Edycja zapisana jako nowe zdjęcie ({n})", "Zdjęcie zostało w międzyczasie zmienione na innym urządzeniu, więc twoja edycja jest zachowana obok."),
+            ("Edycja ostatecznie nie została przesłana ({n})", "Kilka prób się nie udało. Zmieniony plik zostaje w folderze; zapisz go ponownie, jeśli jest potrzebny."),
         ],
         "cs" => [
             ("Přesunuto do koše Proton ({n})", "Pokud to byla chyba, obnovte je z Trash."),
@@ -138,6 +191,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Obnoveno z koše ({n})", "Fotky jsou zpět v Photos."),
             ("Zůstalo v koši Proton ({n})", "Ze složky Trash se v Souborech nic nemaže. Pro obnovení přetáhněte do Photos; koš vyprázdníte v aplikaci."),
             ("Sem nelze nic přidat ({n})", "Shared a Trash jsou jen pro čtení. Fotky přetáhněte do Photos nebo do složky alba."),
+            ("Nahrazeno vaší úpravou ({n})", "Originál je v koši Proton."),
+            ("Úprava uložena jako kopie ({n})", "Originál nešlo nahradit, takže zůstávají oba."),
+            ("Úprava nenahrána ({n})", "Změněný soubor zůstává ve složce a fotka v Protonu je beze změny."),
+            ("Úprava uložena jako nová fotka ({n})", "Fotka byla mezitím změněna na jiném zařízení, takže tvoje úprava zůstala vedle ní."),
+            ("Úprava nakonec nebyla nahrána ({n})", "Ani po několika pokusech to nešlo. Změněný soubor zůstává ve složce; ulož ho znovu, pokud je potřeba."),
         ],
         "sk" => [
             ("Presunuté do koša Proton ({n})", "Ak to bola chyba, obnovte ich z Trash."),
@@ -147,6 +205,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Obnovené z koša ({n})", "Fotky sú späť v Photos."),
             ("Zostalo v koši Proton ({n})", "Z priečinka Trash sa v Súboroch nič nemaže. Na obnovenie potiahnite do Photos; kôš vyprázdnite v aplikácii."),
             ("Sem nemožno nič pridať ({n})", "Shared a Trash sú len na čítanie. Fotky potiahnite do Photos alebo do priečinka albumu."),
+            ("Nahradené vašou úpravou ({n})", "Originál je v koši Proton."),
+            ("Úprava uložená ako kópia ({n})", "Originál sa nedal nahradiť, takže zostávajú oba."),
+            ("Úprava nenahraná ({n})", "Zmenený súbor zostáva v priečinku a fotka v Protone je bez zmeny."),
+            ("Úprava uložená ako nová fotka ({n})", "Fotka sa medzitým zmenila na inom zariadení, preto tvoja úprava zostala vedľa nej."),
+            ("Úprava napokon nebola nahraná ({n})", "Ani po niekoľkých pokusoch to nešlo. Zmenený súbor zostáva v priečinku; ulož ho znova, ak je potrebný."),
         ],
         "sl" => [
             ("Premaknjeno v Protonov koš ({n})", "Če je bila pomota, jih obnovite iz Trash."),
@@ -156,6 +219,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Obnovljeno iz koša ({n})", "Fotografije so spet v Photos."),
             ("Ostalo v Protonovem košu ({n})", "Iz mape Trash se v Datotekah nič ne izbriše. Za obnovitev povlecite v Photos; koš izpraznite v aplikaciji."),
             ("Sem ni mogoče ničesar dodati ({n})", "Shared in Trash sta samo za branje. Fotografije spustite v Photos ali v mapo albuma."),
+            ("Zamenjano z vašim urejanjem ({n})", "Izvirnik je v Protonovem košu."),
+            ("Urejanje shranjeno kot kopija ({n})", "Izvirnika ni bilo mogoče zamenjati, zato sta tu oba."),
+            ("Urejanje ni naloženo ({n})", "Spremenjena datoteka ostane v mapi, fotografija v Protonu je nespremenjena."),
+            ("Urejanje shranjeno kot nova fotografija ({n})", "Fotografija je bila medtem spremenjena v drugi napravi, zato je tvoje urejanje ohranjeno ob njej."),
+            ("Urejanje dokončno ni bilo naloženo ({n})", "Tudi po več poskusih ni uspelo. Spremenjena datoteka ostane v mapi; po potrebi jo shrani znova."),
         ],
         _ => [
             ("Moved to the Proton trash ({n})", "If that was a mistake, restore from Trash."),
@@ -165,6 +233,11 @@ pub(crate) fn notice_text(lang: &str, notice: &Notice) -> (&'static str, &'stati
             ("Restored from the trash ({n})", "The photos are back in Photos."),
             ("Kept in the Proton trash ({n})", "Nothing is deleted from Trash in Files. To restore, drag into Photos; empty the trash in the app."),
             ("Nothing can be added here ({n})", "Shared and Trash are read-only. Drop photos into Photos or an album's folder."),
+            ("Replaced with your edit ({n})", "The original is in the Proton trash."),
+            ("Your edit is saved as a copy ({n})", "The original could not be replaced, so both are in the library."),
+            ("Edit not uploaded ({n})", "The changed file stays in the folder and the photo in Proton is unchanged."),
+            ("Saved as a new photo ({n})", "The photo was changed on another device meanwhile, so your edit is kept beside it."),
+            ("Edit not uploaded after several tries ({n})", "The changed file stays in the folder. Save it again if you still want it uploaded."),
         ],
     };
     table[i]
@@ -347,6 +420,11 @@ mod tests {
             Notice::Restored,
             Notice::TrashKept,
             Notice::ReadOnly,
+            Notice::Replaced,
+            Notice::EditCopied,
+            Notice::EditNotTaken,
+            Notice::EditConflict,
+            Notice::EditGaveUp,
         ];
         for lang in ["en", "hu", "de", "es", "fr", "it", "nl", "pl", "cs", "sk", "sl", "xx"] {
             for notice in &notices {
@@ -387,6 +465,17 @@ mod tests {
             notice_lines("en", &Notice::NotMedia, 2),
             ("2 files skipped: not a photo or video".to_string(), String::new())
         );
+    }
+
+    #[test]
+    fn an_edit_saved_over_a_photo_says_what_became_of_it() {
+        assert_eq!(
+            notice_lines("en", &Notice::Replaced, 2),
+            ("Replaced with your edit (2)".to_string(), "The original is in the Proton trash.".to_string())
+        );
+        assert_eq!(notice_lines("hu", &Notice::EditNotTaken, 1).0, "A szerkesztés nem lett feltöltve (1)");
+        assert_eq!(notice_lines("en", &Notice::EditConflict, 1).0, "Saved as a new photo (1)");
+        assert_eq!(notice_lines("de", &Notice::EditGaveUp, 2).0, "Bearbeitung endgültig nicht hochgeladen (2)");
     }
 
     #[test]

@@ -38,6 +38,7 @@ import { Confirm } from "./components/Confirm";
 import { rpc } from "./lib/rpc";
 import { requestSignOut } from "./lib/signOut";
 import { applyTheme, type ThemeMode } from "./lib/theme";
+import { setSeasonalLogo } from "./lib/seasonalLogo";
 import { useT, useTn } from "./lib/i18n";
 import "./styles/App.css";
 import { hasOsLock, isMac, isWindows } from "./lib/platform";
@@ -208,7 +209,8 @@ function App() {
         const raw = await invoke<string | null>("store_get", { name: "settings" });
         if (raw) {
           const s = JSON.parse(raw);
-          applyTheme((s.theme as ThemeMode) ?? "dark", s.palette, s.amoled === true);
+          applyTheme((s.theme as ThemeMode) ?? "dark", s.palette, s.amoled === true, false);
+          setSeasonalLogo(s.seasonalLogo !== false);
         }
       } catch {
         /* keep the default dark theme */

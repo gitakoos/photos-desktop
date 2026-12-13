@@ -52,6 +52,7 @@ import { embedCaptureDate } from "./embedDate.ts";
 import { hostNotice } from "./hostCall.ts";
 import { validPlace, type GpsPlace } from "./embedGps.ts";
 import { placeInFile } from "./placeInFile.ts";
+import { withReplacesMarker } from "./replacesMarker.ts";
 import { applyMeta, canEditMeta, parseMetaChange, readTextMeta, type MetaChange, type TextMeta } from "./metaEdit.ts";
 import { downloadWhole } from "./viewerMeta.ts";
 import { dateFromName } from "./nameDate.ts";
@@ -730,7 +731,10 @@ export async function replaceOne(deps: DateEditDeps, e: QueueEntry, save: () => 
             ...(modified > 0 ? { modificationTime: new Date(modified) } : {}),
             ...(captureMs > 0 ? { captureTime: new Date(captureMs) } : {}),
             tags,
-            additionalMetadata: claimFor(revision?.claimedAdditionalMetadata, newDate, captureMs, newPlace ? (e.place ?? null) : undefined, strip ?? null),
+            additionalMetadata: withReplacesMarker(
+              claimFor(revision?.claimedAdditionalMetadata, newDate, captureMs, newPlace ? (e.place ?? null) : undefined, strip ?? null),
+              e.uid,
+            ),
           },
           stopUpload.signal,
         ),

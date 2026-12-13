@@ -26,6 +26,7 @@ import {
   LOOK_EVERY_MS,
   LOOK_GAP_MS,
   RETRY_AFTER_MS,
+  nextRoundAfterMs,
   ROUND_EVERY_MS,
   SAVE_AFTER_MS,
   SavedCopies,
@@ -151,10 +152,10 @@ describe("the shared backup", () => {
     log.length = 0;
     await backup.backUpNow();
     expect(log).toEqual(["read", "save labels (all)", "save search (all)"]);
-    // The copy opens on the next round, a couple of minutes on, and is written then.
+    // The copy opens on the next retry, which waits longer after the second failure in a row, and is written then.
     readFinds({ unreadable: 0, held: [] });
     log.length = 0;
-    timers.advance(RETRY_AFTER_MS);
+    timers.advance(2 * RETRY_AFTER_MS);
     await settle();
     expect(log).toEqual(["read", "save faces"]);
     expect(backup.getStatus().failed).toBe(false);
@@ -186,6 +187,32 @@ describe("the shared backup", () => {
     await settle();
     expect(log).toEqual(["read", "save labels"]);
     expect(backup.getStatus().failed).toBe(false);
+  });
+
+  it("waits longer after each failed round in a row, up to the half hour", () => {
+    expect([1, 2, 3, 4, 5, 6].map(nextRoundAfterMs)).toEqual([
+      2 * 60_000, 4 * 60_000, 8 * 60_000, 16 * 60_000, 30 * 60_000, 30 * 60_000,
+    ]);
+  });
+
+  it("runs the next round at the half hour when nothing failed", () => {
+    expect(nextRoundAfterMs(0)).toBe(ROUND_EVERY_MS);
+  });
+
+  it("after a second failed round in a row, waits twice as long before the next", async () => {
+    const { backup, log, failRead, timers } = setup();
+    failRead(true);
+    backup.setOn(true);
+    await settle();
+    timers.advance(RETRY_AFTER_MS);
+    await settle();
+    log.length = 0;
+    timers.advance(RETRY_AFTER_MS);
+    await settle();
+    expect(log).toEqual([]);
+    timers.advance(RETRY_AFTER_MS);
+    await settle();
+    expect(log).toContain("read");
   });
 
   it("backs up now with the automatic backup off: reads first, then writes every part", async () => {
@@ -372,7 +399,7 @@ describe("the quick look at the other devices' copies", () => {
     expect(log).toEqual(["read"]);
     failRead(false);
     log.length = 0;
-    timers.advance(RETRY_AFTER_MS);
+    timers.advance(2 * RETRY_AFTER_MS);
     await settle();
     await settle();
     expect(log.filter((l) => l === "read").length).toBe(1);

@@ -74,6 +74,7 @@ import {
   type SentCopy,
 } from "./dateEdit.ts";
 import { activeRevisionOf, nodeName, toMillis } from "./nodes.ts";
+import { withReplacesMarker } from "./replacesMarker.ts";
 import { readSealedOrSetAside, storeDir, writeSealedAtomic } from "./store.ts";
 import { openDownloader } from "./downloadSlots.ts";
 import { untilIdle } from "./stallGuard.ts";
@@ -255,7 +256,7 @@ export async function compressOne(
         ...(modified > 0 ? { modificationTime: new Date(modified) } : {}),
         ...(captureMs > 0 ? { captureTime: new Date(captureMs) } : {}),
         tags,
-        additionalMetadata: scaledClaim(revision?.claimedAdditionalMetadata, copy.scale),
+        additionalMetadata: withReplacesMarker(scaledClaim(revision?.claimedAdditionalMetadata, copy.scale), e.uid),
       };
       const uploader: any = await untilIdle(
         "getFileUploader",

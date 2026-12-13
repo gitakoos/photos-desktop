@@ -87,7 +87,7 @@ pub(super) fn free_check(answer: Option<&serde_json::Value>, uid: &str) -> FreeC
 
 #[derive(Default)]
 struct State {
-    queue: VecDeque<(String, PathBuf, Stamp)>,
+    queue: VecDeque<Wanted>,
     queued: HashSet<String>,
     /// Copies already found changed here or with no digest to check against, by path, with
     /// the photo and the stamp they had then.
@@ -112,8 +112,22 @@ fn wanted(st: &State, key: &str, uid: &str, stamp: Stamp) -> bool {
     !st.queued.contains(key) && st.settled.get(key).is_none_or(|(was, at)| was != uid || *at != stamp)
 }
 
+/// Where a copy handed to the checker came from, which says what a change found in it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Origin {
+    /// Already this photo's copy: a change in it is an edit made here.
+    Copy,
+    /// An ordinary file just taken up as the copy: a change in it is never sent up as this photo's edit.
+    Taken,
+    /// A copy downloaded right now, held open by a program: what it holds is left to the watcher.
+    Download,
+}
+
+/// A copy waiting to be checked: its photo, path and stamp, and where it came from.
+pub(super) type Wanted = (String, PathBuf, Stamp, Origin);
+
 /// A copy of `uid` at `path` that holds its data but is out of sync, for the checker.
-pub(super) fn want(app: &tauri::AppHandle, path: &Path, uid: &str, stamp: Stamp) {
+pub(super) fn want(app: &tauri::AppHandle, path: &Path, uid: &str, stamp: Stamp, origin: Origin) {
     let (lock, wake) = state();
     let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
     let k = key(path);
@@ -121,7 +135,7 @@ pub(super) fn want(app: &tauri::AppHandle, path: &Path, uid: &str, stamp: Stamp)
         return;
     }
     st.queued.insert(k);
-    st.queue.push_back((uid.to_string(), path.to_path_buf(), stamp));
+    st.queue.push_back((uid.to_string(), path.to_path_buf(), stamp, origin));
     if !st.started {
         st.started = true;
         let app = app.clone();
@@ -151,28 +165,28 @@ fn run(app: tauri::AppHandle) {
                 st = wake.wait(st).unwrap_or_else(|p| p.into_inner());
             }
             let n = st.queue.len().min(BATCH);
-            let batch: Vec<(String, PathBuf, Stamp)> = st.queue.drain(..n).collect();
+            let batch: Vec<Wanted> = st.queue.drain(..n).collect();
             (batch, st.generation)
         };
         check_batch(&app, &batch, generation);
         let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
-        for (_, path, _) in &batch {
+        for (_, path, _, _) in &batch {
             st.queued.remove(&key(path));
         }
     }
 }
 
-fn check_batch(app: &tauri::AppHandle, batch: &[(String, PathBuf, Stamp)], generation: u64) {
+fn check_batch(app: &tauri::AppHandle, batch: &[Wanted], generation: u64) {
     let usable = || {
         super::show_in_explorer_enabled() && !super::detaching() && super::sync_root_available()
     };
     if !usable() {
         return;
     }
-    let uids: Vec<&String> = batch.iter().map(|(uid, _, _)| uid).collect();
+    let uids: Vec<&String> = batch.iter().map(|(uid, _, _, _)| uid).collect();
     let answer = crate::sidecar_rpc(app, "mountDigests", serde_json::json!({ "uids": uids })).ok();
     let (mut in_sync, mut changed, mut without) = (0usize, 0usize, 0usize);
-    for (uid, path, stamp) in batch {
+    for (uid, path, stamp, origin) in batch {
         if !usable() || state().0.lock().unwrap_or_else(|p| p.into_inner()).generation != generation {
             return;
         }
@@ -184,6 +198,11 @@ fn check_batch(app: &tauri::AppHandle, batch: &[(String, PathBuf, Stamp)], gener
                 }
                 Checked::Differs => {
                     changed += 1;
+                    match origin {
+                        Origin::Copy => crate::explorer_sync::changed_here(app, path, uid),
+                        Origin::Taken => crate::explorer_sync::not_an_edit(app, path, uid),
+                        Origin::Download => {}
+                    }
                     true
                 }
                 Checked::NotChecked => false,

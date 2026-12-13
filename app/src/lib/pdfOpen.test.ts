@@ -21,7 +21,8 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PDF_PAGES_MAX, PDF_TIMED_OUT, shownPages, withTimeout } from "./pdfOpen";
+import { PasswordException } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { PDF_PAGES_MAX, PDF_TIMED_OUT, pdfLockOf, shownPages, withTimeout } from "./pdfOpen";
 
 describe("the pages of a PDF shown", () => {
   it("shows every page of an ordinary file", () => {
@@ -57,5 +58,17 @@ describe("a step of opening or drawing a PDF", () => {
 
   it("passes on a step's own failure", async () => {
     await expect(withTimeout(Promise.reject(new Error("broken")), 1000)).rejects.toThrow("broken");
+  });
+});
+
+describe("a PDF that will not open", () => {
+  it("asks for the password of a locked one, and says so when the one given was wrong", () => {
+    expect(pdfLockOf(new PasswordException("No password given", 1))).toBe("needed");
+    expect(pdfLockOf(new PasswordException("Incorrect Password", 2))).toBe("wrong");
+  });
+
+  it("is not taken as locked when it is broken", () => {
+    expect(pdfLockOf(new Error("Invalid PDF structure"))).toBeNull();
+    expect(pdfLockOf(null)).toBeNull();
   });
 });

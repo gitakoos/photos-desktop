@@ -24,10 +24,10 @@
 // session-aware HTTP client the Drive SDK consumes.
 
 import { updateServerTimeWithUpdateTimestamp } from "@protontech/crypto/serverTime";
-import { Agent } from "undici";
 import { isTransient } from "./transient.ts";
 import { diag } from "./diag.ts";
 import { tokenTag } from "./sessionLock.ts";
+import { pinnedAgent } from "./tlsPins.ts";
 
 export const BASE_URL = "https://drive-api.proton.me";
 // Mirror the Android app's proven appVersion exactly. The underscore form passes
@@ -48,6 +48,7 @@ export function userAgentFor(platform: NodeJS.Platform): string {
 export const USER_AGENT = userAgentFor(process.platform);
 
 const API_ORIGIN = new URL(BASE_URL).origin;
+const apiAgent = pinnedAgent();
 
 /**
  * The server's own time from a response: `x-pm-date` is the authoritative one, the standard
@@ -145,7 +146,8 @@ async function apiFetch(
     headers,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
     signal: AbortSignal.timeout(API_TIMEOUT_MS),
-  }).catch((e: Error) => {
+    dispatcher: apiAgent,
+  } as RequestInit).catch((e: Error) => {
     throw e.name === "TimeoutError" ? new Error("Proton did not answer in time") : e;
   });
   noteServerTime(BASE_URL + path, res, requestStartedAt);
@@ -223,7 +225,8 @@ export async function refreshSession(uid: string, refreshToken: string): Promise
       RedirectURI: "https://protonmail.ch",
       State: "resume",
     }),
-  });
+    dispatcher: apiAgent,
+  } as RequestInit);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const json: any = await res.json().catch(() => ({}));
   if (!res.ok || (json?.Code && json.Code !== 1000)) {
@@ -274,7 +277,7 @@ function attemptSignal(timeoutMs: number, caller?: AbortSignal): AbortSignal | u
  * applies, and its answer to a block that runs past it is to send one block at a time.
  */
 export const STORAGE_AGENT_OPTIONS = { headersTimeout: 0 } as const;
-const storageAgent = new Agent(STORAGE_AGENT_OPTIONS);
+const storageAgent = pinnedAgent(STORAGE_AGENT_OPTIONS);
 
 /** A block upload that took this long says the uplink, not the server, sets the pace. */
 export const SLOW_BLOCK_MS = 120_000;
@@ -396,7 +399,8 @@ export function makeSdkHttpClient(
           headers,
           body: req.json ? JSON.stringify(req.json) : req.body,
           signal: attemptSignal(req.timeoutMs, req.signal),
-        });
+          dispatcher: apiAgent,
+        } as RequestInit);
       });
     },
     async fetchBlob(req: {

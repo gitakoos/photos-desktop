@@ -88,6 +88,8 @@ export type VideoSource = {
   broken?(): boolean;
   /** True once it must never be played (its signature did not check out). */
   refused?(): boolean;
+  /** The most it holds in memory at once, when that is less than its size. */
+  heldBytes?: number;
 };
 
 /** How much is handed to the server's response at once. */
@@ -480,6 +482,7 @@ export class OpenVideos {
       close: () => v.close?.(),
       broken: () => v.broken?.() ?? false,
       refused: () => v.refused?.() ?? false,
+      heldBytes: v.heldBytes,
       async *read(start, end, gone) {
         entry.reading++;
         try {
@@ -505,11 +508,12 @@ export class OpenVideos {
     const entries = [...this.open];
     const newest = entries[entries.length - 1]?.[0];
     let total = 0;
-    for (const [, e] of entries) total += e.opened?.size ?? 0;
+    const held = (v: VideoSource) => v.heldBytes ?? v.size;
+    for (const [, e] of entries) total += e.opened ? held(e.opened) : 0;
     for (const [uid, e] of entries) {
       if (total <= this.keptBytes) break;
       if (uid === newest || e.reading > 0 || !e.opened) continue;
-      total -= e.opened.size;
+      total -= held(e.opened);
       this.drop(uid);
     }
   }

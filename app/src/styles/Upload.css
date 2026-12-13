@@ -297,7 +297,7 @@
 .up-chip.done {
   --dot: var(--status-synced);
 }
-.up-chip.waiting {
+.up-chip.uploading {
   --dot: var(--accent);
 }
 .up-chip.failed {

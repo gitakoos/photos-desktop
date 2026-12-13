@@ -38,6 +38,7 @@ export const SELECTION_BAR_ORDER = [
   "compress",
   "setCover",
   "download",
+  "downloadZip",
   "freeUp",
   "offlineAdd",
   "offlineRemove",

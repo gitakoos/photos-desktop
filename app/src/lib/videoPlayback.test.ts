@@ -27,12 +27,15 @@ import {
   afterTrouble,
   convertedUrl,
   firstStep,
+  fitsWhole,
   isFormatError,
   nativeMayPlay,
   nextStep,
   playsHevc,
   playsWithoutPicture,
+  releaseMedia,
   seekTo,
+  startsOnLoad,
 } from "./videoPlayback";
 
 const chromium = (type: string) => (/^video\/(mp4|webm)/.test(type) ? "maybe" : "");
@@ -134,6 +137,10 @@ describe("the converted copy's address", () => {
   it("never asks for a start before the beginning", () => {
     expect(convertedUrl("b", "converted", -3, false)).toBe("b?ss=0.000");
   });
+
+  it("carries the sound track and the subtitle to draw in", () => {
+    expect(convertedUrl("b", "converted", 4, false, "a=1&sub=2")).toBe("b?ss=4.000&a=1&sub=2");
+  });
 });
 
 describe("what sends a video down the ladder", () => {
@@ -147,5 +154,60 @@ describe("what sends a video down the ladder", () => {
   it("or a video playing with no picture", () => {
     expect(playsWithoutPicture({ videoWidth: 0, videoHeight: 0 })).toBe(true);
     expect(playsWithoutPicture({ videoWidth: 1920, videoHeight: 1080 })).toBe(false);
+  });
+});
+
+describe("a video loaded after a track switch", () => {
+  it("starts when nothing was switched", () => {
+    expect(startsOnLoad(null, "b?ss=0")).toBe(true);
+  });
+
+  it("keeps playing when it was playing at the switch", () => {
+    expect(startsOnLoad({ from: "b", playing: true }, "b?ss=40.000&a=1")).toBe(true);
+  });
+
+  it("stays paused when it was paused at the switch", () => {
+    expect(startsOnLoad({ from: "b", playing: false }, "b?ss=40.000&a=1")).toBe(false);
+  });
+
+  it("starts as usual when the switch left the same address playing", () => {
+    expect(startsOnLoad({ from: "b", playing: false }, "b")).toBe(true);
+  });
+});
+
+describe("a video fetched whole when nothing else plays it", () => {
+  it("is one of 150 MiB or less", () => {
+    expect(fitsWhole(1)).toBe(true);
+    expect(fitsWhole(150 * 1024 * 1024)).toBe(true);
+  });
+
+  it("is never one over 150 MiB, such as a 40-minute episode", () => {
+    expect(fitsWhole(150 * 1024 * 1024 + 1)).toBe(false);
+    expect(fitsWhole(4_563_380_890)).toBe(false);
+  });
+
+  it("is never one whose size is unknown", () => {
+    expect(fitsWhole(null)).toBe(false);
+    expect(fitsWhole(undefined)).toBe(false);
+    expect(fitsWhole(0)).toBe(false);
+  });
+});
+
+describe("a video element let go of", () => {
+  it("stops, drops its address and reloads, which ends its download", () => {
+    const calls: string[] = [];
+    const video = {
+      pause: () => calls.push("pause"),
+      removeAttribute: (name: string) => calls.push(`remove ${name}`),
+      load: () => calls.push("load"),
+    } as unknown as HTMLMediaElement;
+
+    releaseMedia(video);
+
+    expect(calls).toEqual(["pause", "remove src", "load"]);
+  });
+
+  it("is nothing to do when there was no element", () => {
+    expect(() => releaseMedia(null)).not.toThrow();
   });
 });

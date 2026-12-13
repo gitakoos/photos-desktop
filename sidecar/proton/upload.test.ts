@@ -45,10 +45,16 @@ import {
   photoTagsFor,
   planGroups,
   startDropUpload,
+  dropState,
+  withdrawPendingDrop,
   startUpload,
   takeDropReplaced,
   statusRows,
   thumbnailPair,
+  uploadWeights,
+  compressShare,
+  transferShare,
+  UPLOAD_FILE_WEIGHT_BYTES,
   type UploadItem,
   type UploadStatus,
 } from "./upload.ts";
@@ -242,6 +248,21 @@ describe("a drop with nothing to upload", () => {
     expect(status.items.map((i) => i.name)).toContain("clip.ts");
     expect(status.items.map((i) => i.name)).not.toContain("index.ts");
     expect(status.items.map((i) => i.name)).not.toContain("types.mts");
+  });
+});
+
+describe("a file queued to upload", () => {
+  it("carries its size from the moment it is queued", async () => {
+    const tree = join(work, "sized");
+    mkdirSync(tree, { recursive: true });
+    await writeJpeg(join("sized", "one.jpg"), 40);
+    const { photos } = recordingPhotos();
+
+    startUpload(photos, [tree]);
+    const status = await settle();
+
+    const item = status.items.find((i) => i.name === "one.jpg");
+    expect(item?.bytes).toBe(statSync(join(tree, "one.jpg")).size);
   });
 });
 
@@ -643,6 +664,57 @@ describe("a drop onto the file-manager drive", () => {
     expect(existsSync(path)).toBe(true);
   });
 
+  it("tells which photo a staged copy went up as, and which failed", async () => {
+    const path = await stage("state-done.jpg", 37);
+    const { photos } = albumPhotos();
+
+    startDropUpload(photos, [path]);
+    await settle();
+
+    expect(dropState(path)).toEqual({ state: "done", uid: "uid-1" });
+    expect(dropState(join(work, "pfp-drop", "never", "x.jpg"))).toBeNull();
+  });
+
+  it("tells a staged copy whose upload failed", async () => {
+    const path = await stage("state-failed.jpg", 38);
+    const { photos } = albumPhotos();
+    photos.getFileUploader = async () => {
+      throw new Error("network down");
+    };
+
+    startDropUpload(photos, [path]);
+    await settle();
+
+    expect(dropState(path)).toEqual({ state: "failed" });
+  });
+
+  it("takes a staged copy out of the queue for a newer save only while its upload has not begun", async () => {
+    const first = await stage("busy.jpg", 39);
+    const second = await stage("queued.jpg", 40);
+    const { photos } = albumPhotos();
+    const send = photos.getFileUploader;
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    photos.getFileUploader = async (...args: any[]) => {
+      await gate;
+      return (send as any)(...args);
+    };
+
+    startDropUpload(photos, [first]);
+    startDropUpload(photos, [second]);
+    const withdrawnBusy = withdrawPendingDrop(first);
+    const withdrawnQueued = withdrawPendingDrop(second);
+    release();
+    const status = await settle();
+
+    expect(withdrawnBusy).toBe(false);
+    expect(withdrawnQueued).toBe(true);
+    expect(status.done).toBe(1);
+    expect(status.skipped).toBe(1);
+    expect(dropState(second)).toEqual({ state: "withdrawn" });
+    expect(existsSync(second)).toBe(true);
+  });
+
   it("leaves a duplicate dropped on the timeline where it already is", async () => {
     const path = await stage("dup-timeline.jpg", 33);
     const { photos, added } = albumPhotos();
@@ -1006,6 +1078,72 @@ describe("where and on what a photo was taken", () => {
   });
 });
 
+describe("the weight the window's progress is measured by", () => {
+  const GB = 1024 ** 3;
+
+  it("weighs each file by its bytes plus a fixed share, and a file going up by its share", () => {
+    const items: UploadItem[] = [
+      { name: "a.jpg", album: null, status: "done", bytes: 5_000_000 },
+      { name: "b.mkv", album: null, status: "uploading", bytes: 4 * GB, size: 4 * GB, sent: 2 * GB, share: 0.5 },
+      { name: "c.jpg", album: null, status: "pending", bytes: 5_000_000 },
+    ];
+
+    expect(uploadWeights(items)).toEqual({ weightTotal: 4_317_550_208, weightDone: 2_158_775_104 });
+  });
+
+  it("counts failed and already-there files as finished", () => {
+    const items: UploadItem[] = [
+      { name: "a", album: null, status: "failed", bytes: 10 },
+      { name: "b", album: null, status: "skipped", bytes: 20 },
+    ];
+
+    expect(uploadWeights(items)).toEqual({ weightTotal: 8_388_638, weightDone: 8_388_638 });
+  });
+
+  it("gives a file whose size could not be read the fixed share", () => {
+    expect(uploadWeights([{ name: "a", album: null, status: "pending" }])).toEqual({ weightTotal: UPLOAD_FILE_WEIGHT_BYTES, weightDone: 0 });
+  });
+
+  it("counts nothing for a file going up that has no share yet", () => {
+    expect(uploadWeights([{ name: "a", album: null, status: "uploading", bytes: 1000 }])).toEqual({ weightTotal: 4_195_304, weightDone: 0 });
+  });
+});
+
+describe("a file's share of its own upload", () => {
+  it("runs from the start to the compressed start while a lighter copy is made", () => {
+    expect(compressShare(0)).toBeCloseTo(0.03);
+    expect(compressShare(0.5)).toBeCloseTo(0.24);
+    expect(compressShare(1)).toBeCloseTo(0.45);
+  });
+
+  it("stays within the compression step for a value past its ends", () => {
+    expect(compressShare(-1)).toBeCloseTo(0.03);
+    expect(compressShare(2)).toBeCloseTo(0.45);
+  });
+
+  it("moves half way through the send step once every byte is read and none sent", () => {
+    expect(transferShare(false, 100, 0, 100)).toBeCloseTo(0.49);
+  });
+
+  it("stops short of the whole once every byte is sent, leaving the commit", () => {
+    expect(transferShare(false, 100, 100, 100)).toBeCloseTo(0.95);
+    expect(transferShare(true, 100, 100, 100)).toBeCloseTo(0.95);
+  });
+
+  it("starts after the compression step for a file that was compressed", () => {
+    expect(transferShare(true, 0, 0, 100)).toBeCloseTo(0.45);
+    expect(transferShare(true, 50, 0, 100)).toBeCloseTo(0.575);
+  });
+
+  it("counts bytes sent as read when the read count lags behind", () => {
+    expect(transferShare(false, 0, 50, 100)).toBeCloseTo(0.49);
+  });
+
+  it("is the start for a file of no known size", () => {
+    expect(transferShare(false, 0, 0, 0)).toBeCloseTo(0.03);
+  });
+});
+
 describe("the rows a status reading carries", () => {
   const row = (name: string, status: UploadItem["status"]): UploadItem => ({ name, album: null, status });
 
@@ -1158,6 +1296,37 @@ describe("a slow line", () => {
     const item = status.items.find((i) => i.name === "progress.jpg")!;
     expect(item.size).toBeGreaterThan(0);
     expect(item.sent).toBe(item.size);
+  });
+
+  it("moves a file's share while its bytes are read, before any block is sent", async () => {
+    const photo = await writeJpeg("read-share.jpg", 120);
+    const { photos } = recordingPhotos();
+    const shares: number[] = [];
+    const shareNow = () => getUploadStatus().items.find((i) => i.name === "read-share.jpg")!.share ?? 0;
+    photos.getFileUploader = async () => ({
+      uploadFromStream: async (stream: ReadableStream, _thumbs: unknown[], onProgress?: (sent: number) => void) => {
+        shares.push(shareNow());
+        let size = 0;
+        const reader = stream.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+        }
+        shares.push(shareNow());
+        onProgress?.(size);
+        shares.push(shareNow());
+        return { completion: async () => ({ nodeUid: "uid-read-share" }) };
+      },
+    });
+
+    startUpload(photos, [photo]);
+    const status = await settle();
+
+    expect(status.done).toBe(1);
+    expect(shares[0]).toBeCloseTo(0.03);
+    expect(shares[1]).toBeCloseTo(0.49);
+    expect(shares[2]).toBeCloseTo(0.95);
   });
 });
 

@@ -43,6 +43,7 @@ import { formatBytes, locale } from "../lib/format";
 import { downloadMessage, downloadPhotos, type SaveProgress } from "../lib/download";
 import { pinOffline, unpinOffline, watchOffline } from "../lib/offline";
 import { DownloadProgress } from "../components/DownloadProgress";
+import { useZipSave } from "../components/ZipSave";
 import { Avatar } from "../components/Avatar";
 import { ProfileMenu, type Account } from "../components/ProfileMenu";
 import { Sidebar, type Activity, type SidebarEntry, type SidebarSection } from "../components/Sidebar";
@@ -52,6 +53,7 @@ import { SearchField, TopStrip, type SearchPill, type SearchSuggestion } from ".
 import { foldPhrase, termAtEnd, termsStartedAtEnd, wordForms, type SearchTerm } from "../lib/searchTerms";
 import { Settings, DEFAULT_SETTINGS, type AppSettings, type Category as SettingsCategory } from "./Settings";
 import { applyTheme } from "../lib/theme";
+import { setSeasonalLogo } from "../lib/seasonalLogo";
 import { Albums, type Album } from "./Albums";
 import {
   readAlbumLayout,
@@ -90,6 +92,7 @@ import {
   ComputerIcon,
   ContentCopyIcon,
   DownloadIcon,
+  ZipIcon,
   FaceIcon,
   FolderOpenIcon,
   UploadArrowIcon,
@@ -141,7 +144,10 @@ import {
   SortIcon,
   TextIcon,
 } from "../components/icons";
-import { dateLabel, inDate, type DateQuery } from "../lib/dateQuery";
+import { applyDate, dateLabel, inDate, type DateQuery } from "../lib/dateQuery";
+import { datePhrases } from "../lib/relativeDates";
+import { weekStart } from "../lib/calendarDays";
+import { en } from "../lib/locales/en";
 import { pickForUpload, Upload } from "../components/Upload";
 import {
   CollectionPage,
@@ -217,7 +223,8 @@ import { useLocalFaces } from "../hooks/useLocalFaces";
 import { usePhotoText } from "../hooks/usePhotoText";
 import { useComputerSyncNotice } from "../hooks/useComputerSync";
 import { driveReadKinds, migrateSettings, peopleOnOffer, searchFromCopiesOnly, searchOnOffer } from "../lib/driveModel";
-import { inTimelineOrder, isScanSpeed, scanBusy, statusLine, type PersonView } from "../lib/localFaces";
+import { driveBackupPromptItems, driveBackupPromptPossible, type DriveBackupItem } from "../lib/driveBackupPrompt";
+import { inTimelineOrder, isScanSpeed, nameableInTimeline, scanBusy, statusLine, type PersonView } from "../lib/localFaces";
 import { PersonActions, PersonPicker } from "../components/PersonActions";
 import { PersonFindPanel } from "../components/PersonFindPanel";
 import { DateEditPanel } from "../components/DateEditPanel";
@@ -641,6 +648,7 @@ export function Photos({
   const settle = (acting: Acting) => {
     if (acting === "selection") sel.clear();
   };
+  const zip = useZipSave(setToast);
   // Whether one of the selection's actions is still working, so the bar can stand
   // down instead of taking a second click on work already in flight. The ref is what
   // actually bars it: the right-click menu offers the same actions and does not wait
@@ -860,6 +868,7 @@ export function Photos({
   // What the window showed of the last pull, handed back on the next so the sidecar can let it go.
   const settingsShown = useRef<{ id: string; t: number }[]>([]);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const [backupPrompt, setBackupPrompt] = useState<DriveBackupItem[] | null>(null);
 
   // The open album's header actions, raised into the top bar in the album view.
   // `albumPhotoUids` is lifted from Albums so the top bar's Download can act on the
@@ -1086,6 +1095,7 @@ export function Photos({
           setSettings(merged);
           if (startView(merged) === "myfiles") setView("myfiles");
           applyTheme(merged.theme, merged.palette, merged.amoled);
+          setSeasonalLogo(merged.seasonalLogo);
           if (merged.whatsNewSeen !== WHATS_NEW_ID) setWhatsNewOpen(true);
         } else {
           // A first start has nothing new to compare against.
@@ -1101,6 +1111,23 @@ export function Photos({
       setSettingsLoaded(true);
     })();
   }, []);
+
+  // A copy of this PC's own on Drive means a round ran once; a backup turned off after that stays off.
+  async function askDriveBackupAfterWhatsNew() {
+    if (!driveBackupPromptPossible(settingsRef.current)) return;
+    let ownCopy: boolean;
+    try {
+      ownCopy = (await rpc<{ own: boolean }[]>("driveBackups")).some((b) => b.own);
+    } catch {
+      return;
+    }
+    setBackupPrompt(driveBackupPromptItems(settingsRef.current, ownCopy));
+  }
+
+  function answerDriveBackupPrompt(turnOn: boolean) {
+    setBackupPrompt(null);
+    updateSettings({ ...settingsRef.current, driveBackupAsked: true, ...(turnOn ? { sharedBackup: true } : {}) });
+  }
 
   function updateSettings(next: AppSettings) {
     const changed = changedValues(settingsRef.current, next, SYNC_CTX);
@@ -1128,6 +1155,7 @@ export function Photos({
         if (changed.some((k) => k === "theme" || k === "palette" || k === "amoled")) {
           applyTheme(next.theme, next.palette, next.amoled);
         }
+        if (changed.includes("seasonalLogo")) setSeasonalLogo(next.seasonalLogo);
         void saveSettings(next)
           .catch(() => {})
           .then(() => {
@@ -1486,13 +1514,15 @@ export function Photos({
     };
     const people = localFaces.people;
     const named = (people?.named ?? []).map(toEntry).filter((e) => e.uids.length > 0);
-    const unnamed = (people?.unnamed ?? []).map(toEntry).filter((e) => e.uids.length > 0);
+    // An open group's page follows it while it has any photo; the People page lists the ones to name.
+    const unnamedInTimeline = (people?.unnamed ?? []).map(toEntry).filter((e) => e.uids.length > 0);
+    const unnamed = nameableInTimeline(unnamedInTimeline);
     const hidden = (people?.hidden ?? []).map(toEntry).filter((e) => e.uids.length > 0);
     const byId = new Map([...named, ...unnamed].map((e) => [e.personId!, e]));
     const suggestions = (people?.suggestions ?? [])
       .map((s) => ({ unnamed: byId.get(s.unnamed), named: byId.get(s.named) }))
       .filter((s): s is { unnamed: LibraryEntry; named: LibraryEntry } => !!s.unnamed && !!s.named);
-    return { loaded: people !== null, named, unnamed, hidden, suggestions };
+    return { loaded: people !== null, named, unnamed, unnamedInTimeline, hidden, suggestions };
   }, [localFaces.people, timelineOrder, t]);
   const drivePeople = useMemo(() => toEntries(drive?.data?.people), [toEntries, drive]);
   // The people other devices saved show with the scan here off, while the backup is on.
@@ -1507,7 +1537,7 @@ export function Photos({
   useEffect(() => {
     const id = uidFilter?.personId;
     if (!id || !localEntries.loaded) return;
-    const entry = [...localEntries.named, ...localEntries.unnamed].find((e) => e.personId === id);
+    const entry = [...localEntries.named, ...localEntries.unnamedInTimeline].find((e) => e.personId === id);
     if (!entry) {
       goToView("albums");
       setLibraryPage("people");
@@ -1787,21 +1817,29 @@ export function Photos({
   // A month and a year at the end of the strip's search ("2026 january", "jan 2026") are a
   // date, as on Android: the photos of that month, year, or month of every year. Never inside
   // quotes, nor in the label keyword's text.
-  const dateQ = useMemo(() => (labelTyping ? null : dateAtEnd(query, lang)), [labelTyping, query, lang]);
+  // "yesterday", "last week", "2 weeks ago" in the app's language and in English, as on the phone.
+  const datePhraseTable = useMemo(() => datePhrases([t, (key: string) => en[key] ?? ""]), [t, lang]);
+  const dateQ = useMemo(
+    () =>
+      labelTyping
+        ? null
+        : dateAtEnd(query, lang, { phrases: datePhraseTable, today: new Date(), firstDay: weekStart(locale) }),
+    [labelTyping, query, lang, datePhraseTable],
+  );
   const textQuery = dateQ ? dateQ.rest : labelTyping ? labelTyping.rest : query;
-  // The date a pause in the typing turned into a pill. A date typed after it takes over.
+  // The date a pause in the typing turned into a pill. A date typed after it fills in or replaces its parts.
   const [datePin, setDatePin] = useState<DateQuery | null>(null);
   // People picked into the search as pills: their photos only, every pill at once.
   const [namePins, setNamePins] = useState<{ name: string; uids: Set<string> }[]>([]);
   useEffect(() => {
     if (!dateQ || view === "myfiles") return;
     const id = setTimeout(() => {
-      setDatePin({ year: dateQ.year, month: dateQ.month, rest: "" });
+      setDatePin((pin) => applyDate(dateQ, pin));
       setQuery(dateQ.rest);
     }, DATE_PILL_MS);
     return () => clearTimeout(id);
   }, [dateQ, view]);
-  const activeDate = dateQ ?? datePin;
+  const activeDate = useMemo(() => (dateQ ? applyDate(dateQ, datePin) : datePin), [dateQ, datePin]);
   const searching = query.trim() !== "" || datePin !== null || namePins.length > 0 || namePillTexts.length > 0;
   // Each photo's people and labels, folded and joined so a quoted phrase never spans two names.
   const namesOfPhoto = useMemo(() => {
@@ -3737,6 +3775,12 @@ export function Photos({
           onSelect: () => void runSelection(() => (photoOffline ? offlineRemoveSelected(acting) : offlineAddSelected(acting))),
         },
         download: { key: "download", label: t("selection.download"), icon: <DownloadIcon />, onSelect: () => void runSelection(() => downloadSelected(acting)) },
+        downloadZip: {
+          key: "downloadZip",
+          label: t("selection.downloadZip"),
+          icon: <ZipIcon />,
+          onSelect: () => zip.start(uidsOf(acting), () => settle(acting)),
+        },
         reveal: photoTarget.uids.length === 1 &&
           localUids.has(photoMenu.target) && {
             key: "reveal",
@@ -4351,7 +4395,19 @@ export function Photos({
           onClose={() => {
             setWhatsNewOpen(false);
             updateSettings({ ...settings, whatsNewSeen: WHATS_NEW_ID });
+            void askDriveBackupAfterWhatsNew();
           }}
+        />
+      )}
+
+      {backupPrompt && (
+        <Confirm
+          title={t("driveBackupPrompt.title")}
+          message={`${backupPrompt.map((item) => `\u2022 ${t(`driveBackupPrompt.${item}`)}`).join("\n")}\n\n${t("driveBackupPrompt.note")}`}
+          confirmLabel={t("settings.sharedBackupTurnOn")}
+          cancelLabel={t("driveBackupPrompt.notNow")}
+          onConfirm={() => answerDriveBackupPrompt(true)}
+          onCancel={() => answerDriveBackupPrompt(false)}
         />
       )}
 
@@ -5193,6 +5249,7 @@ export function Photos({
               collageUids && offeredFor(uidFilter?.back === "hidden", "makeCollage") ? () => setCollageFor(collageUids) : undefined
             }
             onDownload={() => void runSelection(() => downloadSelected())}
+            onDownloadZip={offeredFor(uidFilter?.back === "hidden", "downloadZip") ? () => zip.start([...selected], sel.clear) : undefined}
             // Local copies to free exist only in the File Explorer folder, on Windows.
             onFreeUp={isWindows ? () => void runSelection(freeUpSelected) : undefined}
             onOfflineAdd={
@@ -5467,6 +5524,7 @@ export function Photos({
         />
       )}
 
+      {zip.ui}
       {(downloading || toast || compressStatus || myFilesTransfer) && (
         <div className="g-toast">
           {!downloading && !toast && myFilesTransfer ? (

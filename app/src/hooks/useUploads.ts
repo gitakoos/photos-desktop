@@ -41,6 +41,10 @@ export type UploadItem = {
   compressing?: number;
   /** Bytes the lighter copy that went up saved. */
   saved?: number;
+  /** The file's own size, read when it was queued. */
+  bytes?: number;
+  /** How far the file is through every step it runs, 0 to 1. */
+  share?: number;
 };
 /** An export being made ready before it is queued; see the sidecar's `ImportState`. */
 export type ImportState = {
@@ -104,6 +108,9 @@ export type UploadStatus = {
   albumStep?: { album: string; added: number; total: number };
   /** Albums the server found full, whose rest went on in "Name (2)", or that missed photos. */
   albumNotes?: AlbumNote[];
+  /** The record's weight (each file's bytes plus a fixed share) and how much of it is done. */
+  weightTotal?: number;
+  weightDone?: number;
 };
 
 /** The sidecar's `importError` for an export or chosen folders with no photo or video in them. */

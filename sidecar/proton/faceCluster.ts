@@ -28,6 +28,7 @@
 // by its best match to any of them. A weak face (low score, blurred, turned) must clear a
 // stricter bar, so it can join an obvious match but never bridge two people. A merge pass then
 // folds together groups whose mean directions are the same person split in two.
+// One person shows once on a photo: no group holds two faces of one photo, and groups sharing a photo never fold.
 
 /** Two confident faces at least this close are the same person. */
 export const FACE_CLUSTER_THRESHOLD = 0.58;
@@ -55,6 +56,8 @@ export type FaceSample = {
   confident: boolean;
   /** Confirmed by hand as a named person. */
   confirmed: boolean;
+  /** The photo the face sits on; a face without one is never kept from a group by its photo. */
+  uid?: string;
 };
 
 /** How long a long face loop runs before the rest of the process gets its turn. */
@@ -166,13 +169,25 @@ export function meanDirection(vectors: Float32Array[], dim = FACE_EMBEDDING_DIM)
   return sum;
 }
 
+export function sharePhoto(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const uid of small) if (large.has(uid)) return true;
+  return false;
+}
+
 class ExemplarCluster {
   anchors: Float32Array[];
   private scores: number[];
+  readonly uids = new Set<string>();
 
-  constructor(first: Float32Array, score: number) {
+  constructor(first: Float32Array, score: number, uid: string | undefined) {
     this.anchors = [first];
     this.scores = [score];
+    if (uid !== undefined) this.uids.add(uid);
+  }
+
+  holds(uid: string | undefined): boolean {
+    return uid !== undefined && this.uids.has(uid);
   }
 
   similarityTo(embedding: Float32Array): number {
@@ -184,7 +199,8 @@ class ExemplarCluster {
     return best;
   }
 
-  add(embedding: Float32Array, score: number): void {
+  add(embedding: Float32Array, score: number, uid: string | undefined): void {
+    if (uid !== undefined) this.uids.add(uid);
     if (this.anchors.length < FACE_CLUSTER_EXEMPLARS) {
       this.anchors.push(embedding);
       this.scores.push(score);
@@ -205,6 +221,7 @@ class ExemplarCluster {
  * stray detections do not seed one. `checkActive` is awaited every 64 faces and on every merge
  * round, and may throw to stop. Whatever it does, the rest of the process gets its turn as `slice`
  * says (every SLICE_MS by default), so a large library never holds up the window's calls.
+ * A face goes to the closest group that does not hold its photo yet.
  */
 export async function clusterFaces(
   samples: FaceSample[],
@@ -226,6 +243,7 @@ export async function clusterFaces(
     let bestCluster = -1;
     let bestSimilarity = -Infinity;
     for (let c = 0; c < clusters.length; c++) {
+      if (clusters[c].holds(sample.uid)) continue;
       const similarity = clusters[c].similarityTo(sample.embedding);
       if (similarity > bestSimilarity) {
         bestSimilarity = similarity;
@@ -233,11 +251,11 @@ export async function clusterFaces(
       }
     }
     if (bestCluster >= 0 && bestSimilarity >= need) {
-      clusters[bestCluster].add(sample.embedding, sample.score);
+      clusters[bestCluster].add(sample.embedding, sample.score, sample.uid);
       assignment[index] = bestCluster;
     } else if ((sample.confident || sample.confirmed) && clusters.length < MAX_CLUSTERS) {
       assignment[index] = clusters.length;
-      clusters.push(new ExemplarCluster(sample.embedding, sample.score));
+      clusters.push(new ExemplarCluster(sample.embedding, sample.score, sample.uid));
     }
   }
   return mergeSimilarClusters(assignment, samples, mergeThreshold, checkActive, slice);
@@ -246,7 +264,7 @@ export async function clusterFaces(
 /**
  * Repeatedly merges the closest pair of group directions while they are at least
  * `mergeThreshold` alike, recomputing after each, so a chain of near matches cannot fuse unlike
- * people. The leftover (-1) is never merged. Returns the groups renumbered from 0.
+ * people. Two groups that share a photo, and the leftover (-1), are never merged. Returns the groups renumbered from 0.
  */
 async function mergeSimilarClusters(
   assignment: Int32Array,
@@ -269,10 +287,14 @@ async function mergeSimilarClusters(
     const ids = [...members.keys()];
     if (ids.length < 2) break;
     const centroids = new Map<number, Float32Array>();
+    const photos = new Map<number, Set<string>>();
     for (const id of ids) {
       const turn = slice();
       if (turn) await turn;
       centroids.set(id, meanDirection(members.get(id)!.map((m) => samples[m].embedding)));
+      const uids = new Set<string>();
+      for (const m of members.get(id)!) if (samples[m].uid !== undefined) uids.add(samples[m].uid!);
+      photos.set(id, uids);
     }
     let into = -1;
     let from = -1;
@@ -282,7 +304,7 @@ async function mergeSimilarClusters(
       if (turn) await turn;
       for (let b = a + 1; b < ids.length; b++) {
         const s = dot(centroids.get(ids[a])!, centroids.get(ids[b])!);
-        if (s >= best) {
+        if (s >= best && !sharePhoto(photos.get(ids[a])!, photos.get(ids[b])!)) {
           best = s;
           into = ids[a];
           from = ids[b];
@@ -297,18 +319,25 @@ async function mergeSimilarClusters(
   return Int32Array.from(result, (v) => (v < 0 ? -1 : remap.get(v)!));
 }
 
+/** What a placement knows of the people besides their directions. */
+export type PlacementRules = {
+  /** The photos each person holds already, by direction index; a face placed is added to its person's. */
+  heldUids?: Set<string>[];
+  /** Whether face `f` may go to the person of direction `c`; asked of the closest one only, a no leaves the face out. */
+  accepts?: (f: number, c: number) => boolean;
+};
+
 /**
- * New faces placed against the people already grouped: each takes its single closest
- * direction when the match clears the bar (stricter for a weak face). The index of that
- * direction per face, or -1.
+ * New faces against the people grouped: the closest direction whose person lacks the photo (this call's placements count), if it clears the bar; else -1.
  */
 export function assignIncremental(
   faces: FaceSample[],
   centroids: Float32Array[],
   threshold = FACE_CLUSTER_THRESHOLD,
   strictDelta = FACE_CLUSTER_STRICT_DELTA,
+  rules: PlacementRules = {},
 ): Int32Array {
-  return runSteps(assignSteps(faces, centroids, threshold, strictDelta));
+  return runSteps(assignSteps(faces, centroids, threshold, strictDelta, rules));
 }
 
 /** `assignIncremental`, giving the rest of the process its turn as it goes. */
@@ -318,8 +347,9 @@ export function assignIncrementalAsync(
   threshold = FACE_CLUSTER_THRESHOLD,
   strictDelta = FACE_CLUSTER_STRICT_DELTA,
   slice: () => Promise<void> | undefined = timeSlicer(),
+  rules: PlacementRules = {},
 ): Promise<Int32Array> {
-  return runStepsSliced(assignSteps(faces, centroids, threshold, strictDelta), slice);
+  return runStepsSliced(assignSteps(faces, centroids, threshold, strictDelta, rules), slice);
 }
 
 function* assignSteps(
@@ -327,14 +357,18 @@ function* assignSteps(
   centroids: Float32Array[],
   threshold: number,
   strictDelta: number,
+  rules: PlacementRules,
 ): Generator<void, Int32Array> {
   const result = new Int32Array(faces.length).fill(-1);
   if (centroids.length === 0) return result;
+  const held = centroids.map((_, c) => new Set(rules.heldUids?.[c] ?? []));
   for (let f = 0; f < faces.length; f++) {
     if (f > 0) yield;
+    const uid = faces[f].uid;
     let bestIndex = -1;
     let best = -Infinity;
     for (let c = 0; c < centroids.length; c++) {
+      if (uid !== undefined && held[c].has(uid)) continue;
       const s = dot(faces[f].embedding, centroids[c]);
       if (s > best) {
         best = s;
@@ -342,7 +376,9 @@ function* assignSteps(
       }
     }
     const need = faces[f].confident ? threshold : threshold + strictDelta;
-    if (bestIndex >= 0 && best >= need) result[f] = bestIndex;
+    if (bestIndex < 0 || best < need || (rules.accepts && !rules.accepts(f, bestIndex))) continue;
+    result[f] = bestIndex;
+    if (uid !== undefined) held[bestIndex].add(uid);
   }
   return result;
 }
@@ -423,7 +459,7 @@ export function splitOutUnclaimedNames(
 /**
  * Learns from what the user confirmed: every confirmed face moves to its person's group, then a
  * face still in an unnamed group is pulled into the named group whose clearest faces it best
- * matches, when that clears `threshold`, and never into a person it was said not to be.
+ * matches, when that clears `threshold`, never into a person it was said not to be nor one on its photo.
  */
 export function attractToNamedClusters(
   embeddings: Float32Array[],
@@ -433,8 +469,9 @@ export function attractToNamedClusters(
   confirmedPerFace: (string | null)[],
   threshold: number,
   blockedNames: (Set<string> | undefined)[] = [],
+  uids: (string | undefined)[] = [],
 ): Int32Array {
-  return runSteps(attractSteps(embeddings, scores, assignment, clusterName, confirmedPerFace, threshold, blockedNames));
+  return runSteps(attractSteps(embeddings, scores, assignment, clusterName, confirmedPerFace, threshold, blockedNames, uids));
 }
 
 /** `attractToNamedClusters`, giving the rest of the process its turn as it goes. */
@@ -446,10 +483,11 @@ export function attractToNamedClustersAsync(
   confirmedPerFace: (string | null)[],
   threshold: number,
   blockedNames: (Set<string> | undefined)[] = [],
+  uids: (string | undefined)[] = [],
   slice: () => Promise<void> | undefined = timeSlicer(),
 ): Promise<Int32Array> {
   return runStepsSliced(
-    attractSteps(embeddings, scores, assignment, clusterName, confirmedPerFace, threshold, blockedNames),
+    attractSteps(embeddings, scores, assignment, clusterName, confirmedPerFace, threshold, blockedNames, uids),
     slice,
   );
 }
@@ -462,6 +500,7 @@ function* attractSteps(
   confirmedPerFace: (string | null)[],
   threshold: number,
   blockedNames: (Set<string> | undefined)[],
+  uids: (string | undefined)[],
 ): Generator<void, Int32Array> {
   const nameToCluster = new Map<string, number>();
   for (const [cid, name] of clusterName) nameToCluster.set(name, cid);
@@ -473,10 +512,17 @@ function* attractSteps(
     if (target !== undefined) result[i] = target;
   }
   const exemplars = new Map<number, Float32Array[]>();
+  const photos = new Map<number, Set<string>>();
   for (const cid of nameToCluster.values()) {
     yield;
     const members: number[] = [];
-    for (let i = 0; i < result.length; i++) if (result[i] === cid) members.push(i);
+    const held = new Set<string>();
+    for (let i = 0; i < result.length; i++) {
+      if (result[i] !== cid) continue;
+      members.push(i);
+      if (uids[i] !== undefined) held.add(uids[i]!);
+    }
+    photos.set(cid, held);
     members.sort((a, b) => scores[b] - scores[a] || a - b);
     exemplars.set(
       cid,
@@ -489,10 +535,12 @@ function* attractSteps(
     if (clusterName.has(result[i])) continue;
     yield;
     const blocked = blockedNames[i];
+    const uid = uids[i];
     let bestCid = -1;
     let best = -Infinity;
     for (const cid of cids) {
       if (blocked?.has(clusterName.get(cid)!)) continue;
+      if (uid !== undefined && photos.get(cid)!.has(uid)) continue;
       for (const anchor of exemplars.get(cid)!) {
         const s = dot(embeddings[i], anchor);
         if (s > best) {
@@ -501,7 +549,9 @@ function* attractSteps(
         }
       }
     }
-    if (bestCid >= 0 && best >= threshold) result[i] = bestCid;
+    if (bestCid < 0 || best < threshold) continue;
+    result[i] = bestCid;
+    if (uid !== undefined) photos.get(bestCid)!.add(uid);
   }
   return result;
 }
@@ -580,8 +630,8 @@ export function* suggestPersonMatchesSteps(
 }
 
 /** An unnamed group shown as someone to name: not the leftovers, and in enough photos. */
-export function isNameableCluster(name: string | null, isOther: boolean, faceCount: number): boolean {
-  return (name === null || name.trim() === "") && !isOther && faceCount >= MIN_FACES_TO_SHOW_PERSON;
+export function isNameableCluster(name: string | null, isOther: boolean, photoCount: number): boolean {
+  return (name === null || name.trim() === "") && !isOther && photoCount >= MIN_FACES_TO_SHOW_PERSON;
 }
 
 function cmp(a: string, b: string): number {

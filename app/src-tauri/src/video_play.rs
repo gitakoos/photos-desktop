@@ -64,7 +64,7 @@ pub(crate) struct Plan {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Probed {
     video: Option<String>,
-    audio: Option<String>,
+    audios: Vec<String>,
     duration_s: f64,
 }
 
@@ -74,25 +74,26 @@ struct Ask {
     start_s: f64,
     hevc_plays: bool,
     encode: bool,
+    audio: u32,
+    burn: Option<u32>,
 }
 
 const MAX_START_S: f64 = 48.0 * 3600.0;
+const MAX_TRACK: u32 = 63;
 const PROBE_LIMIT: Duration = Duration::from_secs(30);
 const REQUEST_HEAD_MAX: usize = 8 * 1024;
 const PIECE: usize = 256 * 1024;
 
-/// The picture copied when the webview plays it in an MP4 (H.264, and HEVC where the webview says
-/// so), the sound copied when it is AAC or MP3, the rest encoded; a video ffprobe could not read is
-/// encoded whole.
-pub(crate) fn choose_plan(probed: Option<&Probed>, hevc_plays: bool, encode: bool) -> Plan {
+/// What to copy and what to encode; a drawn-in subtitle always encodes the picture.
+pub(crate) fn choose_plan(probed: Option<&Probed>, hevc_plays: bool, encode: bool, audio: u32, burn: bool) -> Plan {
     let Some(probed) = probed else { return Plan { video: PlanVideo::X264, audio: PlanAudio::Aac } };
     let video = match probed.video.as_deref() {
-        _ if encode => PlanVideo::X264,
+        _ if encode || burn => PlanVideo::X264,
         Some("h264") => PlanVideo::Copy,
         Some("hevc") if hevc_plays => PlanVideo::Hvc1,
         _ => PlanVideo::X264,
     };
-    let audio = match probed.audio.as_deref() {
+    let audio = match probed.audios.get(audio as usize).map(String::as_str).filter(|c| !c.is_empty()) {
         None => PlanAudio::None,
         Some(_) if encode => PlanAudio::Aac,
         Some("aac") => PlanAudio::CopyAac,
@@ -102,21 +103,27 @@ pub(crate) fn choose_plan(probed: Option<&Probed>, hevc_plays: bool, encode: boo
     Plan { video, audio }
 }
 
-/// ffmpeg's arguments for the fragmented MP4 of the file `src` from `start_s` seconds in, written
-/// to its output pipe. A file can be cut on the input side, which skips straight to the place.
-pub(crate) fn convert_args(src: &str, plan: Plan, start_s: f64) -> Vec<String> {
+const FIT_1920: &str = "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
+
+/// ffmpeg's arguments for the fragmented MP4 of `src` from `start_s`, cut on the input side of a file.
+pub(crate) fn convert_args(src: &str, plan: Plan, start_s: f64, audio: u32, burn: Option<u32>) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"].map(String::from).to_vec();
     if start_s > 0.0 {
         a.extend(["-ss".to_string(), format!("{start_s:.3}")]);
     }
-    a.extend(["-i".to_string(), src.to_string(), "-map".to_string(), "0:v:0".to_string()]);
+    a.extend(["-i".to_string(), src.to_string()]);
+    match burn {
+        Some(n) => a.extend(["-filter_complex".to_string(), format!("[0:v:0][0:s:{n}]overlay=eof_action=pass,{FIT_1920}[v]"), "-map".to_string(), "[v]".to_string()]),
+        None => a.extend(["-map".to_string(), "0:v:0".to_string()]),
+    }
     if plan.audio != PlanAudio::None {
-        a.extend(["-map".to_string(), "0:a:0?".to_string()]);
+        a.extend(["-map".to_string(), format!("0:a:{audio}?")]);
     }
     a.extend(["-sn", "-dn"].map(String::from));
     // Encoded no larger than 1920 on a side, so a 4K clip keeps up with the player.
     let video: &[&str] = match plan.video {
-        PlanVideo::X264 => &["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-vf", "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"],
+        PlanVideo::X264 if burn.is_some() => &["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"],
+        PlanVideo::X264 => &["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-vf", FIT_1920],
         PlanVideo::Hvc1 => &["-c:v", "copy", "-tag:v", "hvc1"],
         PlanVideo::Copy => &["-c:v", "copy"],
     };
@@ -139,17 +146,20 @@ pub(crate) fn probed_from(read: &serde_json::Value) -> Probed {
     let video = streams
         .iter()
         .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64().unwrap_or(0) == 0);
-    let audio = streams.iter().find(|s| s["codec_type"] == "audio");
-    let codec = |s: Option<&serde_json::Value>| s.and_then(|s| s["codec_name"].as_str()).map(String::from);
+    let audios = streams.iter().filter(|s| s["codec_type"] == "audio").map(|s| s["codec_name"].as_str().unwrap_or("").to_string()).collect();
     let duration_s = read["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()).filter(|d| d.is_finite() && *d > 0.0);
-    Probed { video: codec(video), audio: codec(audio), duration_s: duration_s.unwrap_or(0.0) }
+    Probed { video: video.and_then(|s| s["codec_name"].as_str()).map(String::from), audios, duration_s: duration_s.unwrap_or(0.0) }
 }
 
-fn probe(src: &str) -> Option<Probed> {
+pub(crate) fn probe_json(src: &str) -> Option<serde_json::Value> {
     let mut command = ff::command("ffprobe");
     command.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", src]);
     let out = output_within(&mut command, PROBE_LIMIT)?;
-    serde_json::from_slice::<serde_json::Value>(&out).ok().map(|read| probed_from(&read))
+    serde_json::from_slice::<serde_json::Value>(&out).ok()
+}
+
+fn probe(src: &str) -> Option<Probed> {
+    probe_json(src).map(|read| probed_from(&read))
 }
 
 fn output_within(command: &mut std::process::Command, limit: Duration) -> Option<Vec<u8>> {
@@ -185,7 +195,7 @@ struct Server {
 
 static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 
-fn random_hex() -> String {
+pub(crate) fn random_hex() -> String {
     use aes_gcm::aead::Generate;
     <[u8; 16]>::generate().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -228,7 +238,7 @@ fn server() -> Result<&'static Server, String> {
 /// The ffmpeg runs serving each file, so a rename or delete can stop the ones holding it open.
 static RUNNING: Mutex<Vec<(PathBuf, Weak<Mutex<Child>>)>> = Mutex::new(Vec::new());
 
-fn track(path: &Path, child: &Arc<Mutex<Child>>) {
+pub(crate) fn track(path: &Path, child: &Arc<Mutex<Child>>) {
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     running.retain(|(_, run)| run.strong_count() > 0);
     running.push((path.to_path_buf(), Arc::downgrade(child)));
@@ -270,17 +280,23 @@ fn parse_target(target: &str) -> Option<Target<'_>> {
     let (Some(""), Some("c"), Some(token), Some(id), None) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) else {
         return None;
     };
-    let mut ask = Ask { start_s: 0.0, hevc_plays: false, encode: false };
+    let mut ask = Ask { start_s: 0.0, hevc_plays: false, encode: false, audio: 0, burn: None };
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
             "ss" => ask.start_s = value.parse::<f64>().ok().filter(|s| s.is_finite() && (0.0..=MAX_START_S).contains(s))?,
             "hevc" => ask.hevc_plays = value == "1",
             "enc" => ask.encode = value == "1",
+            "a" => ask.audio = track_number(value)?,
+            "sub" => ask.burn = Some(track_number(value)?),
             _ => {}
         }
     }
     Some(Target { token, id, ask })
+}
+
+fn track_number(value: &str) -> Option<u32> {
+    (value.len() <= 2 && value.bytes().all(|b| b.is_ascii_digit())).then(|| value.parse::<u32>().ok()).flatten().filter(|n| *n <= MAX_TRACK)
 }
 
 fn same_token(given: &str, token: &str) -> bool {
@@ -336,9 +352,10 @@ fn answer(stream: TcpStream) {
         return refuse(&stream, "404 Not Found");
     };
     let src = path.to_string_lossy().to_string();
-    let plan = choose_plan(probe(&src).as_ref(), asked.ask.hevc_plays, asked.ask.encode);
+    let ask = asked.ask;
+    let plan = choose_plan(probe(&src).as_ref(), ask.hevc_plays, ask.encode, ask.audio, ask.burn.is_some());
     let child = ff::command("ffmpeg")
-        .args(convert_args(&src, plan, asked.ask.start_s))
+        .args(convert_args(&src, plan, ask.start_s, ask.audio, ask.burn))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -452,12 +469,12 @@ mod tests {
     }
 
     fn probed(video: Option<&str>, audio: Option<&str>) -> Probed {
-        Probed { video: video.map(String::from), audio: audio.map(String::from), duration_s: 0.0 }
+        Probed { video: video.map(String::from), audios: audio.into_iter().map(String::from).collect(), duration_s: 0.0 }
     }
 
     #[test]
     fn the_plan_is_the_sidecars() {
-        let p = |v, a, hevc, enc| choose_plan(Some(&probed(v, a)), hevc, enc);
+        let p = |v, a, hevc, enc| choose_plan(Some(&probed(v, a)), hevc, enc, 0, false);
         assert_eq!(p(Some("h264"), Some("aac"), false, false), Plan { video: PlanVideo::Copy, audio: PlanAudio::CopyAac });
         assert_eq!(p(Some("h264"), Some("mp3"), false, false), Plan { video: PlanVideo::Copy, audio: PlanAudio::CopyMp3 });
         assert_eq!(p(Some("h264"), Some("ac3"), false, false), Plan { video: PlanVideo::Copy, audio: PlanAudio::Aac });
@@ -466,24 +483,45 @@ mod tests {
         assert_eq!(p(Some("wmv2"), Some("wmav2"), true, false), Plan { video: PlanVideo::X264, audio: PlanAudio::Aac });
         assert_eq!(p(Some("h264"), None, false, false), Plan { video: PlanVideo::Copy, audio: PlanAudio::None });
         assert_eq!(p(Some("h264"), Some("mp3"), true, true), Plan { video: PlanVideo::X264, audio: PlanAudio::Aac });
-        assert_eq!(choose_plan(None, true, false), Plan { video: PlanVideo::X264, audio: PlanAudio::Aac });
+        assert_eq!(choose_plan(None, true, false, 0, false), Plan { video: PlanVideo::X264, audio: PlanAudio::Aac });
+    }
+
+    #[test]
+    fn the_chosen_sound_track_decides_whether_the_sound_is_copied() {
+        let two = Probed { video: Some("h264".into()), audios: vec!["aac".into(), "dts".into()], duration_s: 0.0 };
+        assert_eq!(choose_plan(Some(&two), false, false, 1, false), Plan { video: PlanVideo::Copy, audio: PlanAudio::Aac });
+        assert_eq!(choose_plan(Some(&two), false, false, 0, false), Plan { video: PlanVideo::Copy, audio: PlanAudio::CopyAac });
+        assert_eq!(choose_plan(Some(&two), false, false, 5, false), Plan { video: PlanVideo::Copy, audio: PlanAudio::None });
+    }
+
+    #[test]
+    fn a_burnt_in_subtitle_encodes_the_picture() {
+        assert_eq!(choose_plan(Some(&probed(Some("h264"), Some("aac"))), false, false, 0, true), Plan { video: PlanVideo::X264, audio: PlanAudio::CopyAac });
+    }
+
+    #[test]
+    fn the_chosen_sound_track_and_burnt_in_subtitle_are_mapped() {
+        let args = convert_args("v.mkv", Plan { video: PlanVideo::X264, audio: PlanAudio::Aac }, 0.0, 2, Some(1)).join(" ");
+        assert!(args.contains(&format!("-i v.mkv -filter_complex [0:v:0][0:s:1]overlay=eof_action=pass,{FIT_1920}[v] -map [v] -map 0:a:2?")), "{args}");
+        assert!(args.contains("-c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac"), "{args}");
+        assert!(!args.contains("-vf"), "{args}");
     }
 
     #[test]
     fn a_file_is_cut_on_the_input_side_and_written_as_a_fragmented_mp4() {
-        let args = convert_args("C:\\v.mts", Plan { video: PlanVideo::Copy, audio: PlanAudio::CopyAac }, 75.25).join(" ");
+        let args = convert_args("C:\\v.mts", Plan { video: PlanVideo::Copy, audio: PlanAudio::CopyAac }, 75.25, 0, None).join(" ");
         assert!(args.contains("-ss 75.250 -i C:\\v.mts -map 0:v:0 -map 0:a:0?"), "{args}");
         assert!(args.contains("-c:v copy -c:a copy -bsf:a aac_adtstoasc"), "{args}");
         assert!(args.ends_with("-f mp4 -movflags frag_keyframe+empty_moov+default_base_moof pipe:1"), "{args}");
-        assert!(!convert_args("v", Plan { video: PlanVideo::Copy, audio: PlanAudio::CopyMp3 }, 0.0).contains(&"-ss".to_string()));
+        assert!(!convert_args("v", Plan { video: PlanVideo::Copy, audio: PlanAudio::CopyMp3 }, 0.0, 0, None).contains(&"-ss".to_string()));
     }
 
     #[test]
     fn an_encode_is_h264_at_most_1920_on_a_side_and_a_silent_video_maps_no_sound() {
-        let encoded = convert_args("v", Plan { video: PlanVideo::X264, audio: PlanAudio::None }, 0.0).join(" ");
+        let encoded = convert_args("v", Plan { video: PlanVideo::X264, audio: PlanAudio::None }, 0.0, 0, None).join(" ");
         assert!(encoded.contains("-c:v libx264 -preset veryfast -pix_fmt yuv420p -vf scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2 -an"), "{encoded}");
         assert!(!encoded.contains("0:a"), "{encoded}");
-        let tagged = convert_args("v", Plan { video: PlanVideo::Hvc1, audio: PlanAudio::Aac }, 0.0).join(" ");
+        let tagged = convert_args("v", Plan { video: PlanVideo::Hvc1, audio: PlanAudio::Aac }, 0.0, 0, None).join(" ");
         assert!(tagged.contains("-c:v copy -tag:v hvc1 -c:a aac -ac 2"), "{tagged}");
     }
 
@@ -497,7 +535,7 @@ mod tests {
             ],
             "format": { "duration": "12.480000" }
         });
-        assert_eq!(probed_from(&read), Probed { video: Some("h264".into()), audio: Some("ac3".into()), duration_s: 12.48 });
+        assert_eq!(probed_from(&read), Probed { video: Some("h264".into()), audios: vec!["ac3".into()], duration_s: 12.48 });
         assert_eq!(probed_from(&serde_json::json!({ "format": { "duration": "N/A" } })), Probed::default());
     }
 
@@ -505,9 +543,20 @@ mod tests {
     fn a_request_names_its_token_file_start_and_wishes() {
         assert_eq!(
             parse_target("/c/tok/abc?ss=3.5&hevc=1&enc=1"),
-            Some(Target { token: "tok", id: "abc", ask: Ask { start_s: 3.5, hevc_plays: true, encode: true } })
+            Some(Target { token: "tok", id: "abc", ask: Ask { start_s: 3.5, hevc_plays: true, encode: true, audio: 0, burn: None } })
         );
-        assert_eq!(parse_target("/c/tok/abc"), Some(Target { token: "tok", id: "abc", ask: Ask { start_s: 0.0, hevc_plays: false, encode: false } }));
+        assert_eq!(
+            parse_target("/c/tok/abc"),
+            Some(Target { token: "tok", id: "abc", ask: Ask { start_s: 0.0, hevc_plays: false, encode: false, audio: 0, burn: None } })
+        );
+    }
+
+    #[test]
+    fn a_request_names_its_sound_track_and_burnt_in_subtitle() {
+        assert_eq!(parse_target("/c/tok/abc?a=2&sub=0").map(|t| (t.ask.audio, t.ask.burn)), Some((2, Some(0))));
+        assert_eq!(parse_target("/c/tok/abc?a=64"), None);
+        assert_eq!(parse_target("/c/tok/abc?a=-1"), None);
+        assert_eq!(parse_target("/c/tok/abc?sub=x"), None);
     }
 
     #[test]
@@ -556,7 +605,7 @@ mod tests {
         let server = server().unwrap();
         let id = remember(server, Path::new(&src));
         let host = format!("127.0.0.1:{}", server.port);
-        for query in ["", "?ss=1", "?enc=1"] {
+        for query in ["", "?ss=1", "?enc=1", "?a=1"] {
             let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
             write!(stream, "GET /c/{}/{id}{query} HTTP/1.1\r\nHost: {host}\r\n\r\n", server.token).unwrap();
             let mut out = Vec::new();

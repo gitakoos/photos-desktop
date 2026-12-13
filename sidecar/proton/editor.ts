@@ -48,6 +48,7 @@ import { mediaAttributes, thumbnailPair } from "./upload.ts";
 import { openDownloader } from "./downloadSlots.ts";
 import { untilIdle } from "./stallGuard.ts";
 import { uprightJpeg } from "./uprightJpeg.ts";
+import { withReplacesMarker } from "./replacesMarker.ts";
 
 /**
  * What the editor needs to open a cloud photo: the pixels as a same-origin data URL, the
@@ -76,7 +77,8 @@ export type CloudEditMeta = {
 };
 
 /** What an edit of one photo takes over from it beyond `CloudEditMeta`: a name of its own, tags, the original's EXIF, its format. */
-export type EditCarry = { name?: string; tags?: number[]; exif?: Buffer | null; format?: "jpeg" | "png" | "webp" };
+/** `replaces`: the photo the edit takes the place of, marked on the upload. */
+export type EditCarry = { name?: string; tags?: number[]; exif?: Buffer | null; format?: "jpeg" | "png" | "webp"; replaces?: string };
 
 const FORMAT_TYPES = { jpeg: "image/jpeg", png: "image/png", webp: "image/webp" } as const;
 
@@ -350,13 +352,16 @@ export async function saveCloudEdit(
       modificationTime: new Date(),
       captureTime,
       tags: carry.tags ?? [],
-      additionalMetadata: mediaAttributes({
-        width: dims?.width,
-        height: dims?.height,
-        latitude: meta.latitude,
-        longitude: meta.longitude,
-        device: meta.camera,
-      }),
+      additionalMetadata: markedFor(
+        mediaAttributes({
+          width: dims?.width,
+          height: dims?.height,
+          latitude: meta.latitude,
+          longitude: meta.longitude,
+          device: meta.camera,
+        }),
+        carry.replaces,
+      ),
     },
     new AbortController().signal,
   );
@@ -367,4 +372,9 @@ export async function saveCloudEdit(
   const { nodeUid } = await controller.completion();
   process.stderr.write(`[editor] saved edited copy: ${jpeg.byteLength} bytes\n`);
   return { uid: nodeUid };
+}
+
+/** `attributes` with the mark of the photo they replace, when they replace one. */
+export function markedFor<T extends object>(attributes: T | undefined, replaces: string | undefined): T | Record<string, unknown> | undefined {
+  return replaces ? withReplacesMarker(attributes, replaces) : attributes;
 }

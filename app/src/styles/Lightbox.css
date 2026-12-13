@@ -35,9 +35,8 @@
   transition:
     grid-template-columns 0.28s cubic-bezier(0.2, 0.8, 0.2, 1),
     grid-template-rows 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
-  /* One even ground round the picture, bars included, as Windows Photos draws it; the
-     theme sets it from the palette, black under AMOLED. */
-  background: var(--viewer-ground, #1f1f1f);
+  /* The frame follows the theme; the stage behind the picture keeps the dark viewer ground. */
+  background: var(--viewer-chrome, var(--viewer-ground, #1f1f1f));
   user-select: none;
   /* The details card slides past the right edge as its track closes. */
   overflow: hidden;
@@ -89,8 +88,7 @@
   align-items: center;
   gap: 12px;
   padding: 0 12px;
-  /* The same ground as the picture, so bar and photo read as one window. */
-  background: var(--viewer-ground);
+  background: var(--viewer-chrome, var(--viewer-ground));
 }
 /* The photo's actions, Edit first and named. */
 .lbx-left {
@@ -120,13 +118,13 @@
   width: 1px;
   height: 20px;
   margin: 0 6px;
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(var(--line-rgb), 0.12);
 }
 /* Where this photo sits in the run, beside its name. */
 .lbx-position {
   flex: 0 0 auto;
   font-size: 12.5px;
-  color: rgba(255, 255, 255, 0.5);
+  color: rgba(var(--line-rgb), 0.6);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -139,9 +137,7 @@
   border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
-  /* The viewer stage is always dark, so the filename is fixed light rather than a
-     theme token that would read as dark-on-dark in the light theme. */
-  color: #f2f2f5;
+  color: var(--fg-primary);
   font-size: 13px;
   font-weight: 600;
   cursor: text;
@@ -174,9 +170,7 @@
   display: inline-flex;
 }
 
-/* Flat controls, no pill: a transparent button that shows a soft ground only on hover, so
-   the toolbar reads as chrome rather than a row of chips. Fixed light-on-dark, since the
-   viewer stage is always dark whatever the app theme. */
+/* Flat controls, no pill: a transparent button that shows a soft ground only on hover. */
 .lbx-ibtn {
   width: 36px;
   height: 36px;
@@ -187,13 +181,13 @@
   border: none;
   border-radius: 999px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.72);
+  color: rgba(var(--line-rgb), 0.72);
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease, transform 0.08s ease;
 }
 .lbx-ibtn:hover:not(:disabled) {
-  color: #fff;
-  background: rgba(255, 255, 255, 0.12);
+  color: var(--fg-primary);
+  background: rgba(var(--line-rgb), 0.12);
 }
 .lbx-ibtn:active:not(:disabled) {
   transform: scale(0.92);
@@ -202,7 +196,7 @@
   color: var(--accent);
 }
 .lbx-ibtn.danger:hover:not(:disabled) {
-  color: #fff;
+  color: var(--fg-primary);
   background: rgba(255, 69, 58, 0.24);
 }
 .lbx-ibtn:disabled {
@@ -217,10 +211,10 @@
   gap: 7px;
   height: 34px;
   padding: 0 13px;
-  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  border: 0.5px solid rgba(var(--line-rgb), 0.14);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.07);
-  color: rgba(255, 255, 255, 0.82);
+  background: rgba(var(--line-rgb), 0.07);
+  color: rgba(var(--line-rgb), 0.82);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
@@ -229,9 +223,9 @@
     transform 0.08s ease;
 }
 .lbx-tbtn:hover:not(:disabled) {
-  color: #fff;
-  background: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.24);
+  color: var(--fg-primary);
+  background: rgba(var(--line-rgb), 0.14);
+  border-color: rgba(var(--line-rgb), 0.24);
 }
 .lbx-tbtn:active:not(:disabled) {
   transform: scale(0.95);
@@ -242,7 +236,7 @@
   background: var(--accent-wash);
 }
 .lbx-tbtn.danger:hover:not(:disabled) {
-  color: #fff;
+  color: var(--fg-primary);
   background: rgba(255, 69, 58, 0.5);
   border-color: transparent;
 }
@@ -329,7 +323,12 @@
   min-width: 0;
   overflow: hidden;
   box-sizing: border-box;
+  background: var(--viewer-ground);
   transition: padding-right 0.16s ease;
+}
+/* A document or a message stands on the theme's frame; a photo or video keeps the dark ground. */
+.lbx-stage.themed {
+  background: transparent;
 }
 .lbx-img {
   max-width: 100%;
@@ -574,7 +573,7 @@
   align-items: center;
   gap: 12px;
   padding: 0 12px;
-  background: var(--viewer-ground);
+  background: var(--viewer-chrome, var(--viewer-ground));
 }
 .lbx-status-left,
 .lbx-status-right {
@@ -588,7 +587,7 @@
 }
 .lbx-fact {
   padding: 0 8px;
-  color: rgba(255, 255, 255, 0.62);
+  color: rgba(var(--line-rgb), 0.62);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -601,17 +600,17 @@
   min-width: 56px;
   height: 30px;
   padding: 0 8px;
-  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  border: 0.5px solid rgba(var(--line-rgb), 0.14);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.05);
-  color: rgba(255, 255, 255, 0.82);
+  background: rgba(var(--line-rgb), 0.05);
+  color: rgba(var(--line-rgb), 0.82);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
 .lbx-zoom-val:hover {
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff;
+  background: rgba(var(--line-rgb), 0.12);
+  color: var(--fg-primary);
 }
 /* A thin track filled up to the zoom, with a round thumb. */
 .lbx-zoom-slider {
@@ -625,7 +624,7 @@
     to right,
     var(--accent) 0,
     var(--accent) var(--fill, 0%),
-    rgba(255, 255, 255, 0.22) var(--fill, 0%)
+    rgba(var(--line-rgb), 0.22) var(--fill, 0%)
   );
   cursor: pointer;
   outline: none;

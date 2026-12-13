@@ -32,78 +32,59 @@ import { nl } from "./locales/nl";
 import { pl } from "./locales/pl";
 import { sk } from "./locales/sk";
 import { sl } from "./locales/sl";
-import { whatsNewSections, type WhatsNewSection } from "./whatsNewCards";
+import { WHATS_NEW_CLOSING, WHATS_NEW_SEE_ALL, whatsNewSections, type WhatsNewSection } from "./whatsNewCards";
 
-const bodies = (sections: WhatsNewSection[]) => sections.map((s) => [s.heading, s.cards.map((c) => c.body)]);
+const titles = (sections: WhatsNewSection[]) => sections.map((s) => [s.heading, s.cards.map((c) => c.title)]);
+
+const improvedTitles = [
+  "whatsNew.longVideosTitle", "whatsNew.videoSoundTitle", "whatsNew.videoStartTitle", "whatsNew.audioTracksTitle",
+  "whatsNew.uploadProgressTitle", "whatsNew.faceGroupsTitle", "whatsNew.textSearchTitle", "whatsNew.thumbnailsTitle",
+  "whatsNew.driveBackupTitle",
+];
 
 describe("the what's new cards", () => {
-  it("show the Recycle Bin, video conversion and File Explorer cards on Windows", () => {
-    expect(bodies(whatsNewSections("windows"))).toEqual([
+  it("show six new cards with the edit-in-any-app card on Windows", () => {
+    expect(titles(whatsNewSections("windows"))).toEqual([
       [
         "whatsNew.newHeading",
         [
-          "whatsNew.myFilesBody", "whatsNew.computersBody", "whatsNew.shareBody", "whatsNew.editSaveBody",
-          "whatsNew.collageBody", "whatsNew.albumSelectBody", "whatsNew.textSearchBody", "whatsNew.calendarBody",
-          "whatsNew.fileTypesBody", "whatsNew.fullSizeBody", "whatsNew.placeFromFileBody", "whatsNew.previewsBody",
-          "whatsNew.explorerDeleteBody",
+          "whatsNew.zipSaveTitle", "whatsNew.zipOpenTitle", "whatsNew.pdfPasswordTitle", "whatsNew.tracksTitle",
+          "whatsNew.dateWordsTitle", "whatsNew.editAnywhereTitle",
         ],
       ],
-      [
-        "whatsNew.improvedHeading",
-        [
-          "whatsNew.importsBody", "whatsNew.hiddenBody", "whatsNew.dateChangesBody", "whatsNew.peopleBody",
-          "whatsNew.speedBody", "whatsNew.languagesBody", "whatsNew.smallFixesBody",
-        ],
-      ],
+      ["whatsNew.improvedHeading", improvedTitles],
     ]);
   });
 
-  it("word the computers and file types cards for Linux, with its own smaller fixes", () => {
-    expect(bodies(whatsNewSections("linux"))).toEqual([
+  it("show the same cards on Linux", () => {
+    expect(whatsNewSections("linux")).toEqual(whatsNewSections("windows"));
+  });
+
+  it("leave the edit-in-any-app card out on a Mac", () => {
+    expect(titles(whatsNewSections("mac"))).toEqual([
       [
         "whatsNew.newHeading",
         [
-          "whatsNew.myFilesBody", "whatsNew.computersBodyTrash", "whatsNew.shareBody", "whatsNew.editSaveBody",
-          "whatsNew.collageBody", "whatsNew.albumSelectBody", "whatsNew.textSearchBody", "whatsNew.calendarBody",
-          "whatsNew.fileTypesBodyOther", "whatsNew.fullSizeBody", "whatsNew.placeFromFileBody", "whatsNew.previewsBody",
+          "whatsNew.zipSaveTitle", "whatsNew.zipOpenTitle", "whatsNew.pdfPasswordTitle", "whatsNew.tracksTitle",
+          "whatsNew.dateWordsTitle",
         ],
       ],
-      [
-        "whatsNew.improvedHeading",
-        [
-          "whatsNew.importsBody", "whatsNew.hiddenBody", "whatsNew.dateChangesBody", "whatsNew.peopleBody",
-          "whatsNew.speedBody", "whatsNew.languagesBody", "whatsNew.smallFixesBodyLinux",
-        ],
-      ],
+      ["whatsNew.improvedHeading", improvedTitles],
     ]);
   });
 
-  it("word the computers and file types cards for a Mac, with its own smaller fixes", () => {
-    expect(bodies(whatsNewSections("mac"))).toEqual([
-      [
-        "whatsNew.newHeading",
-        [
-          "whatsNew.myFilesBody", "whatsNew.computersBodyTrash", "whatsNew.shareBody", "whatsNew.editSaveBody",
-          "whatsNew.collageBody", "whatsNew.albumSelectBody", "whatsNew.textSearchBody", "whatsNew.calendarBody",
-          "whatsNew.fileTypesBodyOther", "whatsNew.fullSizeBody", "whatsNew.placeFromFileBody", "whatsNew.previewsBody",
-        ],
-      ],
-      [
-        "whatsNew.improvedHeading",
-        [
-          "whatsNew.importsBody", "whatsNew.hiddenBody", "whatsNew.dateChangesBody", "whatsNew.peopleBody",
-          "whatsNew.speedBody", "whatsNew.languagesBody", "whatsNew.smallFixesBodyMac",
-        ],
-      ],
-    ]);
+  it("give every new card a text and no improved card one", () => {
+    const [added, improved] = whatsNewSections("windows");
+    expect(added.cards.filter((c) => !c.body)).toEqual([]);
+    expect(improved.cards.filter((c) => c.body)).toEqual([]);
   });
 
   // The window asks for these keys through a template, which the key scan of the sources cannot see.
   it("have a title and a text on every platform in every locale", () => {
     const dicts = { en, cs, de, es, fr, hu, it: itLocale, nl, pl, sk, sl } as Record<string, Record<string, string>>;
     const keys = (["windows", "linux", "mac"] as const).flatMap((p) =>
-      whatsNewSections(p).flatMap((s) => [s.heading, ...s.cards.flatMap((c) => [c.title, c.body])]),
-    );
+      whatsNewSections(p).flatMap((s) => [s.heading, ...s.cards.flatMap((c) => (c.body ? [c.title, c.body] : [c.title]))]),
+    ).concat(WHATS_NEW_CLOSING, WHATS_NEW_SEE_ALL);
     const missing = Object.entries(dicts).flatMap(([lang, dict]) => keys.filter((k) => !dict[k]).map((k) => `${lang} ${k}`));
     expect(Object.keys(dicts)).toHaveLength(11);
     expect(missing).toEqual([]);

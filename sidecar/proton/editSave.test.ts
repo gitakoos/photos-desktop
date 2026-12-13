@@ -174,6 +174,7 @@ describe("saving an edit in the original's place", () => {
 
     expect(saved).toEqual({ uid: NEW, mode: "replace" });
     expect(sent[0]!.asOriginal).toBe(true);
+    expect(sent[0]!.replaces).toBe(OLD);
     expect(sent[0]!.format).toBe("jpeg");
     expect(sent[0]!.tags).toEqual([PhotoTag.Favorites]);
     expect(nodes.get(NEW).photo.albums.map((a: any) => a.nodeUid)).toEqual(["a1", "a2"]);

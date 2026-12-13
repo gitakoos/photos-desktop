@@ -52,6 +52,7 @@ import { setHostWriter, takeHostLine } from "./proton/hostCall.ts";
 import { readCompressionSettings, setCompression, sweepCompressionTemp } from "./proton/compression.ts";
 import { scrubSecrets } from "./scrub.ts";
 import { diag, type DiagArea } from "./proton/diag.ts";
+import { pinEveryFetch } from "./proton/tlsPins.ts";
 import { resourceLog } from "./proton/resourceLog.ts";
 import { sessionLockHeld } from "./proton/sessionLock.ts";
 import { diagnosticsReport, saveDiagnostics, watchJobs, withoutNames } from "./proton/diagReport.ts";
@@ -60,7 +61,9 @@ import { localTiffJpeg } from "./proton/localTiff.ts";
 import { inspectFolder, listLocal } from "./proton/computerSync.ts";
 import { DOCUMENT_MAX, EDIT_MAX, TEXT_MAX, TOO_LARGE } from "./proton/myFilesContent.ts";
 import type { SaveEditInput } from "./proton/videoEdit.ts";
+import type { ShellMediaInfo } from "./proton/upload.ts";
 import { saveModeOf } from "./proton/editSave.ts";
+import { readSubtitle, startSubtitle, stopSubtitle, videoLength, videoTrackStreams } from "./proton/thumbServer.ts";
 
 // Two hard rules for the sidecar's output. (1) stdout carries ONLY JSON-RPC
 // responses; a stray write corrupts the channel and knocks the sidecar offline.
@@ -73,6 +76,8 @@ const RELEASE = process.env.SIDECAR_RELEASE === "1";
 // module imports it on demand). The host sets it too; this keeps it off when the sidecar is
 // started some other way.
 process.env.ORT_DISABLE_TELEMETRY = "1";
+
+pinEveryFetch();
 
 // Single choke point for the log: everything written to stderr (our own
 // diagnostics from every module, the crash handlers, and the dev console echo)
@@ -162,6 +167,21 @@ function frameMap(v: unknown): Record<string, string> {
   return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : {};
 }
 
+/** The host's description of each dropped video by path: numbers only, anything else dropped. */
+function shellMediaMap(v: unknown): Record<string, ShellMediaInfo> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out: Record<string, ShellMediaInfo> = {};
+  for (const [path, info] of Object.entries(v as Record<string, unknown>).slice(0, 10_000)) {
+    if (!info || typeof info !== "object") continue;
+    const n = (k: string) => {
+      const x = (info as Record<string, unknown>)[k];
+      return typeof x === "number" && Number.isFinite(x) && x > 0 ? x : undefined;
+    };
+    out[path] = { width: n("width"), height: n("height"), durationSec: n("durationSec") };
+  }
+  return out;
+}
+
 /** A node uid the window gave, or undefined for none. */
 /** A saved text's bytes; anything past the cap of a text is refused before it is decoded. */
 function textBytes(v: unknown): Buffer {
@@ -172,6 +192,23 @@ function textBytes(v: unknown): Buffer {
 function editedPhotoBytes(v: unknown): Buffer {
   if (typeof v !== "string" || v.length > Math.ceil(EDIT_MAX / 3) * 4) throw new Error(TOO_LARGE);
   return Buffer.from(v, "base64");
+}
+
+/** An entry's place in a zip's listing; -1, which matches none, for anything else. */
+function zipIndex(v: unknown): number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : -1;
+}
+
+/** A zip's password as typed; it is used for the one read or save it came with and never kept. */
+function zipPassword(v: unknown): string | undefined {
+  return typeof v === "string" && v.length > 0 && v.length <= 1024 ? v : undefined;
+}
+
+/** The type a file of a zip is served to the page as: a photo, video or sound type, never a page or SVG. */
+function zipMediaType(v: unknown): string {
+  const type = typeof v === "string" ? v : "";
+  if (!/^(image|video|audio)\/[a-z0-9.+-]{1,64}$/.test(type) || type === "image/svg+xml") throw new Error("NOT_FOUND");
+  return type;
 }
 
 function optionalUid(v: unknown): string | undefined {
@@ -208,6 +245,11 @@ function editSaveInput(p: any): SaveEditInput {
 /** What a read of the copies on Drive takes, as the window asks for it. */
 function driveKinds(p: any) {
   return { faces: p?.faces !== false, labels: p?.labels !== false, search: !!p?.search, faceData: !!p?.faceData };
+}
+
+/** A subtitle stream's number among the video's subtitles, 0 for anything that is not one. */
+function trackNumber(value: unknown): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 63 ? value : 0;
 }
 
 /** `signal` is aborted when the window lets go of the call after it was sent on. */
@@ -288,6 +330,11 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
   offlineAlbumSet: (p) => session.offlineAlbumSet(String(p?.uid ?? ""), p?.on === true),
   getVideo: (p) => session.getVideo(p.uid),
   videoNotStreamable: (p) => session.videoNotStreamable(String(p?.uid ?? "")),
+  videoTracks: (p) => videoTrackStreams(String(p?.uid ?? ""), p?.shared === true),
+  videoLength: (p) => videoLength(String(p?.uid ?? ""), p?.shared === true),
+  videoSubtitleStart: (p) => startSubtitle(String(p?.uid ?? ""), trackNumber(p?.n), p?.shared === true),
+  videoSubtitleRead: (p) => readSubtitle(String(p?.id ?? ""), Number(p?.from ?? 0)),
+  videoSubtitleStop: (p) => stopSubtitle(String(p?.id ?? "")),
   getMotionClip: (p) => session.getMotionClip(String(p?.uid ?? "")),
   localMotionClip: (p) => session.localMotionClip(String(p?.path ?? "")),
   // A local TIFF the host could not decode itself, with the path it vetted and the view file it named.
@@ -297,12 +344,26 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
   filePlace: (p) => session.filePlace(String(p?.uid ?? "")),
   startSaveOriginals: (p) => session.startSaveOriginals(p.uids, p.destDir),
   saveStatus: () => session.saveStatus(),
+  startSaveZip: (p) =>
+    session.startSaveZip(
+      Array.isArray(p?.uids) ? p.uids.map(String) : [],
+      String(p?.destFile ?? ""),
+      typeof p?.password === "string" && p.password ? p.password : undefined,
+    ),
+  saveZipStatus: () => session.saveZipStatus(),
+  cancelSaveZip: () => session.cancelSaveZip(),
   listForMount: (p) => session.listForMount(p.offset ?? 0, p.limit ?? 50),
   hydrateFile: (p) => session.hydrateFile(p.uid, typeof p.dir === "string" ? p.dir : undefined),
   // The same download for the "keep every photo" pass, on a lane that yields to the window.
   hydrateFileBg: (p) => session.hydrateFile(p.uid, typeof p.dir === "string" ? p.dir : undefined),
   mountFates: (p) => session.mountFates(Array.isArray(p?.uids) ? p.uids.map(String) : []),
   mountDigests: (p) => session.mountDigests(Array.isArray(p?.uids) ? p.uids.map(String) : []),
+  mountReplacements: (p) => session.mountReplacements(Array.isArray(p?.uids) ? p.uids.map(String) : []),
+  stagedReplaceNext: (p) =>
+    session.stagedReplaceNext(typeof p?.uid === "string" ? p.uid : "", typeof p?.path === "string" ? p.path : ""),
+  replaceFromFile: (p) =>
+    session.replaceFromFile(typeof p?.uid === "string" ? p.uid : "", typeof p?.path === "string" ? p.path : "", p?.frames ?? {}, p?.media ?? {}),
+  replaceFromFileStatus: (p) => session.replaceFromFileStatus(Number(p?.job)),
   keepReady: () => session.keepReady(),
   mountHidden: () => session.mountHidden(),
   startHydrate: (p) => session.startHydrate(p.uid, typeof p.dir === "string" ? p.dir : undefined),
@@ -428,7 +489,7 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
     p?.apply === true ? session.computerSync().applyHeld(String(p?.id ?? "")) : session.computerSync().restoreHeld(String(p?.id ?? "")),
   myFilesInvitationAnswer: (p) => session.myFilesInvitationAnswer(String(p?.uid ?? ""), p?.accept === true),
   myFilesUpload: (p) =>
-    session.myFilesBrowser().startUpload(optionalUid(p?.parentUid), pathList(p?.paths), frameMap(p?.frames)),
+    session.myFilesBrowser().startUpload(optionalUid(p?.parentUid), pathList(p?.paths), frameMap(p?.frames), shellMediaMap(p?.media)),
   myFilesUploadStatus: () => session.myFilesBrowser().uploadStatus(),
   myFilesUploadCancel: () => session.myFilesBrowser().cancelUpload(),
   myFilesUploadRetry: () => session.myFilesBrowser().retryUpload(),
@@ -449,6 +510,31 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
   myFilesPreview: (p) => session.myFilesPreview(String(p?.uid ?? "")),
   myFilesVideo: (p) => session.myFilesVideo(String(p?.uid ?? "")),
   myFilesZip: (p, signal) => session.myFilesZip(String(p?.uid ?? ""), signal),
+  myFilesZipEntry: (p) =>
+    session.myFilesZipEntry(
+      String(p?.uid ?? ""),
+      zipIndex(p?.index),
+      zipPassword(p?.password),
+      p?.kind === "text" ? TEXT_MAX : DOCUMENT_MAX,
+    ),
+  myFilesZipMedia: (p) => session.myFilesZipMedia(String(p?.uid ?? ""), zipIndex(p?.index), zipPassword(p?.password), zipMediaType(p?.mediaType)),
+  myFilesZipMediaDone: (p) => {
+    if (typeof p?.id === "string") session.myFilesZipMediaDone(p.id);
+    else session.myFilesZipMediaCancel(String(p?.uid ?? ""), zipIndex(p?.index));
+    return { done: true };
+  },
+  myFilesZipCancel: (p) => {
+    session.myFilesBrowser().cancelZipEntry(String(p?.uid ?? ""), zipIndex(p?.index));
+    return { cancelled: true };
+  },
+  myFilesZipSave: (p) =>
+    session.myFilesZipSave(
+      String(p?.uid ?? ""),
+      p?.index === null ? null : zipIndex(p?.index),
+      zipPassword(p?.password),
+      String(p?.destDir ?? ""),
+      String(p?.name ?? ""),
+    ),
   myFilesContent: (p) =>
     session.myFilesContent(String(p?.uid ?? ""), p?.kind === "text" ? "text" : "document", optionalUid(p?.known)),
   myFilesRevision: (p) => session.myFilesBrowser().revision(String(p?.uid ?? "")),
@@ -513,6 +599,10 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
     ),
   discardImport: () => session.discardImport(),
   dropReplaced: () => session.dropReplaced(),
+  stagedDropPhoto: (p) =>
+    session.stagedDropPhoto(typeof p?.path === "string" ? p.path : "", typeof p?.name === "string" ? p.name : ""),
+  dropUploadState: (p) => session.dropUploadState(typeof p?.path === "string" ? p.path : ""),
+  withdrawDrop: (p) => session.withdrawDrop(typeof p?.path === "string" ? p.path : ""),
   startDropUpload: (p) =>
     session.startDropUpload(
       Array.isArray(p.paths) ? p.paths.filter((x: unknown) => typeof x === "string") : [],

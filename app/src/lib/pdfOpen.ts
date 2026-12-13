@@ -20,7 +20,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { PDFWorker, getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { PDFWorker, PasswordResponses, getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 let worker: PDFWorker | null = null;
 let port: Worker | null = null;
@@ -56,6 +56,13 @@ export function withTimeout<T>(promise: Promise<T>, ms = PDF_STEP_MS): Promise<T
   });
 }
 
+/** Whether a PDF failed to open for its password: none given yet, or a wrong one. */
+export function pdfLockOf(error: unknown): "needed" | "wrong" | null {
+  const e = error as { name?: unknown; code?: unknown } | null;
+  if (e?.name !== "PasswordException") return null;
+  return e.code === PasswordResponses.INCORRECT_PASSWORD ? "wrong" : "needed";
+}
+
 /** Ends the shared worker, as one stuck on a file cannot be stopped any other way; the next PDF starts a new one. */
 export function resetPdfWorker(): void {
   worker?.destroy();
@@ -69,7 +76,7 @@ export function resetPdfWorker(): void {
  * one worker of the window's own: a task given a worker never ends it when it is destroyed, where
  * one made from a shared port would end it under every other PDF still open.
  */
-export function openPdf(bytes: Uint8Array) {
+export function openPdf(bytes: Uint8Array, password?: string) {
   if (!worker || worker.destroyed) {
     // Bundled beside the app and loaded from it: nothing comes from outside.
     port = new Worker(new URL("pdfjs-dist/legacy/build/pdf.worker.min.mjs", import.meta.url), { type: "module" });
@@ -78,6 +85,7 @@ export function openPdf(bytes: Uint8Array) {
   return getDocument({
     // A copy: the worker takes the buffer it is given.
     data: bytes.slice(),
+    password,
     worker,
     useWasm: false,
     useWorkerFetch: false,

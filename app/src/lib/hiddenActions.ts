@@ -41,6 +41,7 @@ const LEAVES_HIDDEN: ReadonlySet<PhotoAction> = new Set<PhotoAction>([
   "makeCollage",
   "compress",
   "share",
+  "downloadZip",
 ]);
 
 /** Whether a hidden photo is offered this action; one that is not is left out, never greyed. */

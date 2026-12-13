@@ -452,6 +452,17 @@ describe("description, copyright and private info", () => {
     expect(f.calls).toEqual(["upload", "tags:0", "album:vol~a1", `carry:${OLD}>${NEW}`, `trash:${OLD}`]);
   });
 
+  it("marks the corrected copy as replacing the original, not what the original replaced", async () => {
+    const { f, deps, seen } = recording();
+    f.nodes.get(OLD).activeRevision.value.claimedAdditionalMetadata = { Camera: { Model: "x" }, PhotosForProton: { Replaces: "older" } };
+    const entry: any = { uid: OLD, captureMs: 0, meta: { kind: "text", description: "Sunset" }, stage: "queued" };
+
+    expect(await replaceOne(deps, entry, () => {})).toBe("changed");
+
+    expect(seen.meta.additionalMetadata.PhotosForProton).toEqual({ Replaces: "old" });
+    expect(seen.meta.additionalMetadata.Camera).toEqual({ Model: "x" });
+  });
+
   it("leaves a photo that already holds the text alone", async () => {
     const same = recording();
     jpeg = await stamped();
@@ -675,7 +686,7 @@ describe("the queue", () => {
     f.nodes.get(OLD).activeRevision.value.claimedAdditionalMetadata = { Location: { Latitude: 1, Longitude: 2 }, Camera: { Model: "x" } };
     const entry: any = { uid: OLD, captureMs: 0, meta: { kind: "strip", location: true, camera: false, text: false }, stage: "queued" };
     expect(await replaceOne(deps, entry, () => {})).toBe("changed");
-    expect(seen.meta.additionalMetadata).toEqual({ Camera: { Model: "x" } });
+    expect(seen.meta.additionalMetadata).toEqual({ Camera: { Model: "x" }, PhotosForProton: { Replaces: "old" } });
     expect(seen.bytes!.equals(jpeg)).toBe(false);
     expect(claimChangedByStrip({ Camera: { Model: "x" } }, { location: true, camera: true })).toBe(false);
   });

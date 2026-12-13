@@ -154,6 +154,14 @@ describe("putting settings from Drive together with this computer's", () => {
     expect(valueOf(store, "appearance.theme")).toBe("dark");
   });
 
+  it("takes the phone's Seasonal logo switch as a shared setting", () => {
+    const store = new SettingsSyncStore(false);
+    store.takeIn(copy(PHONE, "android", [["appearance.seasonalLogo", false, 100]]), PC);
+    expect(valueOf(store, "appearance.seasonalLogo")).toBe(false);
+    store.stamp([{ id: "appearance.seasonalLogo", x: true }], PC, 200);
+    expect(store.forDrive(PC, "PC", 1).scalars).toContainEqual({ key: "appearance.seasonalLogo", value: true, changedAt: 200 });
+  });
+
   it("ignores a platform setting from an android copy, and takes the shared one", () => {
     const store = new SettingsSyncStore(false);
     store.takeIn(

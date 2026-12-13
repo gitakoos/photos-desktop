@@ -27,7 +27,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { open as openFile } from "node:fs/promises";
+import { open as openFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import { PhotoTag, ProtonDriveClient, ThumbnailType } from "@protontech/drive-sdk";
@@ -181,7 +181,7 @@ import {
 import { clearSignOutHold, readSignOutHold, writeSignOutHold } from "./signOutHold.ts";
 import { SavedCopies, SharedBackup, type BackupKind, type BackupStatus, type SignOutSave } from "./sharedBackup.ts";
 import { checkMyFolders, headCheck, listMyFolder, type ChosenMyFile, type MyFolderListing } from "./myFilesImport.ts";
-import { MyFilesBrowser, playableMediaType, uploadLocalFile, type MyFilesListing } from "./myFilesBrowse.ts";
+import { MyFilesBrowser, playableMediaType, uploadLocalFile, type MyFilesListing, type ZipOpener, type ZipSaved } from "./myFilesBrowse.ts";
 import { ComputerSync, downloadNodeTo, type ComputerSyncOverview, type SyncedFolderView } from "./computerSync.ts";
 import { baseFileName } from "./computerSyncState.ts";
 import { SyncedFolderList } from "./computerSyncStore.ts";
@@ -202,18 +202,18 @@ import { hiddenStore, isGoneOnDrive, type HiddenKind, type HiddenState } from ".
 import { settingsSyncStore } from "./settingsSync.ts";
 import { albumOrderStore, linkOf as albumLinkOf, type AlbumOrderView } from "./albumOrder.ts";
 import { isTransient, withRetry } from "./transient.ts";
-import { activeRevisionOf, nodeDurationMs, nodeLocation, nodeName, toMillis } from "./nodes.ts";
+import { activeRevisionOf, nodeDurationMs, nodeLocation, nodeName, nodeNow, toMillis } from "./nodes.ts";
 import { nodeDetails, saveDetails } from "./nodeDetails.ts";
 import { isStall, SDK_STALL_MS, StallError, withStallGuard } from "./stallGuard.ts";
 import { startThumbServer, stopThumbServer } from "./thumbServer.ts";
 import { FaceCovers } from "./faceCover.ts";
-import { MAX_STREAMED_VIDEO, NOT_STREAMABLE, OpenVideos, startVideo, videoFromBytes, type VideoAnswer, type VideoSource } from "./videoStream.ts";
+import { MAX_STREAMED_VIDEO, NOT_STREAMABLE, OpenVideos, startVideo, VIDEO_START_MS, videoFromBytes, type VideoAnswer, type VideoSource } from "./videoStream.ts";
 import { rangedSource } from "./videoConvert.ts";
 import { accountMatch, recordAccountKeys, recordedAccountKeys } from "./accountSwitch.ts";
 import { accountTag, adoptAccountState, forgetStateOwner, setAsideAccountState, stateOwner } from "./accountState.ts";
 import { hostCall, hostNotice } from "./hostCall.ts";
 import { NotReadyError, PhotoEvents, sealedAnchorStore, type FeedEvent } from "./photoEvents.ts";
-import { forgetSignedBlockLists, openDownloader, openVerifiedSeekable, UNVERIFIED } from "./downloadSlots.ts";
+import { forgetSignedBlockLists, openDownloader, openSeekable, openVerifiedSeekable, UNVERIFIED } from "./downloadSlots.ts";
 import { FilePlaces, LOCAL_READ_MAX, readFileGeo, type Geo } from "./filePlace.ts";
 import { PowerWatch } from "./scanPipeline.ts";
 import { failureOf, missFor, onTheWay, type MissEntry, type ScanMiss } from "./scanMisses.ts";
@@ -225,8 +225,12 @@ import { KeptIndex } from "./myFilesIndex.ts";
 import { isOfflineView, MyFilesOffline, type MyFilesOfflineStatus, type OfflineDrive } from "./myFilesOffline.ts";
 import { editGoesToQueue, MyFilesPendingEdits, type DrainResult, type PendingEditView } from "./myFilesPendingEdits.ts";
 import { exportOfflineFiles, type OfflineExportResult } from "./myFilesOfflineExport.ts";
-import { capOf, type ContentKind, type FileContent } from "./myFilesContent.ts";
-import { bytesRead, listZip, type RangeRead, type ZipListing } from "./zipListing.ts";
+import { capOf, useHeldZip, type ContentKind, type FileContent } from "./myFilesContent.ts";
+import { entryBoxSource, openZipEntryStream, type HeldZip } from "./zipEntryStream.ts";
+import { zipRecordAt } from "./zipEntry.ts";
+import { readMp4DurationMs } from "./mp4Date.ts";
+import { bytesRead, listZip, type RangeRead, type ZipListing, type ZipRecord } from "./zipListing.ts";
+import { cancelSaveZip as stopSaveZip, getZipSaveStatus, resetZipSaveState, startSaveZip as runSaveZip, type ZipSaveStatus } from "./zipSave.ts";
 import {
   cancelHydrate as stopHydrate,
   getOriginal as readOriginal,
@@ -269,11 +273,15 @@ import {
   type CloudEditorSource,
 } from "./editor.ts";
 import { canReplace, editMetaWith, saveEdit, type EditSaveDeps, type EditSaved, type SaveMode } from "./editSave.ts";
+import { isMediaFile } from "./fileTypes.ts";
+import { fileRefusal, photoOfDrop, replaceFromFile as runReplaceFromFile, uploadFileAs, type FileReplaced } from "./fileReplace.ts";
+import { findReplacements, followEach, Followed, ReplaceMarks, sameNamedPhotos, stagedReplaceNext as runStagedReplaceNext, type Found } from "./replaceFollow.ts";
 import {
   addToOfflineAlbum,
   isOfflineReady,
   isPinned,
   keepOfflineAlso,
+  keptOneByOne,
   noteOfflineTimes,
   offlineLibrary,
   offlineAlbums as readOfflineAlbums,
@@ -302,6 +310,15 @@ import {
   discardImport as runDiscardImport,
   startDropUpload as runDropUpload,
   takeDropReplaced,
+  dropState as runDropState,
+  dropDone,
+  withdrawPendingDrop,
+  type DropState,
+  frameKey,
+  framesForFiles,
+  isStagedDrop,
+  sha1Of,
+  ownFrames,
   onPhotosUploaded,
   thumbnailPair,
   type ShellMediaInfo,
@@ -415,10 +432,28 @@ const SCAN_DOWNLOADS_MAX = 8;
 /** How long the picker's knowledge of which folders hold photos is kept. */
 const MY_FOLDERS_FRESH_MS = 10 * 60_000;
 const MY_FILES_VIDEOS_KEPT = 64;
+/** Files of zips let in to play at once: the one shown and a few stepped back from. */
+const ZIP_MEDIA_KEPT = 4;
+
+/** A file of a zip let in to play: the zip it is in, its record, the password that opens it, and the zip still held from letting it in. */
+type ZipMedia = { zipUid: string; record: ZipRecord; password: string | undefined; mime: string; held?: HeldZip };
+/** The id a file of a zip is read by, its size and, for an MP4 stored as it is, its length. */
+type ZipMediaLetIn = { id: string; size: number; durationMs: number | null };
 /** How often the files kept offline are read again from Drive while signed in. */
 const MY_FILES_OFFLINE_SYNC_MS = 10 * 60_000;
 /** How soon after a change made here they are. */
 const MY_FILES_OFFLINE_SOON_MS = 3_000;
+
+/** A video too large to hold, read from Drive in ranges, each block checked against its signed list. */
+async function rangedVideo(client: any, uid: string, mime: string, signal: AbortSignal): Promise<VideoAnswer> {
+  const ranged = await openVerifiedSeekable(client, uid, signal);
+  if (!ranged || ranged === UNVERIFIED) return NOT_STREAMABLE;
+  if (signal.aborted || ranged.size <= 0) {
+    ranged.close();
+    return signal.aborted ? null : NOT_STREAMABLE;
+  }
+  return breaksOnFailure(rangedSource(ranged, mime));
+}
 
 /** A source that failed a read is opened afresh on the next ask rather than read again. */
 function breaksOnFailure(source: VideoSource): VideoSource {
@@ -672,13 +707,16 @@ type LockStatus = {
   protect: boolean;
 };
 
-/** A kept zip's entries: held in memory when small, read in ranges from its decrypted copy past that. */
-async function keptZipListing(uid: string): Promise<ZipListing> {
+/** A kept zip's entries. */
+const keptZipListing = (uid: string): Promise<ZipListing> => useHeldZip(holdKeptZip(uid), listZip);
+
+/** A kept zip held open: in memory when small, read in ranges from its decrypted copy past that. */
+async function holdKeptZip(uid: string): Promise<HeldZip> {
   const size = originalSize(uid);
   if (size !== null && size <= MAX_INMEMORY_VIDEO) {
     const bytes = originalGet(uid);
     if (!bytes) throw new Error("NOT_FOUND");
-    return listZip(bytesRead(bytes), bytes.length);
+    return { read: bytesRead(bytes), size: bytes.length, close: () => {}, refused: () => false };
   }
   const source = await sealedVideo(uid, "application/zip");
   const gone = new AbortController();
@@ -688,12 +726,15 @@ async function keptZipListing(uid: string): Promise<ZipListing> {
     if (end >= offset) for await (const piece of source.read(offset, end, gone.signal)) parts.push(piece);
     return new Uint8Array(Buffer.concat(parts));
   };
-  try {
-    return await listZip(read, source.size);
-  } finally {
-    gone.abort();
-    source.close?.();
-  }
+  return {
+    read,
+    size: source.size,
+    close: () => {
+      gone.abort();
+      source.close?.();
+    },
+    refused: () => false,
+  };
 }
 
 /** Who signed a photo's key, name and content, whether each held, and whether Easy Switch brought it in. */
@@ -1148,6 +1189,8 @@ export class ProtonSession {
           // into an album kept offline is fetched.
           void this.hiddenRefresh().catch(() => undefined);
           void this.refreshOfflineAlbums();
+          // A photo kept offline here that another device replaced: the copy that took its place is kept instead.
+          void this.followReplacedPins();
           // This install's face copy read back while face recognition is off is held, not taken in:
           // the read-back stays open until it is, or the names it carries would be written over.
           if (readBack && data.ownRead && (!kinds.faceData || faceScanner.takesCopies())) writeBackupFlags({ ownTaken: true });
@@ -1879,6 +1922,7 @@ export class ProtonSession {
     this.faceCovers.clear();
     this.videos.clear();
     this.myFilesVideos.clear();
+    this.clearZipMedia();
     this.myFilesImage = null;
     this.convertRefusals.clear();
     forgetSignedBlockLists();
@@ -1926,12 +1970,16 @@ export class ProtonSession {
     // with everything else: leaving it would let a listing for the NEXT account
     // be served from the previous one's snapshot.
     resetDownloadState();
+    resetZipSaveState();
     // Nor a decrypted original or a lighter copy left in the temporary folder.
     void sweepCompressionTemp();
     // Same for the offline list: it is sealed with the key we just forgot, so the
     // in-memory copy must go too. The stored originals stay for this account to
     // come back to; sign-out is what removes those, through wipeCache.
     resetOfflineState();
+    this.followed.forget();
+    this.marks.forget();
+    dropDone.forget();
     return { ok: true };
   }
 
@@ -2048,6 +2096,7 @@ export class ProtonSession {
     this.faceCovers.clear();
     this.videos.clear();
     this.myFilesVideos.clear();
+    this.clearZipMedia();
     this.myFilesImage = null;
     this.convertRefusals.clear();
     forgetSignedBlockLists();
@@ -2075,6 +2124,7 @@ export class ProtonSession {
     this.stopPendingWake();
     this.email = "";
     resetDownloadState();
+    resetZipSaveState();
     process.stderr.write("[sidecar] the session was ended on Proton's side\n");
     hostNotice("sessionEnded");
   }
@@ -2113,6 +2163,7 @@ export class ProtonSession {
     this.faceCovers.clear();
     this.videos.clear();
     this.myFilesVideos.clear();
+    this.clearZipMedia();
     this.myFilesImage = null;
     this.convertRefusals.clear();
     forgetSignedBlockLists();
@@ -2126,8 +2177,12 @@ export class ProtonSession {
     this.stopPendingWake();
     this.removeStoredAccount();
     resetDownloadState();
+    resetZipSaveState();
     void sweepCompressionTemp();
     resetOfflineState();
+    this.followed.forget();
+    this.marks.forget();
+    dropDone.forget();
   }
 
   /**
@@ -3498,6 +3553,103 @@ export class ProtonSession {
     }
   }
 
+  /** A zip opened from its kept copy when that is current, from Drive otherwise, the kept one when Drive fails. */
+  private zipOpener(uid: string): ZipOpener {
+    return async (signal, use) => {
+      if (this.keptToServe(uid)) return useHeldZip(holdKeptZip(uid), use);
+      try {
+        return await useHeldZip(this.myFilesBrowser().zipHold(uid, signal), use);
+      } catch (e) {
+        if (!this.keptFallback(uid, e, signal)) throw e;
+        return useHeldZip(holdKeptZip(uid), use);
+      }
+    };
+  }
+
+  /** Whether a zip Drive failed to give is read from its kept copy instead. */
+  private keptFallback(uid: string, e: unknown, signal: AbortSignal): boolean {
+    const ours = String((e as { message?: unknown })?.message ?? "").startsWith("ZIP_");
+    return !ours && !signal.aborted && !!this.keptOffline(uid) && isOfflineReady(uid);
+  }
+
+  /** A zip held open as `zipOpener` would open it, for as long as a player reads a file of it. */
+  private async holdZip(uid: string, signal: AbortSignal): Promise<HeldZip> {
+    if (this.keptToServe(uid)) return holdKeptZip(uid);
+    try {
+      return await this.myFilesBrowser().zipHold(uid, signal);
+    } catch (e) {
+      if (!this.keptFallback(uid, e, signal)) throw e;
+      return holdKeptZip(uid);
+    }
+  }
+
+  /** Serves a zip's photo, video or sound in ranges under an id of its own, password held until let go; polled. */
+  myFilesZipMedia(uid: string, index: number, password: string | undefined, mime: string): ReadStatus<ZipMediaLetIn> {
+    return this.zipMediaJobs.poll(`${uid}#${index}`, async (signal) => {
+      const media = await this.letInZipMedia(uid, index, password, mime, signal);
+      if (signal.aborted) this.myFilesZipMediaDone(media.id);
+      return media;
+    });
+  }
+
+  private async letInZipMedia(uid: string, index: number, password: string | undefined, mime: string, signal: AbortSignal): Promise<ZipMediaLetIn> {
+    const held = await this.holdZip(uid, signal);
+    try {
+      const record = await zipRecordAt(held.read, held.size, index);
+      const entry = await openZipEntryStream({ ...held, close: () => {} }, record, password);
+      const durationMs = entry.direct && mime.startsWith("video/") ? await readMp4DurationMs(entryBoxSource(entry)) : null;
+      const id = `zipentry-${randomUUID().replaceAll("-", "")}`;
+      this.zipMedia.set(id, { zipUid: uid, record, password, mime, held });
+      while (this.zipMedia.size > ZIP_MEDIA_KEPT) this.myFilesZipMediaDone(this.zipMedia.keys().next().value!);
+      return { id, size: record.size, durationMs };
+    } catch (e) {
+      held.close();
+      throw e;
+    }
+  }
+
+  /** Stops letting in a file of a zip still being opened. */
+  myFilesZipMediaCancel(uid: string, index: number): void {
+    this.zipMediaJobs.cancel(`${uid}#${index}`);
+  }
+
+  /** Lets go of a file of a zip the window played: its reads stop and its password is forgotten. */
+  myFilesZipMediaDone(id: string): void {
+    const media = this.zipMedia.get(id);
+    if (!media) return;
+    this.zipMedia.delete(id);
+    media.held?.close();
+    this.videos.forget(id);
+  }
+
+  private clearZipMedia(): void {
+    this.zipMediaJobs.stop();
+    for (const media of this.zipMedia.values()) media.held?.close();
+    this.zipMedia.clear();
+  }
+
+  /** A file of a zip let in by `myFilesZipMedia`, read in ranges from the zip held open while it plays; the first read takes the zip held to let it in. */
+  private async zipMediaSource(media: ZipMedia, signal: AbortSignal): Promise<VideoAnswer> {
+    const held = media.held ?? (await this.holdZip(media.zipUid, signal));
+    media.held = undefined;
+    try {
+      return breaksOnFailure(rangedSource(await openZipEntryStream(held, media.record, media.password), media.mime));
+    } catch (e) {
+      held.close();
+      throw e;
+    }
+  }
+
+  /** One file of a zip unpacked into memory for the viewer; polled. */
+  myFilesZipEntry(uid: string, index: number, password: string | undefined, cap: number): ReadStatus<FileContent> {
+    return this.myFilesBrowser().zipEntry(uid, index, password, cap, this.zipOpener(uid));
+  }
+
+  /** One file of a zip, or all of them, saved into a folder the user picked; polled. */
+  myFilesZipSave(uid: string, index: number | null, password: string | undefined, destDir: string, zipName: string): ReadStatus<ZipSaved> {
+    return this.myFilesBrowser().zipSave(uid, index, password, destDir, zipName, this.zipOpener(uid));
+  }
+
   /**
    * A Drive client for one read or save of the shared backup, whose nodes come fresh from the
    * server: the long-lived client's node cache never learns of a revision, a file or a folder
@@ -3907,6 +4059,9 @@ export class ProtonSession {
   private videos = new OpenVideos((uid, signal) => this.videoSource(uid, signal));
   /** Videos whose blocks did not match their signed list, by uid, with when that is forgotten. */
   private convertRefusals = new Map<string, number>();
+  /** Files of zips the window was let play or show, by their own id: see `myFilesZipMedia`. */
+  private zipMedia = new Map<string, ZipMedia>();
+  private zipMediaJobs = new ReadJobs<ZipMediaLetIn>(4, 60_000);
   /** Videos of My files the window was let play, by uid: see `myFilesVideo`. */
   private myFilesVideos = new Map<string, { mime: string; durationMs: number | null }>();
   /** The photo of My files the viewer was last let open in full. */
@@ -3933,9 +4088,10 @@ export class ProtonSession {
       return (await photos.getMyPhotosRootFolder()).treeEventScopeId;
     },
     sealedAnchorStore(),
-    () => {
+    (uids) => {
       hostNotice("timelineChanged");
       this.libraryChanged();
+      void this.photosChanged(uids);
     },
   );
   private thumbFlush: ReturnType<typeof setTimeout> | null = null;
@@ -3953,8 +4109,15 @@ export class ProtonSession {
         (uid, box, gone, side) => this.faceCovers.get(uid, box, gone, side),
         (uid) => this.videos.get(uid),
         (uid, gone) => this.convertSource(uid, gone),
+        (uid, gone) => (this.photos && !this.zipMedia.has(uid) ? this.openHead(this.myFilesVideos.has(uid) ? this.myFilesClient() : this.photos, uid, gone) : Promise.resolve(null)),
       ),
     };
+  }
+
+  /** A video's first bytes for its track list, its node read first so the SDK's download does not wait behind a batch. */
+  private async openHead(client: any, uid: string, gone: AbortSignal) {
+    await nodeNow(client, uid).catch(() => {});
+    return gone.aborted ? null : openSeekable(client, uid, gone);
   }
 
   /**
@@ -4170,16 +4333,10 @@ export class ProtonSession {
 
   // ---- Download ----
 
-  /**
-   * A video for the window to play over the thumbnail server, a range at a time. A copy
-   * kept offline plays from the disk, with or without Proton: held in memory when small,
-   * decrypted to the staging folder past MAX_INMEMORY_VIDEO; otherwise it is downloaded
-   * from Proton. NOT_STREAMABLE when it never can be: the kept copy does not decrypt, not
-   * a video, Proton does not say how large it is (which ranges need), or it is over
-   * MAX_STREAMED_VIDEO. Null when it cannot be had just now, or `signal`
-   * fired. The window falls back to `getVideo` for both.
-   */
+  /** A video played over the thumbnail server: kept copy, download, or past MAX_STREAMED_VIDEO checked ranges; null to retry. */
   private async videoSource(uid: string, signal: AbortSignal): Promise<VideoAnswer> {
+    const inZip = this.zipMedia.get(uid);
+    if (inZip) return this.zipMediaSource(inZip, signal);
     const fromMyFiles = this.myFilesVideos.get(uid);
     if (fromMyFiles) {
       // A file of My files read from Drive; its kept copy plays when Drive gives nothing.
@@ -4198,24 +4355,26 @@ export class ProtonSession {
       if (stored) return videoFromBytes(stored, mime);
     }
     if (!this.photos) return null;
-    const node = await this.photos.getNode(uid);
+    const nodeAt = performance.now();
+    const node = await nodeNow(this.photos, uid);
+    diag.record("drive", "video_node", performance.now() - nodeAt);
     if (signal.aborted) return null;
     const mime = (node as any)?.mediaType || "video/mp4";
     if (!String(mime).startsWith("video/")) return NOT_STREAMABLE;
     // The downloader holds one of the SDK's few download slots from here until a download
     // of it ends: every way out below either downloads or gives the slot back unused. A
     // wait for a free slot ends when `signal` fires.
+    const slotAt = performance.now();
     const opened = await openDownloader(this.photos, uid, signal);
+    diag.record("drive", "video_slot", performance.now() - slotAt);
     if (signal.aborted) {
       opened.unused();
       return null;
     }
     const size = opened.downloader.getClaimedSizeInBytes?.() ?? 0;
-    if (!size || size > MAX_STREAMED_VIDEO) {
-      opened.unused();
-      return NOT_STREAMABLE;
-    }
-    return startVideo(opened, size, mime, signal);
+    if (size > 0 && size <= MAX_STREAMED_VIDEO) return startVideo(opened, size, mime, signal);
+    opened.unused();
+    return size ? rangedVideo(this.photos, uid, mime, signal) : NOT_STREAMABLE;
   }
 
   /**
@@ -4229,13 +4388,15 @@ export class ProtonSession {
     const refusedUntil = this.convertRefusals.get(uid);
     if (refusedUntil !== undefined && Date.now() < refusedUntil) return NOT_STREAMABLE;
     this.convertRefusals.delete(uid);
+    const inZip = this.zipMedia.get(uid);
+    if (inZip) return this.zipMediaSource(inZip, gone);
     const fromMyFiles = this.myFilesVideos.get(uid);
     if (fromMyFiles) return this.convertRanged(this.myFilesClient(), uid, fromMyFiles.mime, fromMyFiles.durationMs ?? 0, gone);
     if (isOfflineReady(uid) || !this.photos) {
       const kept = await this.sharedVideo(uid);
       if (kept !== NOT_STREAMABLE || !this.photos) return kept;
     }
-    const node = await this.photos.getNode(uid);
+    const node = await diag.time("drive", "video_node", () => nodeNow(this.photos, uid));
     if (gone.aborted) return null;
     const mime = (node as any)?.mediaType || "video/mp4";
     if (!String(mime).startsWith("video/")) return NOT_STREAMABLE;
@@ -4322,14 +4483,7 @@ export class ProtonSession {
     const size = opened.downloader.getClaimedSizeInBytes?.() ?? 0;
     if (size > 0 && size <= MAX_STREAMED_VIDEO) return startVideo(opened, size, mime, signal);
     opened.unused();
-    if (!size) return NOT_STREAMABLE;
-    const ranged = await openVerifiedSeekable(client, uid, signal);
-    if (!ranged || ranged === UNVERIFIED) return NOT_STREAMABLE;
-    if (signal.aborted || ranged.size <= 0) {
-      ranged.close();
-      return signal.aborted ? null : NOT_STREAMABLE;
-    }
-    return breaksOnFailure(rangedSource(ranged, mime));
+    return size ? rangedVideo(client, uid, mime, signal) : NOT_STREAMABLE;
   }
 
   private refuseConversion(uid: string): void {
@@ -4511,6 +4665,7 @@ export class ProtonSession {
             tags: carry.tags,
             exif: original?.exif ?? null,
             format: carry.format,
+            replaces: carry.replaces,
           })
         ).uid,
       albumUid,
@@ -4562,7 +4717,7 @@ export class ProtonSession {
       sourceUid,
       mode,
       async (carry) => {
-        const sent = await runSaveEditedMedia(photos, editMetaWith(input, carry), { asOriginal: carry.asOriginal, tags: carry.tags });
+        const sent = await runSaveEditedMedia(photos, editMetaWith(input, carry), { asOriginal: carry.asOriginal, tags: carry.tags, replaces: carry.replaces });
         size = sent.size;
         return sent.uid;
       },
@@ -4580,6 +4735,21 @@ export class ProtonSession {
 
   saveStatus(): SaveStatus {
     return readSaveStatus();
+  }
+
+  /** Kicks a save into one ZIP file off and returns at once; the UI polls `saveZipStatus`. */
+  startSaveZip(uids: string[], destFile: string, password?: string): { started: boolean } {
+    if (!this.photos) throw new Error("Not signed in");
+    return { started: runSaveZip(this.photos, uids, destFile, hiddenStore.hiddenPhotoTest(), password) };
+  }
+
+  saveZipStatus(): ZipSaveStatus {
+    return getZipSaveStatus();
+  }
+
+  cancelSaveZip(): { cancelled: true } {
+    stopSaveZip();
+    return { cancelled: true };
   }
 
   async listForMount(offset: number, limit: number): Promise<MountPage> {
@@ -4896,6 +5066,150 @@ export class ProtonSession {
   async offlineAlbumSet(uid: string, on: boolean): Promise<OfflineStatus> {
     if (!this.photos) throw new Error("Not signed in");
     return setAlbumOffline(this.photos, uid, on ? await this.albumMemberUids(uid) : null);
+  }
+
+  /** The replacements made on other devices that this computer has followed. */
+  private followed = new Followed();
+  private marks = new ReplaceMarks();
+
+  private followDeps() {
+    const photos = this.photos;
+    return {
+      photos,
+      sameNamed: (names: string[]) => sameNamedPhotos(photos, names),
+      marks: () => this.marks.snapshot(),
+      sameCaptured: (captureMs: number) => this.sameCaptured(captureMs),
+    };
+  }
+
+  /** The photos of the last timeline listing taken within the second of `captureMs`. */
+  private sameCaptured(captureMs: number): string[] {
+    const run = this.timelineRun;
+    if (!run || run.offline) return [];
+    return run.items.filter((item) => Math.abs(item.captureTime - captureMs) < 1000).map((item) => item.uid);
+  }
+
+  /** Notes the replaces marks of nodes read for another reason; a store that cannot be written now is read again later. */
+  private noteMarks(nodes: any[]): void {
+    try {
+      this.marks.noteFrom(nodes);
+    } catch (e) {
+      rethrowLocked(e);
+    }
+  }
+
+  /** Notes the replaces marks of changed photos, tells the host of each replacement, and moves offline pins to it. */
+  private async photosChanged(uids: string[]): Promise<void> {
+    if (!this.photos) return;
+    try {
+      const marked = await this.marks.noteUids(this.photos, uids);
+      // A changed photo may be one gone to the trash in a replacement, or the photo it replaced.
+      const olds = [...new Set([...uids, ...marked.map(([old]) => old)])];
+      const found = await findReplacements(this.followDeps(), olds);
+      for (const f of found ?? []) hostNotice("photoReplaced", { oldUid: f.oldUid, newUid: f.newUid });
+    } catch (e) {
+      rethrowLocked(e);
+      if (!isTransient(e)) process.stderr.write(`[replacefollow] could not read the changed photos: ${(e as Error)?.name ?? "error"}\n`);
+    }
+    await this.followReplacedPins();
+  }
+
+  /** The host is told too, so the File Explorer copy follows as for a replacement made here. */
+  private async followReplacedPins(): Promise<void> {
+    if (!this.photos) return;
+    const pinned = keptOneByOne();
+    if (pinned.length === 0) return;
+    let found: Found[];
+    try {
+      const answer = await findReplacements(this.followDeps(), pinned);
+      if (answer === null) return;
+      found = answer;
+    } catch (e) {
+      if (!isTransient(e)) process.stderr.write(`[replacefollow] could not look for replacements: ${(e as Error)?.name ?? "error"}\n`);
+      return;
+    }
+    const photos = this.photos;
+    const moved = followEach(found, this.followed, (f) => {
+      runPinOffline(photos, [f.newUid]);
+      runUnpinOffline([f.oldUid]);
+      hostNotice("photoReplaced", { oldUid: f.oldUid, newUid: f.newUid });
+    });
+    if (moved > 0) process.stderr.write(`[replacefollow] ${moved} photos kept offline followed to their replacements\n`);
+  }
+
+  /** The photos that took the place of the given ones in the Drive trash, old uid to new. Host-only. */
+  async mountReplacements(uids: string[]): Promise<Record<string, string>> {
+    if (!this.photos) throw new Error("Not signed in");
+    const out: Record<string, string> = {};
+    const found = await findReplacements(this.followDeps(), uids);
+    // Not "none": the host then keeps every copy as it is and asks again at the next fill.
+    if (found === null) throw new Error("the replacements could not be looked up");
+    for (const f of found) out[f.oldUid] = f.newUid;
+    return out;
+  }
+
+  /** By the copy of its bytes staged beside a later save over it (`path`) and its `name`. Host-only. */
+  async stagedDropPhoto(path: string, name: string): Promise<{ uid: string | null }> {
+    if (!this.photos) throw new Error("Not signed in");
+    if (!isStagedDrop(path) || !name) throw new Error("not a staged copy");
+    return { uid: await photoOfDrop(this.photos, path, name, SDK_STALL_MS) };
+  }
+
+  /** What a staged file saved over the photo `uid`, left by a replacement that did not finish, does next. Host-only. */
+  async stagedReplaceNext(uid: string, path: string): Promise<"drop" | "replace" | "conflict" | "upload" | "wait"> {
+    if (!this.photos || !uid || !isStagedDrop(path)) return "wait";
+    let sha1: string;
+    try {
+      sha1 = await sha1Of(path);
+    } catch {
+      return "wait";
+    }
+    return runStagedReplaceNext(this.followDeps(), uid, sha1);
+  }
+
+  /** Files saved over photos, taken in their place, by job: see `replaceFromFile`. */
+  private fileReplaces = new Map<number, { done: boolean; result?: FileReplaced; error?: string }>();
+  private nextFileReplace = 1;
+
+  /** Only a staged drop is taken, and the host deletes it once the job is done; follow with `replaceFromFileStatus`. Host-only. */
+  replaceFromFile(uid: string, path: string, frames: Record<string, string> = {}, media: Record<string, ShellMediaInfo> = {}): { job: number } {
+    if (!this.photos) throw new Error("Not signed in");
+    if (!uid || !isStagedDrop(path) || !isMediaFile(path)) throw new Error("not a staged photo or video");
+    const photos = this.photos;
+    const frame = framesForFiles([path], ownFrames(frames)).get(frameKey(path));
+    const shell = framesForFiles([path], media).get(frameKey(path));
+    const job = this.nextFileReplace++;
+    const state: { done: boolean; result?: FileReplaced; error?: string } = { done: false };
+    this.fileReplaces.set(job, state);
+    const deps = this.editSaveDeps();
+    const mediaType = mediaTypeOf(path) ?? "";
+    void runReplaceFromFile(
+      deps,
+      uid,
+      mediaType,
+      (as) => uploadFileAs(photos, path, as, SDK_STALL_MS, frame, shell),
+      (node) => fileRefusal(path, node, mediaType),
+    )
+      .then((result) => {
+        state.result = result;
+        if (result.status !== "refused") hostNotice("timelineChanged");
+      })
+      .catch((e) => {
+        state.error = (e as Error)?.message ?? String(e);
+      })
+      .finally(() => {
+        state.done = true;
+        if (frame) void rm(frame, { force: true }).catch(() => {});
+      });
+    return { job };
+  }
+
+  /** How a job `replaceFromFile` started is going; a finished one is answered once. Host-only. */
+  replaceFromFileStatus(job: number): { done: boolean; result?: FileReplaced; error?: string } {
+    const state = this.fileReplaces.get(job);
+    if (!state) return { done: true, error: "unknown job" };
+    if (state.done) this.fileReplaces.delete(job);
+    return state;
   }
 
   /** Reads the albums kept offline again, so a photo added to one from anywhere arrives too. */
@@ -5223,6 +5537,7 @@ export class ProtonSession {
       // and it is already in hand here: fetching it separately would mean a second
       // decrypt of a revision this loop has already opened.
       out.push({ uid: n.uid, name: meta.name, mediaType: meta.mediaType, size: size > 0 ? size : null });
+      this.noteMarks([n]);
     }
     return out;
   }
@@ -5269,6 +5584,7 @@ export class ProtonSession {
         metaPut(n.uid, size > 0 ? { ...meta, size } : meta);
         if (geo) out.push({ uid: n.uid, lat: geo[0], lon: geo[1] });
         else fromFile(n.uid);
+        this.noteMarks([n]);
       }
     }
     // `read`: how many had to come from Drive, so the map says it is looking only when it is.
@@ -5555,6 +5871,16 @@ export class ProtonSession {
     return { started: true };
   }
 
+  /** Where the drive drop staged at `path` stands in the upload queue. Host-only. */
+  dropUploadState(path: string): DropState | null {
+    return runDropState(path);
+  }
+
+  /** Takes a drive drop whose upload has not begun out of the queue, for a newer save over it. Host-only. */
+  withdrawDrop(path: string): { withdrawn: boolean } {
+    return { withdrawn: withdrawPendingDrop(path) };
+  }
+
   /** The File Explorer drops that went up lighter since the host last asked. Host-only. */
   dropReplaced(): string[] {
     return takeDropReplaced();
@@ -5625,7 +5951,7 @@ export class ProtonSession {
       return { uid, name: m.name, mediaType: m.mediaType, captureTime: taken, size: m.size ?? null, tags: [] };
     }
     if (!this.photos) throw new Error("Not signed in");
-    const n: any = await this.photos.getNode(uid);
+    const n: any = await nodeNow(this.photos, uid);
     const revision = activeRevisionOf(n);
 
     return {

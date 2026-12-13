@@ -51,11 +51,15 @@ import {
   seekTo,
   type Playing,
 } from "../lib/videoPlayback";
+import { copyQuery, needsCopy, sameCopy, type CopyTracks } from "../lib/videoTracks";
+import { driveTracksSource, stageTracks, useTrackCopy, useVideoLength } from "../lib/videoTrackSources";
 
 /** The viewer's My files mode: the folder's photos and videos, and the My files actions on them. */
 export type MyFilesSource = {
   /** The photos and videos of the folder, in the order the page shows them. */
   items: MyFilesEntry[];
+  /** Every file of the folder, where a video's subtitle files are found. */
+  siblings?: MyFilesEntry[];
   index: number;
   thumbs: Record<string, string>;
   /** Items whose small picture was asked for and does not exist. */
@@ -124,6 +128,14 @@ export function LightboxMyFiles({ myFile }: { myFile: MyFilesSource }) {
     return () => clearTimeout(gone);
   }, [note]);
   const [edits, setEdits] = useState(0);
+  const trackCopy = useTrackCopy(uid);
+  const [resumeAt, setResumeAt] = useState<{ uid: string; at: number } | null>(null);
+  const convertingRef = useRef(false);
+  const siblings = myFile.siblings;
+  const tracksSource = useMemo(
+    () => (isVideo && entry ? driveTracksSource(uid, entry.name, entry.mediaType ?? "", () => !convertingRef.current, siblings) : null),
+    [isVideo, uid, entry?.name, entry?.mediaType, siblings],
+  );
   const suppressCloseUntil = useRef(0);
   /** The revision of the bytes the photo editor opened, which its save is checked against. */
   const editBase = useRef<string | null>(null);
@@ -263,19 +275,46 @@ export function LightboxMyFiles({ myFile }: { myFile: MyFilesSource }) {
     () => (items.length > 1 ? { count: items.length, index, at, thumb, go: onIndex, prefetch } : null),
     [items.length, index, at, thumb, onIndex, prefetch],
   );
+  const letInLength = letIn?.uid === uid && "durationS" in letIn ? letIn : null;
+  const durationS = useVideoLength(uid, letInLength?.durationS ?? 0, !!letInLength);
 
   if (!entry || !viewing) return null;
 
   // ---- The video ----
   const stream = videoStreamUrl(uid);
-  const convertBase = isWindows && isVideo ? videoConvertUrl(uid) : null;
+  // A chosen sound track or drawn-in subtitle plays from a copy, on Linux too.
+  const copiesTracks = needsCopy(trackCopy.tracks);
+  const convertBase = (isWindows || copiesTracks) && isVideo ? videoConvertUrl(uid) : null;
   const playNow: Playing =
     play.uid === uid ? play : { step: firstStep(nativeMayPlay(entry.mediaType ?? "", canPlayType), !!convertBase), startS: 0, playedS: null };
   const allowed = letIn?.uid === uid ? letIn : null;
-  const durationS = allowed && "durationS" in allowed ? allowed.durationS : 0;
   const videoFailed = !stream || playNow.step === "failed" || (!!allowed && "refused" in allowed);
   const converting = !!convertBase && isConverted(playNow.step);
-  const playDown = (atS = 0) => setPlay({ uid, ...afterTrouble(playNow, atS, !!convertBase) });
+  convertingRef.current = converting;
+  const afterTracks = (copied: boolean, atS: number) => {
+    if (copied || (isWindows && !nativeMayPlay(entry.mediaType ?? "", canPlayType))) {
+      setPlay({ uid, step: playNow.step === "encoded" ? "encoded" : "converted", startS: atS, playedS: null });
+    } else {
+      setPlay({ uid, step: "native", startS: 0, playedS: null });
+      setResumeAt({ uid, at: atS });
+    }
+  };
+  const playTracks = (next: CopyTracks, atS: number) => {
+    const was = trackCopy.tracks;
+    if (sameCopy(was, next)) return;
+    trackCopy.set(next);
+    afterTracks(needsCopy(next), atS);
+  };
+  const playDown = (atS = 0) => {
+    const next = afterTrouble(playNow, atS, !!convertBase);
+    if (next.step === "failed" && copiesTracks) {
+      trackCopy.fail();
+      setError(t("viewer.trackFailed"));
+      afterTracks(false, playNow.startS + (Number.isFinite(atS) && atS > 0 ? atS : 0));
+      return;
+    }
+    setPlay({ uid, ...next });
+  };
   const tries = again.uid === uid ? again.n : 0;
 
   const shownVersion = version && versionShown?.key === `${uid}@${version.uid}` ? versionShown : null;
@@ -295,11 +334,13 @@ export function LightboxMyFiles({ myFile }: { myFile: MyFilesSource }) {
           videoFailed || !allowed
             ? null
             : converting && convertBase
-              ? convertedUrl(convertBase, playNow.step, playNow.startS, playsHevc(canPlayType))
+              ? convertedUrl(convertBase, playNow.step, playNow.startS, playsHevc(canPlayType), copyQuery(trackCopy.tracks))
               : tries > 0 || edits > 0
                 ? `${stream}?again=${tries}&edit=${edits}`
                 : stream,
         poster: stillSrc,
+        startAt: !converting && resumeAt?.uid === uid ? resumeAt.at : undefined,
+        tracks: editing ? undefined : stageTracks(tracksSource, trackCopy.failures, playTracks),
         timeline: converting
           ? { offsetS: playNow.startS, durationS, seek: (s: number) => setPlay({ uid, ...seekTo(playNow, s, durationS) }) }
           : undefined,
@@ -404,7 +445,10 @@ export function LightboxMyFiles({ myFile }: { myFile: MyFilesSource }) {
         else playDown(atS);
       }}
       onVideoNoPicture={convertBase ? () => playDown() : undefined}
-      onVideoPlaying={() => setPlay({ uid, ...afterPlaying(playNow) })}
+      onVideoPlaying={() => {
+        setPlay({ uid, ...afterPlaying(playNow) });
+        setResumeAt(null);
+      }}
       toolbar={[
         canEdit && (
           <button

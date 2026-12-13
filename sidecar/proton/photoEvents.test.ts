@@ -95,6 +95,24 @@ describe("the photos event feed", () => {
     events.stop();
   });
 
+  it("hands over the nodes the changes told of, each once", async () => {
+    const store = memoryStore({ scope: "vol", eventId: "E1" });
+    const { feed } = scriptedFeed([
+      [
+        { type: "node_created", eventId: "E2", nodeUid: "vol~a" },
+        { type: "node_updated", eventId: "E3", nodeUid: "vol~b" },
+        { type: "node_updated", eventId: "E4", nodeUid: "vol~a" },
+      ],
+    ]);
+    const onChange = vi.fn();
+    const events = new PhotoEvents(feed, async () => "vol", store, onChange, { debounceMs: 1_500 });
+    events.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(onChange).toHaveBeenCalledWith(["vol~a", "vol~b"]);
+    events.stop();
+  });
+
   it("gathers changes from looks close together into one", async () => {
     const store = memoryStore({ scope: "vol", eventId: "E1" });
     const { feed } = scriptedFeed([[ev("node_created", "E2")], [ev("node_updated", "E3")]]);

@@ -45,6 +45,15 @@ const sample = (embedding: Float32Array, score = 0.9, confident = true, confirme
   confirmed,
 });
 
+const onPhoto = (uid: string, s: FaceSample): FaceSample => ({ ...s, uid });
+
+/** The unit direction `t` of the way from `a` to `b`. */
+function between(a: Float32Array, b: Float32Array, t: number): Float32Array {
+  const mix = a.map((x, i) => x * (1 - t) + b[i] * t);
+  const n = Math.sqrt(dot(mix, mix));
+  return mix.map((x) => x / n);
+}
+
 describe("grouping faces", () => {
   it("keeps two people apart and every face of one together", async () => {
     const rand = seeded(1);
@@ -79,6 +88,37 @@ describe("grouping faces", () => {
     expect(confident[1]).toBe(confident[0]);
   });
 
+  it("puts the faces of one photo in as many groups, however alike they are", async () => {
+    const rand = seeded(50);
+    const someone = direction(rand);
+    const collage = Array.from({ length: 4 }, (_, i) => onPhoto("collage", sample(faceOf(someone, rand, 0.1), 0.9 - i * 0.01)));
+    const groups = await clusterFaces(collage);
+    expect(new Set(groups).size).toBe(4);
+    expect(Array.from(groups).every((g) => g >= 0)).toBe(true);
+  });
+
+  it("sends a face whose closest group holds its photo to the next closest that clears the bar, and never merges the two", async () => {
+    const rand = seeded(51);
+    const someone = direction(rand);
+    const first = faceOf(someone, rand, 0.2);
+    const second = faceOf(someone, rand, 0.2);
+    const groups = await clusterFaces([
+      onPhoto("x", sample(first, 0.99)),
+      onPhoto("x", sample(second, 0.98)),
+      onPhoto("y", sample(between(first, second, 0.3), 0.97)),
+      onPhoto("y", sample(between(first, second, 0.4), 0.96)),
+    ]);
+    expect(groups[0]).not.toBe(groups[1]);
+    expect(groups[2]).toBe(groups[0]);
+    expect(groups[3]).toBe(groups[1]);
+  });
+
+  it("groups as before when every face is on a photo of its own", async () => {
+    const samples = crowd(52, 12, 15, 40);
+    const own = samples.map((s, i) => onPhoto(`photo${i}`, s));
+    expect(Array.from(await clusterFaces(own))).toEqual(Array.from(await clusterFaces(samples)));
+  });
+
   it("can be stopped part way", async () => {
     const rand = seeded(4);
     const samples = Array.from({ length: 300 }, () => sample(direction(rand)));
@@ -101,6 +141,23 @@ describe("placing new faces", () => {
       [a, b],
     );
     expect(Array.from(placed)).toEqual([0, 1, -1]);
+  });
+
+  it("never puts two new faces of one photo with one person", () => {
+    const rand = seeded(53);
+    const a = direction(rand);
+    const placed = assignIncremental([onPhoto("x", sample(faceOf(a, rand))), onPhoto("x", sample(faceOf(a, rand)))], [a]);
+    expect(Array.from(placed)).toEqual([0, -1]);
+  });
+
+  it("sends a new face past a person already on its photo to the next closest", () => {
+    const rand = seeded(54);
+    const a = direction(rand);
+    const near = faceOf(a, rand, 0.3);
+    const placed = assignIncremental([onPhoto("x", sample(faceOf(a, rand, 0.1)))], [a, near], undefined, undefined, {
+      heldUids: [new Set(["x"]), new Set()],
+    });
+    expect(Array.from(placed)).toEqual([1]);
   });
 });
 
@@ -141,6 +198,22 @@ describe("names across a regroup", () => {
       [undefined, undefined, new Set(["Anna"])],
     );
     expect(Array.from(out)).toEqual([0, 0, 2]);
+  });
+
+  it("never pull a face into a named person already on its photo", () => {
+    const rand = seeded(55);
+    const a = direction(rand);
+    const out = attractToNamedClusters(
+      [faceOf(a, rand), faceOf(a, rand), faceOf(a, rand)],
+      [0.9, 0.8, 0.8],
+      Int32Array.from([0, 1, 2]),
+      new Map([[0, "Anna"]]),
+      [null, null, null],
+      0.58,
+      [],
+      ["x", "x", "y"],
+    );
+    expect(Array.from(out)).toEqual([0, 1, 0]);
   });
 
   it("keeps a face with its named person through a regroup that puts it in an unnamed group", () => {
@@ -302,7 +375,7 @@ describe("long face loops", () => {
     ]);
     const confirmed = faces.map((_, i) => (i % 37 === 0 ? "Anna" : null));
     const blocked = faces.map((_, i) => (i % 11 === 0 ? new Set(["Bela"]) : undefined));
-    const args = [faces.map((f) => f.embedding), faces.map((f) => f.score), assignment, names, confirmed, 0.58, blocked] as const;
+    const args = [faces.map((f) => f.embedding), faces.map((f) => f.score), assignment, names, confirmed, 0.58, blocked, faces.map((f) => f.uid)] as const;
     const pulled = await turnsDuring(() => attractToNamedClustersAsync(...args, timeSlicer(0)));
     expect(pulled.turns).toBeGreaterThan(100);
     expect(Array.from(pulled.out)).toEqual(Array.from(attractToNamedClusters(...args)));

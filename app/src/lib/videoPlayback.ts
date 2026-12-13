@@ -84,9 +84,9 @@ export function playsHevc(canPlayType: (type: string) => string): boolean {
   return canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') !== "";
 }
 
-/** The address of the converted copy at `base`, from `startS` seconds in. */
-export function convertedUrl(base: string, step: PlayStep, startS: number, hevc: boolean): string {
-  const query = [`ss=${Math.max(0, startS).toFixed(3)}`, hevc ? "hevc=1" : "", step === "encoded" ? "enc=1" : ""].filter(Boolean);
+/** The address of the converted copy at `base`, from `startS` seconds in, carrying `tracks` (see `copyQuery`). */
+export function convertedUrl(base: string, step: PlayStep, startS: number, hevc: boolean, tracks = ""): string {
+  const query = [`ss=${Math.max(0, startS).toFixed(3)}`, hevc ? "hevc=1" : "", step === "encoded" ? "enc=1" : "", tracks].filter(Boolean);
   return `${base}?${query.join("&")}`;
 }
 
@@ -97,5 +97,29 @@ export function convertedUrl(base: string, step: PlayStep, startS: number, hevc:
 export const isFormatError = (code: number) => code === 3 || code === 4;
 
 /** A video that plays with no picture: the sound of a picture the webview cannot decode. */
+/** A track switch in flight: the address played when it was asked for, and whether it was playing then. */
+export type TrackSwitch = { from: string; playing: boolean };
+
+/** Whether a freshly loaded video starts: always, unless it is the copy a switch asked for while paused. */
+export function startsOnLoad(pending: TrackSwitch | null, url: string): boolean {
+  return !pending || pending.from === url || pending.playing;
+}
+
 export const playsWithoutPicture = (video: { videoWidth: number; videoHeight: number }) =>
   video.videoWidth === 0 || video.videoHeight === 0;
+
+/** The largest video fetched whole into memory when its stream and copies would not play; the sidecar refuses more. */
+export const WHOLE_VIDEO_MAX = 150 * 1024 * 1024;
+
+/** Whether a video of `size` bytes may be fetched whole; an unknown size is not. */
+export function fitsWhole(size: number | null | undefined): boolean {
+  return typeof size === "number" && size > 0 && size <= WHOLE_VIDEO_MAX;
+}
+
+/** Ends the download of a `<video>` let go of: a removed element otherwise keeps its connection, and the sidecar its converter, until it is collected. */
+export function releaseMedia(video: HTMLMediaElement | null): void {
+  if (!video) return;
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+}

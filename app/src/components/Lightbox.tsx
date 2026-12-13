@@ -20,7 +20,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { rpc } from "../lib/rpc";
 import { afterStreamFailed, videoConvertUrl, videoStreamUrl } from "../lib/thumbStore";
@@ -31,6 +31,7 @@ import {
   afterPlaying,
   afterTrouble,
   convertedUrl,
+  fitsWhole,
   isConverted,
   isFormatError,
   nativeMayPlay,
@@ -39,6 +40,8 @@ import {
   type Playing,
 } from "../lib/videoPlayback";
 import { knownName, learnNames, rememberName } from "../lib/photoNames";
+import { needsCopy, copyQuery, sameCopy, type CopyTracks } from "../lib/videoTracks";
+import { driveTracksSource, stageTracks, useTrackCopy, useVideoLength } from "../lib/videoTrackSources";
 import { downloadPhotos, explorerMode } from "../lib/download";
 import { pinOffline, unpinOffline } from "../lib/offline";
 import { cachedPreview, dropPreview, loadPreview } from "../lib/previewStore";
@@ -285,10 +288,9 @@ function PhotoLightbox({
   const [undrawable, setUndrawable] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(true);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
-  // The video whose stream would not play, so it is fetched whole instead.
+  // The small video whose stream and copies would not play, so it is fetched whole instead.
   const [streamFailed, setStreamFailed] = useState<string | null>(null);
-  // A stream that failed while playing is opened again from where it was, up to
-  // STREAM_RETRIES times, before the whole file is tried.
+  // A stream that failed while playing reopens where it was, STREAM_RETRIES times in a row, before a converted copy.
   const streamRetries = useRef<{ uid: string; n: number }>({ uid: "", n: 0 });
   // The photo shown now, for an answer that lands after the viewer stepped on.
   const shownUid = useRef(uid);
@@ -503,12 +505,7 @@ function PhotoLightbox({
     // `openKind`, not `kind`: see where it is kept.
   }, [uid, openKind]);
 
-  // A video: played from the thumbnail server, which hands the player each byte range as
-  // soon as it has arrived, so it starts before the whole file is in and seeks back at
-  // once. Only if that cannot play it (the server is not up, the video is too large to
-  // hold, or Proton does not say how large the file is) does it fall back to the older
-  // route: its bytes fetched whole through the channel and wrapped in a Blob.
-  // Images skip this entirely and keep using the HD still above.
+  // A video streams from the thumbnail server; one that will not play goes to a converted copy, a small one last to a whole-file Blob.
   //
   // Behind the same settle, and this is where it matters most: a video crosses the one
   // channel as a whole file in a single call, so one stepped past would hold the
@@ -555,12 +552,39 @@ function PhotoLightbox({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uid, isVideo, openKind, streamFailed]);
 
-  const convertBase = isWindows && isVideo ? videoConvertUrl(uid) : null;
+  // A chosen sound track or drawn-in subtitle plays from a copy, on Linux too.
+  const trackCopy = useTrackCopy(uid);
+  const copiesTracks = needsCopy(trackCopy.tracks);
+  const convertBase = (isWindows || copiesTracks) && isVideo ? videoConvertUrl(uid) : null;
   const playNow = play.uid === uid ? play : { uid, ...NATIVE };
   const converting = !!convertBase && isConverted(playNow.step);
+  const convertingRef = useRef(converting);
+  convertingRef.current = converting;
 
   // A type the webview says it cannot play goes to the copy as soon as the details name it.
   const mediaType = details?.mediaType ?? "";
+  const videoName = details?.uid === uid ? (details?.name ?? "") : "";
+  const tracksSource = useMemo(
+    () => (isVideo ? driveTracksSource(uid, videoName, mediaType, () => !convertingRef.current) : null),
+    [isVideo, uid, videoName, mediaType],
+  );
+
+  /** Plays from `atS` with the tracks asked for: a copy for a chosen sound or drawn-in subtitle, else the video as it is. */
+  function playTracks(next: CopyTracks, atS: number) {
+    const was = trackCopy.tracks;
+    if (sameCopy(was, next)) return;
+    trackCopy.set(next);
+    afterTracks(needsCopy(next), atS);
+  }
+
+  function afterTracks(copied: boolean, atS: number) {
+    if (copied || (isWindows && !nativeMayPlay(mediaType, canPlayType))) {
+      setPlay({ uid, step: playNow.step === "encoded" ? "encoded" : "converted", startS: atS, playedS: null });
+    } else {
+      setPlay({ uid, ...NATIVE });
+      setResumeAt({ uid, at: atS });
+    }
+  }
   useEffect(() => {
     if (!convertBase || !mediaType.startsWith("video/") || nativeMayPlay(mediaType, canPlayType)) return;
     setPlay((p) => (p.uid === uid && p.step === "native" ? { uid, step: "converted", startS: 0, playedS: null } : p));
@@ -583,13 +607,31 @@ function PhotoLightbox({
       cancelled = true;
     };
   }, [uid, converting, lengthS?.uid]);
+  const timelineS = useVideoLength(uid, lengthS?.uid === uid ? lengthS.s : 0, converting && lengthS?.uid === uid);
+
+  const wholeFits = details?.uid === uid && fitsWhole(details.size);
+
+  /** A stream that will not play goes to a converted copy, or is fetched whole when small enough. */
+  function streamGaveUp(failed: string, atS: number) {
+    if (convertBase && !converting) return playDown(atS);
+    if (!wholeFits) return setPlay({ uid: failed, ...NATIVE, step: "failed" });
+    setVideoUrl(null);
+    setVideoState("loading");
+    setStreamFailed(failed);
+  }
 
   /** The next step down the ladder for the video on screen; the message once none is left. */
   function playDown(atS = 0) {
     const next = afterTrouble(playNow, atS, !!convertBase);
+    if (next.step === "failed" && copiesTracks) {
+      trackCopy.fail();
+      setError(t("viewer.trackFailed"));
+      afterTracks(false, playNow.startS + (Number.isFinite(atS) && atS > 0 ? atS : 0));
+      return;
+    }
     // A type the webview plays whose copies failed too is fetched whole once, as a stream that
     // would not play always was, before the message: the trouble may have been the download.
-    if (next.step === "failed" && streamFailed !== uid && nativeMayPlay(mediaType, canPlayType)) {
+    if (next.step === "failed" && streamFailed !== uid && nativeMayPlay(mediaType, canPlayType) && wholeFits) {
       setPlay({ uid, ...NATIVE });
       setVideoUrl(null);
       setVideoState("loading");
@@ -818,17 +860,18 @@ function PhotoLightbox({
         url: editingVideo
           ? null
           : converting && convertBase
-            ? convertedUrl(convertBase, playNow.step, playNow.startS, playsHevc(canPlayType))
+            ? convertedUrl(convertBase, playNow.step, playNow.startS, playsHevc(canPlayType), copyQuery(trackCopy.tracks))
             : playNow.step !== "failed" && videoState === "ready"
               ? videoUrl
               : null,
         poster: stillSrc,
+        tracks: editingVideo ? undefined : stageTracks(tracksSource, trackCopy.failures, playTracks),
         startAt: !converting && resumeAt?.uid === uid ? resumeAt.at : undefined,
         timeline: converting
           ? {
               offsetS: playNow.startS,
-              durationS: lengthS?.uid === uid ? lengthS.s : 0,
-              seek: (s: number) => setPlay((p) => (p.uid === uid ? seekTo(p, s, lengthS?.uid === uid ? lengthS.s : 0) : p)),
+              durationS: timelineS,
+              seek: (s: number) => setPlay((p) => (p.uid === uid ? seekTo(p, s, timelineS) : p)),
             }
           : undefined,
         note: editingVideo
@@ -1009,9 +1052,7 @@ function PhotoLightbox({
             .then((refused) => {
               if (shownUid.current !== failed) return;
               if (refused !== true) return playDown(at);
-              setVideoUrl(null);
-              setVideoState("loading");
-              setStreamFailed(failed);
+              streamGaveUp(failed, at);
             });
           return;
         }
@@ -1033,17 +1074,14 @@ function PhotoLightbox({
             setVideoUrl(`${stream}?again=${tries + 1}`);
             return;
           }
-          // The stream would not play: the whole file is tried once before saying so. The
-          // stream is let go of at once, so a second error from it cannot show before the
-          // whole file is in.
-          setVideoUrl(null);
-          setVideoState("loading");
-          setStreamFailed(failed);
+          streamGaveUp(failed, at);
         });
       }}
       onVideoNoPicture={convertBase ? () => playDown() : undefined}
       onVideoPlaying={() => {
         setPlay((p) => (p.uid === uid ? afterPlaying(p) : p));
+        // Retries count failures in a row: a long video may break now and then and play on.
+        if (streamRetries.current.uid === uid) streamRetries.current = { uid, n: 0 };
         // Playing again from the place kept: it is used up, so nothing later seeks back to it.
         setResumeAt(null);
       }}

@@ -22,7 +22,18 @@
 
 import { memo, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { isVideo as classifyVideo, TAG } from "../lib/tags";
-import { cachedThumbnail, requestThumbnail, thumbKnownMissing, thumbMissed, thumbUrlAt, usePreviewVersion, useThumbServerBase } from "../lib/thumbStore";
+import {
+  cachedThumbnail,
+  forgetThumb,
+  heldThumbUrl,
+  keepThumb,
+  requestThumbnail,
+  thumbKnownMissing,
+  thumbMissed,
+  thumbUrlAt,
+  usePreviewVersion,
+  useThumbServerBase,
+} from "../lib/thumbStore";
 import { cachedDuration, formatVideoTime, requestDuration } from "../lib/durations";
 import { cachedMediaType, requestMediaType } from "../lib/mediaTypes";
 import { useT } from "../lib/i18n";
@@ -189,7 +200,9 @@ export const PhotoCell = memo(function PhotoCell({
   const [attempt, setAttempt] = useState(0);
   // Bumped when the sidecar makes a picture of a photo Drive keeps none of, so an empty tile asks again.
   const version = usePreviewVersion(item.uid);
-  const served = lazy && serverBase ? thumbUrlAt(serverBase, item.uid, attempt, version) : null;
+  // A tile drawn before keeps its URL, so the webview finds the picture it still holds.
+  const held = lazy && serverBase && attempt === 0 ? heldThumbUrl(serverBase, item.uid, version) : null;
+  const served = lazy && serverBase ? (held ?? thumbUrlAt(serverBase, item.uid, attempt, version)) : null;
   const fetchesOwn = lazy && !served;
   const imgRef = useRef<HTMLImageElement | null>(null);
   const retryTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -352,8 +365,10 @@ export const PhotoCell = memo(function PhotoCell({
           }}
           onLoad={(e) => {
             e.currentTarget.dataset.ok = "1";
+            if (src === served && serverBase) keepThumb(serverBase, item.uid, version, src);
           }}
           onError={() => {
+            if (src === served) forgetThumb(item.uid);
             if (src === served && attempt < 3) {
               retryTimer.current = setTimeout(() => setAttempt(attempt + 1), 1500 * (attempt + 1));
             } else if (src.startsWith("http")) thumbMissed(src);

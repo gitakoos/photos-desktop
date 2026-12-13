@@ -34,6 +34,7 @@ export type SyncedSettings = Pick<
   | "theme"
   | "palette"
   | "amoled"
+  | "seasonalLogo"
   | "hideAlbumPhotos"
   | "albumSort"
   | "albumOrder"
@@ -78,6 +79,7 @@ const ENTRIES: Entry[] = [
   { id: "appearance.theme", key: "theme", valid: oneOf(THEMES) },
   { id: "appearance.palette", key: "palette", valid: oneOf(PALETTES) },
   { id: "appearance.amoled", key: "amoled", valid: bool },
+  { id: "appearance.seasonalLogo", key: "seasonalLogo", valid: bool },
   { id: "albums.hidePhotosInAlbums", key: "hideAlbumPhotos", valid: bool },
   { id: "albums.sortMode", key: "albumSort", valid: oneOf(ALBUM_SORTS) },
   { id: "albums.order", key: "albumOrder", valid: albumIds },

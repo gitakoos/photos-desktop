@@ -28,10 +28,12 @@
 import { createHash } from "node:crypto";
 
 import { openDownloader, openVerifiedSeekable, UNVERIFIED, type OpenedSeekable } from "./downloadSlots.ts";
+import { laneRead } from "./blockLanes.ts";
 import { nameStamp } from "./editor.ts";
 import { activeRevisionOf, nodeName } from "./nodes.ts";
 import { namedMediaType, UNKNOWN_MEDIA_TYPE } from "./documentTypes.ts";
 import { bytesRead, listZip, type RangeRead, type ZipListing } from "./zipListing.ts";
+import type { HeldZip } from "./zipEntryStream.ts";
 
 export const TOO_LARGE = "FILE_TOO_LARGE";
 export const CHANGED = "REVISION_CHANGED";
@@ -328,30 +330,51 @@ function seekableRead(stream: OpenedSeekable["stream"]): RangeRead {
   };
 }
 
-/**
- * A zip's entries, read from Drive in ranges with each block checked against the file's signed
- * list: only its end and its directory are downloaded. A revision that cannot be read in ranges
- * is read whole, up to DOCUMENT_MAX.
- */
-export async function readZipListing(
-  client: any,
-  uid: string,
-  signal?: AbortSignal,
-  open: typeof openVerifiedSeekable = openVerifiedSeekable,
-): Promise<ZipListing> {
+/** What is done with a zip opened for range reads. */
+export type ZipUse<T> = (read: RangeRead, size: number) => Promise<T>;
+
+/** A zip on Drive held open for range reads checked against its signed block list; one that cannot be ranged is read whole, up to DOCUMENT_MAX. */
+export async function holdZipOnDrive(client: any, uid: string, signal: AbortSignal | undefined, open: typeof openVerifiedSeekable = openVerifiedSeekable): Promise<HeldZip> {
   const opened = await open(client, uid, signal);
   if (opened === UNVERIFIED) throw new Error(UNVERIFIED);
   if (!opened || opened.size <= 0) {
     opened?.close();
     const { revisionUid } = await liveFile(client, uid);
     const bytes = await downloadRevision(client, uid, revisionUid, DOCUMENT_MAX, signal);
-    return listZip(bytesRead(bytes), bytes.length);
+    return { read: bytesRead(bytes), size: bytes.length, close: () => {}, refused: () => false };
   }
+  return { read: laneRead(opened) ?? seekableRead(opened.stream), size: opened.size, close: opened.close, refused: opened.refused };
+}
+
+/** A held zip given to `use`, then closed; a block that did not check out fails it. */
+export async function useHeldZip<T>(held: Promise<HeldZip>, use: ZipUse<T>): Promise<T> {
+  const zip = await held;
   try {
-    const listing = await listZip(seekableRead(opened.stream), opened.size);
-    if (opened.refused()) throw new Error(UNVERIFIED);
-    return listing;
+    const value = await use(zip.read, zip.size);
+    if (zip.refused()) throw new Error(UNVERIFIED);
+    return value;
   } finally {
-    opened.close();
+    zip.close();
   }
+}
+
+/** A zip on Drive given to `use` as range reads: see `holdZipOnDrive`. */
+export function openZipOnDrive<T>(
+  client: any,
+  uid: string,
+  signal: AbortSignal | undefined,
+  use: ZipUse<T>,
+  open: typeof openVerifiedSeekable = openVerifiedSeekable,
+): Promise<T> {
+  return useHeldZip(holdZipOnDrive(client, uid, signal, open), use);
+}
+
+/** A zip's entries: only its end and its directory are downloaded. */
+export function readZipListing(
+  client: any,
+  uid: string,
+  signal?: AbortSignal,
+  open: typeof openVerifiedSeekable = openVerifiedSeekable,
+): Promise<ZipListing> {
+  return openZipOnDrive(client, uid, signal, listZip, open);
 }

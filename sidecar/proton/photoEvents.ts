@@ -32,8 +32,8 @@ import { join } from "node:path";
 import { isTransient } from "./transient.ts";
 import { PHOTO_EVENTS_FILE, StoreLockedError, readSealedOrSetAside, rethrowLocked, storeDir, writeSealedAtomic } from "./store.ts";
 
-/** One event as the SDK's `iterateEvents` yields it; only the type and the id are read. */
-export type FeedEvent = { type: string; eventId: string };
+/** One event as the SDK's `iterateEvents` yields it; only the type, the id and the node are read. */
+export type FeedEvent = { type: string; eventId: string; nodeUid?: string };
 
 /** The SDK's `iterateEvents` for one volume: from `lastEventId` on, or only the latest id without one. */
 export type EventFeed = (scopeId: string, lastEventId: string | undefined, signal: AbortSignal) => AsyncIterable<FeedEvent>;
@@ -77,6 +77,9 @@ export class NotReadyError extends Error {
 
 const CHANGES = new Set(["node_created", "node_updated", "node_deleted", "tree_refresh"]);
 
+/** Nodes handed over with one change at most; more are left to the name lookups. */
+const MAX_TOUCHED = 2000;
+
 /** The sealed file in the store that holds the anchor: the photos volume's, or `file` for another feed. */
 export function sealedAnchorStore(file: string = PHOTO_EVENTS_FILE): AnchorStore {
   const path = () => join(storeDir(), file);
@@ -110,6 +113,8 @@ export class PhotoEvents {
   private shown = true;
   private shownSince = 0;
   private failures = 0;
+  /** The nodes the events since the last change told of, handed over with it. */
+  private readonly touched = new Set<string>();
   private lastOkAt = 0;
   private lastPollAt = 0;
 
@@ -117,7 +122,7 @@ export class PhotoEvents {
     private readonly feed: EventFeed,
     private readonly scope: () => Promise<string>,
     private readonly anchors: AnchorStore,
-    private readonly onChange: () => void,
+    private readonly onChange: (nodeUids: string[]) => void,
     opts: Partial<PhotoEventsOptions> = {},
   ) {
     this.opts = { ...DEFAULT_OPTIONS, ...opts };
@@ -209,7 +214,10 @@ export class PhotoEvents {
           invalid = true;
           break;
         }
-        if (saved && CHANGES.has(event.type)) changed = true;
+        if (saved && CHANGES.has(event.type)) {
+          changed = true;
+          if (typeof event.nodeUid === "string" && event.nodeUid && this.touched.size < MAX_TOUCHED) this.touched.add(event.nodeUid);
+        }
         if (event.eventId && event.eventId !== "none") latest = event.eventId;
       }
       if (signal.aborted) return;
@@ -262,7 +270,9 @@ export class PhotoEvents {
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = setTimeout(() => {
       this.debounce = null;
-      if (this.abort) this.onChange();
+      const touched = [...this.touched];
+      this.touched.clear();
+      if (this.abort) this.onChange(touched);
     }, this.opts.debounceMs);
     this.debounce.unref?.();
   }

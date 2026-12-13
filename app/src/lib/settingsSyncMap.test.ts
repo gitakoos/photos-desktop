@@ -27,6 +27,7 @@ const defaults: SyncedSettings = {
   theme: "dark",
   palette: "default",
   amoled: false,
+  seasonalLogo: true,
   hideAlbumPhotos: false,
   lang: "en",
   compressPhotos: false,
@@ -50,6 +51,7 @@ describe("which settings are reported", () => {
         "appearance.amoled",
         "appearance.language",
         "appearance.palette",
+        "appearance.seasonalLogo",
         "appearance.theme",
         "upload.compressCodec",
         "upload.compressHdr",
@@ -156,6 +158,16 @@ describe("which settings are taken in", () => {
       { id: "albums.sortMode", x: "size", t: 1 },
     ], ctx);
     expect(bad.changed).toEqual([]);
+  });
+
+  it("reports the Seasonal logo switch and takes it back from another device", () => {
+    expect(changedValues(defaults, { ...defaults, seasonalLogo: false }, ctx)).toEqual([{ id: "appearance.seasonalLogo", x: false }]);
+    expect(chosenValues({ ...defaults, seasonalLogo: false }, ctx)).toEqual([{ id: "appearance.seasonalLogo", x: false }]);
+    const { next, changed } = applyValues(defaults, [{ id: "appearance.seasonalLogo", x: false, t: 1 }], ctx);
+    expect(next.seasonalLogo).toBe(false);
+    expect(changed).toEqual(["seasonalLogo"]);
+    expect(applyValues(next, [{ id: "appearance.seasonalLogo", x: null, t: 2 }], ctx).next.seasonalLogo).toBe(true);
+    expect(applyValues(defaults, [{ id: "appearance.seasonalLogo", x: "off", t: 1 }], ctx).changed).toEqual([]);
   });
 
   it("takes a language tag the app has", () => {

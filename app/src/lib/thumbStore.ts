@@ -35,6 +35,7 @@ let serverBase: string | null = null;
 const serverListeners = new Set<() => void>();
 
 function setServerBase(base: string | null): void {
+  if (base !== serverBase) held.clear();
   serverBase = base;
   for (const listener of serverListeners) listener();
 }
@@ -87,6 +88,56 @@ export function thumbUrl(uid: string): string | null {
 export function thumbUrlAt(base: string, uid: string, attempt: number, version: number): string {
   const query = [attempt ? `a=${attempt}` : "", version ? `v=${version}` : ""].filter(Boolean).join("&");
   return base + encodeURIComponent(uid) + (query ? `?${query}` : "");
+}
+
+// ---- Served tiles held in memory ----
+
+// A `no-store` picture stays in the webview's memory only while referenced; a held Image keeps it there.
+
+/** How many served tiles are held, least recently drawn dropped first. */
+export const HELD_THUMBS_MAX = 1500;
+
+type Held = { base: string; version: number; url: string; image: unknown };
+const held = new Map<string, Held>();
+
+function holdImage(url: string): unknown {
+  if (typeof Image !== "function") return null;
+  const image = new Image();
+  image.src = url;
+  return image;
+}
+
+/** A tile of `uid` loaded from `url`: held so the next tile drawn of it shows at once. */
+export function keepThumb(base: string, uid: string, version: number, url: string): void {
+  const previous = held.get(uid);
+  held.delete(uid);
+  const same = previous && previous.url === url && previous.base === base && previous.version === version;
+  held.set(uid, same ? previous : { base, version, url, image: holdImage(url) });
+  while (held.size > HELD_THUMBS_MAX) {
+    const oldest = held.keys().next().value;
+    if (oldest === undefined) break;
+    held.delete(oldest);
+  }
+}
+
+/** The URL a held tile of `uid` was loaded from on the server at `base`, at `version`, or null. */
+export function heldThumbUrl(base: string, uid: string, version: number): string | null {
+  const entry = held.get(uid);
+  if (!entry) return null;
+  if (entry.base !== base || entry.version !== version) {
+    held.delete(uid);
+    return null;
+  }
+  return entry.url;
+}
+
+/** Lets go of the held tile of `uid`, as for one that failed to draw. */
+export function forgetThumb(uid: string): void {
+  held.delete(uid);
+}
+
+export function heldThumbCount(): number {
+  return held.size;
 }
 
 // ---- Pictures the server had none of ----

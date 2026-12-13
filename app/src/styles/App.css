@@ -99,7 +99,7 @@ body {
 
 .win-btn:hover {
   background: var(--line);
-  color: #fff;
+  color: var(--fg-primary);
 }
 
 .win-btn.close:hover {
@@ -317,10 +317,18 @@ body {
   gap: 8px;
 }
 .titlebar-logo {
-  width: 17px;
-  height: 17px;
+  --logo: 17px;
+  width: var(--logo);
+  height: var(--logo);
   border-radius: 5px;
   flex: 0 0 auto;
+}
+/* The Christmas logo overhangs the logo's box up and left, its square where the normal one's is. */
+img.app-logo-christmas {
+  width: calc(var(--logo) * 1.0337);
+  height: calc(var(--logo) * 1.2532);
+  margin: calc(var(--logo) * -0.2859) calc(var(--logo) * 0.0327) calc(var(--logo) * 0.0327) calc(var(--logo) * -0.0664);
+  border-radius: 0;
 }
 
 /* The system draws the window's corners and edge on Windows. */

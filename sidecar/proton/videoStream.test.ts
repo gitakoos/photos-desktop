@@ -436,6 +436,23 @@ describe("the memory the videos kept open hold", () => {
     open.clear();
   });
 
+  it("counts a video read in ranges at what it holds, not at its size", async () => {
+    const closed: string[] = [];
+    const open = new OpenVideos(
+      async (uid) => (uid === "movie" ? { ...sized(700, closed, uid), size: 4_500_000_000, heldBytes: 200 } : sized(700, closed, uid)),
+      Date.now,
+      90_000,
+      { keptBytes: 1000 },
+    );
+    await open.get("clip");
+    await open.get("movie");
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(closed).toEqual([]);
+    expect(open.size()).toBe(2);
+    open.clear();
+  });
+
   it("keeps one still being read past the cap until its answer closes", async () => {
     const closed: string[] = [];
     const open = new OpenVideos(async (uid) => sized(700, closed, uid), Date.now, 90_000, { keptBytes: 1000 });

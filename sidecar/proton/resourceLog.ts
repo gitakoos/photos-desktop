@@ -21,20 +21,29 @@
  */
 
 // With Detailed logging on, the sidecar's own CPU and memory in the app's log every few seconds:
-//   [HH:MM:SS] [sidecar] [res] sidecar cpu=<percent> rss_mb=<n> heap_mb=<n>
+//   [HH:MM:SS] [sidecar] [res] sidecar cpu=<percent> rss_mb=<n> heap_mb=<n> external_mb=<n> loop_max_ms=<n>
 // Numbers only. With it off nothing is measured and nothing is written.
+
+import { monitorEventLoopDelay } from "node:perf_hooks";
 
 import { logStamp } from "./diag.ts";
 
 /** How often a resource line is written. */
 const EVERY_MS = 5_000;
 
-export type ResourceReading = { cpuMicros: number; rssBytes: number; heapBytes: number; atMs: number };
+/** `loopMaxMs`: the longest the event loop was held up since the last look, which every call to the sidecar waited out. */
+export type ResourceReading = { cpuMicros: number; rssBytes: number; heapBytes: number; externalBytes: number; loopMaxMs: number; atMs: number };
+
+let loopDelay: ReturnType<typeof monitorEventLoopDelay> | null = null;
 
 function readOwn(): ResourceReading {
   const cpu = process.cpuUsage();
   const mem = process.memoryUsage();
-  return { cpuMicros: cpu.user + cpu.system, rssBytes: mem.rss, heapBytes: mem.heapUsed, atMs: performance.now() };
+  loopDelay ??= monitorEventLoopDelay({ resolution: 20 });
+  loopDelay.enable();
+  const loopMaxMs = loopDelay.count > 0 ? loopDelay.max / 1e6 : 0;
+  loopDelay.reset();
+  return { cpuMicros: cpu.user + cpu.system, rssBytes: mem.rss, heapBytes: mem.heapUsed, externalBytes: mem.external, loopMaxMs, atMs: performance.now() };
 }
 
 /** The log line for CPU use over a stretch (as a percentage of one core, as top shows it) and the memory held now. */
@@ -42,7 +51,7 @@ export function resourceLine(before: ResourceReading, now: ResourceReading): str
   const wallMicros = (now.atMs - before.atMs) * 1000;
   const cpu = wallMicros > 0 ? Math.max(0, now.cpuMicros - before.cpuMicros) / wallMicros * 100 : 0;
   const mb = (bytes: number) => Math.round(bytes / 1_048_576);
-  return `[res] sidecar cpu=${cpu.toFixed(1)} rss_mb=${mb(now.rssBytes)} heap_mb=${mb(now.heapBytes)}`;
+  return `[res] sidecar cpu=${cpu.toFixed(1)} rss_mb=${mb(now.rssBytes)} heap_mb=${mb(now.heapBytes)} external_mb=${mb(now.externalBytes)} loop_max_ms=${Math.round(now.loopMaxMs)}`;
 }
 
 export class ResourceLog {
@@ -57,6 +66,7 @@ export class ResourceLog {
   /** Follows the Detailed logging setting. */
   set(on: boolean): void {
     if (!on) {
+      loopDelay?.disable();
       if (this.timer) clearInterval(this.timer);
       this.timer = null;
       this.last = null;

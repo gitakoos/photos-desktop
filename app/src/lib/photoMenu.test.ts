@@ -48,6 +48,11 @@ describe("a photo's right-click menu", () => {
     expect(shape(b)).toEqual(shape(a));
   });
 
+  it("puts Download as ZIP right after Download", () => {
+    const menu = photoMenu<Row>({ reveal: row("reveal"), downloadZip: row("downloadZip"), download: row("download") });
+    expect(shape(menu)).toEqual(["download", "downloadZip", "reveal"]);
+  });
+
   it("leaves out the rows that do not apply, and their divider with an emptied group", () => {
     const menu = photoMenu<Row>({ open: row("open"), rename: false, compress: undefined, share: null, trash: row("trash") });
     expect(shape(menu)).toEqual(["open", "| trash"]);

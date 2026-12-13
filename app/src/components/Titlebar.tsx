@@ -24,7 +24,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useT } from "../lib/i18n";
 import { coverApp } from "../lib/appCover";
 import { isMac } from "../lib/platform";
-import logo from "../assets/applogo.png";
+import { useAppLogo } from "../lib/seasonalLogo";
 
 const appWindow = getCurrentWindow();
 
@@ -65,10 +65,11 @@ export function WindowButtons() {
 }
 
 export function Titlebar() {
+  const logo = useAppLogo();
   return (
     <div className="titlebar" data-tauri-drag-region>
       <span className="titlebar-title" data-tauri-drag-region>
-        <img className="titlebar-logo" src={logo} alt="" draggable={false} />
+        <img className={`titlebar-logo ${logo.className}`} src={logo.src} alt="" draggable={false} />
         Photos for Proton
       </span>
       <WindowButtons />

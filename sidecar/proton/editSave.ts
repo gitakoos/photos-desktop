@@ -87,6 +87,8 @@ export type EditCarryOver = {
   /** The original's capture time, or 0 when it has none. */
   captureMs: number;
   place: [number, number] | null;
+  /** The photo the edit takes the place of, marked on the upload (`replacesMarker.ts`); unset for a copy. */
+  replaces?: string;
 };
 
 /** `meta` as the edit goes up: the original's capture time, and its place where `meta` holds none. */
@@ -185,7 +187,7 @@ export async function saveEdit(
     const tags = keptTags(node?.photo?.tags);
     const albums = [...new Set([...albumUidsOf(node), ...(album ? [album] : [])])];
     const format = replace && edit.kind === "photo" ? (photoFormatOf(node) ?? "jpeg") : "jpeg";
-    const newUid = await upload({ asOriginal: replace, format, tags, captureMs, place: placeOf(node, uid) });
+    const newUid = await upload({ asOriginal: replace, format, tags, captureMs, place: placeOf(node, uid), ...(replace ? { replaces: uid } : {}) });
     let kept: EditSaved["kept"] = mode === "replace" && !replace ? (fallback ?? "other") : undefined;
     if (replace) {
       const e: Replacement = { uid, stage: "uploaded", newUid, albums, tags, expectMs: captureMs };
@@ -210,7 +212,7 @@ export async function saveEdit(
  * Gives a copy what its original has that the upload did not carry: the Hidden mark, the tags,
  * every album, the labels. Answers whether an album would not take it.
  */
-async function inheritToCopy(deps: EditSaveDeps, uid: string, newUid: string, albums: string[], tags: number[]): Promise<boolean> {
+export async function inheritToCopy(deps: EditSaveDeps, uid: string, newUid: string, albums: string[], tags: number[]): Promise<boolean> {
   try {
     await deps.keepHidden(uid, newUid);
   } catch (err) {

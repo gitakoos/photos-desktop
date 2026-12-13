@@ -27,10 +27,17 @@
 // languages a whole name or a short form counts from four letters, so a short word of one
 // language is not taken for a month of another.
 
+export type CalendarDay = { year: number; month: number; day: number };
+
 export type DateQuery = {
   year: number | null;
   /** 1..12, or null for the whole year. */
   month: number | null;
+  /** The day of `month`, for a phrase that names one ("yesterday"). */
+  day?: number | null;
+  /** A run of days that may cross a month ("last week"), in place of the parts above. */
+  from?: CalendarDay | null;
+  to?: CalendarDay | null;
   /** The query with the date's words taken off, for the text search. */
   rest: string;
 };
@@ -115,20 +122,47 @@ export function parseDateQuery(query: string, lang: string): DateQuery | null {
  *  that month of every year. */
 export function inDate(time: number, date: DateQuery): boolean {
   if (!(time > 0)) return false;
+  if (date.from && date.to) {
+    const start = new Date(date.from.year, date.from.month - 1, date.from.day).getTime();
+    const end = new Date(date.to.year, date.to.month - 1, date.to.day + 1).getTime();
+    return time >= start && time < end;
+  }
   const d = new Date(time);
   if (date.year !== null && d.getFullYear() !== date.year) return false;
   if (date.month !== null && d.getMonth() + 1 !== date.month) return false;
+  if (date.day != null && d.getDate() !== date.day) return false;
   return true;
 }
 
-/** The date as the pill and the title read it: "2026", "January 2026" or "January". */
+/** The date filter once `term` is typed over `current`: a run of days replaces it, a day, month or year fills in its part. */
+export function applyDate(term: DateQuery, current: DateQuery | null): DateQuery {
+  if (term.from && term.to) return { year: null, month: null, from: term.from, to: term.to, rest: "" };
+  return {
+    year: term.year ?? current?.year ?? null,
+    month: term.month ?? current?.month ?? null,
+    ...(term.day != null ? { day: term.day } : {}),
+    rest: "",
+  };
+}
+
+/** The date as the pill and the title read it: "2026", "January 2026", "January", "June 3, 2024", or a run of days. */
 export function dateLabel(date: DateQuery, lang: string): string {
+  if (date.from && date.to) {
+    const short = new Intl.DateTimeFormat(lang, { year: "numeric", month: "short", day: "numeric" });
+    const start = short.format(new Date(date.from.year, date.from.month - 1, date.from.day));
+    const end = short.format(new Date(date.to.year, date.to.month - 1, date.to.day));
+    return start === end ? start : `${start} - ${end}`;
+  }
+  if (date.month !== null && date.day != null) {
+    const at = new Date(date.year ?? 2000, date.month - 1, date.day);
+    const options: Intl.DateTimeFormatOptions = { month: "long", day: "numeric" };
+    if (date.year !== null) options.year = "numeric";
+    return new Intl.DateTimeFormat(lang, options).format(at);
+  }
   if (date.month === null) return String(date.year ?? "");
   const at = new Date(date.year ?? 2001, date.month - 1, 15);
   if (date.year === null) {
-    const name = new Intl.DateTimeFormat(lang, { month: "long" }).format(at);
-    return name.charAt(0).toLocaleUpperCase(lang) + name.slice(1);
+    return new Intl.DateTimeFormat(lang, { month: "long" }).format(at);
   }
-  const text = new Intl.DateTimeFormat(lang, { month: "long", year: "numeric" }).format(at);
-  return text.charAt(0).toLocaleUpperCase(lang) + text.slice(1);
+  return new Intl.DateTimeFormat(lang, { month: "long", year: "numeric" }).format(at);
 }

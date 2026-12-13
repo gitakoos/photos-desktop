@@ -22,9 +22,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { PDF_PAGES_MAX, PDF_TIMED_OUT, openPdf, resetPdfWorker, shownPages, withTimeout } from "../lib/pdfOpen";
+import { PDF_PAGES_MAX, PDF_TIMED_OUT, openPdf, pdfLockOf, resetPdfWorker, shownPages, withTimeout } from "../lib/pdfOpen";
 import { useT } from "../lib/i18n";
 import { DocOpening } from "./DocLoading";
+import { PasswordPrompt } from "./PasswordPrompt";
 
 /** The widest a page is drawn at 100%, in CSS pixels, however wide the window. */
 const FIT_MAX = 1100;
@@ -67,6 +68,9 @@ export default function PdfView({ bytes, zoom, onFailed }: { bytes: Uint8Array; 
   const [view, setView] = useState({ top: 0, height: 1000 });
   const [drawn, setDrawn] = useState(zoom);
   const stuck = useRef(false);
+  const [locked, setLocked] = useState<"needed" | "wrong" | null>(null);
+  // Each try is its own object, so the same password typed again opens again.
+  const [tried, setTried] = useState<{ password: string } | null>(null);
   useEffect(() => {
     const t = setTimeout(() => setDrawn(zoom), REDRAW_MS);
     return () => clearTimeout(t);
@@ -75,7 +79,7 @@ export default function PdfView({ bytes, zoom, onFailed }: { bytes: Uint8Array; 
   failed.current = onFailed;
 
   useEffect(() => {
-    const task = openPdf(bytes);
+    const task = openPdf(bytes, tried?.password);
     let alive = true;
     void withTimeout(
       task.promise.then(async (opened) => {
@@ -85,12 +89,15 @@ export default function PdfView({ bytes, zoom, onFailed }: { bytes: Uint8Array; 
     )
       .then(({ opened, view }) => {
         if (!alive) return;
+        setLocked(null);
         setSizes(Array.from({ length: shownPages(opened.numPages) }, () => ({ w: view.width, h: view.height })));
         setCut(!(opened.numPages <= PDF_PAGES_MAX));
         setDoc(opened);
       })
-      .catch(() => {
+      .catch((e: unknown) => {
         if (!alive) return;
+        const lock = pdfLockOf(e);
+        if (lock) return setLocked(lock);
         stuck.current = true;
         failed.current();
       });
@@ -99,7 +106,7 @@ export default function PdfView({ bytes, zoom, onFailed }: { bytes: Uint8Array; 
       void task.destroy();
       if (stuck.current) resetPdfWorker();
     };
-  }, [bytes]);
+  }, [bytes, tried]);
 
   useEffect(() => {
     const el = scroller.current;
@@ -126,6 +133,19 @@ export default function PdfView({ bytes, zoom, onFailed }: { bytes: Uint8Array; 
     };
   }, [doc]);
 
+  if (locked) {
+    return (
+      <PasswordPrompt
+        message={t("lock.pdf")}
+        wrong={locked === "wrong"}
+        submitLabel={t("lock.open")}
+        onSubmit={(password) => {
+          setLocked(null);
+          setTried({ password });
+        }}
+      />
+    );
+  }
   if (!doc) return <DocOpening />;
   const widest = Math.max(1, ...sizes.map((s) => s.w));
   const widths = sizes.map((s) => (fit * zoom * s.w) / widest);

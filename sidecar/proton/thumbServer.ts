@@ -45,7 +45,10 @@ import { createServer, type Server } from "node:http";
 import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { coverSideFor, parseFaceBox, type FaceBox } from "./faceCover.ts";
 import { NOT_STREAMABLE, parseRange, type VideoAnswer, type VideoSource } from "./videoStream.ts";
-import { appTools, askFromQuery, choosePlan, feedStart, probeSource, serveConverted } from "./videoConvert.ts";
+import { appTools, askFromQuery, choosePlan, containerLengthS, feedStart, probeSource, probeTrackStreams, seeksByBytes, serveConverted } from "./videoConvert.ts";
+import { extractSubtitle, PENDING, ProbeJobs, TextJobs, type TextRead } from "./videoTracks.ts";
+import { matroskaStreams, streamRange } from "./matroskaTracks.ts";
+import type { OpenedSeekable } from "./downloadSlots.ts";
 import { diag, logStamp } from "./diag.ts";
 
 /**
@@ -143,6 +146,9 @@ let source: ThumbnailSource | null = null;
 let faces: FaceSource | null = null;
 let videos: VideoLookup | null = null;
 let converts: ConvertLookup | null = null;
+/** A quick look at a video's first bytes, checked against nothing, for its track list only. */
+export type HeadLookup = (uid: string, gone: AbortSignal) => Promise<OpenedSeekable | null>;
+let heads: HeadLookup | null = null;
 
 /** The IANA dynamic range: the browser blocks some lower ports a plain `listen(0)` can be given, such as 6667. */
 const DYNAMIC_PORT_MIN = 49152;
@@ -176,11 +182,13 @@ export async function startThumbServer(
   faceFrom?: FaceSource,
   videoFrom?: VideoLookup,
   convertFrom?: ConvertLookup,
+  headFrom?: HeadLookup,
 ): Promise<string> {
   source = from;
   faces = faceFrom ?? null;
   videos = videoFrom ?? null;
   converts = convertFrom ?? null;
+  heads = headFrom ?? null;
   token = randomBytes(32);
   if (!server) {
     const created = createServer((req, res) => void handle(req, res));
@@ -192,6 +200,7 @@ export async function startThumbServer(
 
 /** Stops answering: the token is forgotten at once, and the port is let go. */
 export async function stopThumbServer(): Promise<void> {
+  subtitleJobs.clear();
   token = null;
   source = null;
   faces = null;
@@ -302,7 +311,7 @@ async function serveConversion(
   if (!tools || (!own && !shared)) return refuse(404);
   let found: VideoAnswer;
   try {
-    found = own ? await own(uid, gone) : await shared!(uid);
+    found = await diag.time("drive", "convert_open", () => (own ? own(uid, gone) : shared!(uid)));
   } catch {
     return refuse(500);
   }
@@ -311,17 +320,148 @@ async function serveConversion(
   try {
     if (gone.aborted) return;
     if (!video || video.size <= 0) return refuse(404);
-    const probed = await probeSource(tools.ffprobe, video, gone);
+    const probed = await diag.time("drive", "convert_probe", () => probeSource(tools.ffprobe, video, gone));
     if (gone.aborted) return;
     if (video.refused?.()) return refuse(NOT_STREAMABLE_STATUS);
-    const fed = await feedStart(tools.ffprobe, video, probed, asked.startS, gone);
+    if (asked.startS > 0 && !video.durationS && seeksByBytes(probed)) {
+      video.durationS = (await lengthOf(`${uid}|${video.size}`, () => containerLengthS(tools.ffprobe, video, gone, probed))) ?? undefined;
+      if (gone.aborted) return;
+    }
+    const fed = await diag.time("drive", "convert_feed", () => feedStart(tools.ffprobe, video, probed, asked.startS, gone));
     if (gone.aborted) return;
     if (video.refused?.()) return refuse(NOT_STREAMABLE_STATUS);
-    await serveConverted(tools.ffmpeg, video, choosePlan(probed, asked.hevcPlays, asked.encode), fed.cutS, res, gone, undefined, fed.from);
+    const plan = choosePlan(probed, asked.hevcPlays, asked.encode, asked.audio, asked.burn !== null);
+    await serveConverted(tools.ffmpeg, video, plan, fed.cutS, res, gone, undefined, fed.from, asked.audio, asked.burn, fed.head);
   } finally {
     if (own) video?.close?.();
   }
 }
+
+/** The video `uid` opened for one reader, from the player's download when `fromPlayer`, and how to let it go. */
+async function openToRead(uid: string, gone: AbortSignal, fromPlayer: boolean): Promise<{ video: VideoSource; done: () => void } | null> {
+  const shared = videos;
+  if (!UID_SHAPE.test(uid)) return null;
+  if (fromPlayer && shared) {
+    const held = await shared(uid).catch(() => null);
+    if (held && held !== NOT_STREAMABLE && held.size > 0 && !gone.aborted) return { video: held, done: () => {} };
+  }
+  const own = converts;
+  if (!own && !shared) return null;
+  const found = await (own ? own(uid, gone) : shared!(uid)).catch(() => null);
+  if (!found || found === NOT_STREAMABLE) return null;
+  if (gone.aborted || found.size <= 0) {
+    if (own) found.close?.();
+    return null;
+  }
+  return { video: found, done: () => (own ? found.close?.() : undefined) };
+}
+
+const trackProbes = new ProbeJobs<unknown[] | null>(null);
+const TRACK_PROBE_MAX_MS = 90_000;
+
+/** The sound and subtitle streams of the video `uid` as ffprobe lists them, null when they cannot be read, PENDING while read. */
+export function videoTrackStreams(uid: string, fromPlayer: boolean): unknown[] | null | typeof PENDING {
+  const tools = appTools();
+  if (!tools || !UID_SHAPE.test(uid)) return null;
+  return trackProbes.ask(uid, async () => {
+    const gone = AbortSignal.timeout(TRACK_PROBE_MAX_MS);
+    const head = await heads?.(uid, gone).catch(() => null);
+    if (head && head.size > 0) {
+      const probe = async () => {
+        const own = await matroskaStreams(streamRange(head.stream), head.size).catch(() => null);
+        head.close();
+        return own ? own.filter((s) => s.codec_type !== "video") : playerTracks(uid, gone, fromPlayer, tools.ffprobe);
+      };
+      return { key: `${uid}|${head.size}`, probe, done: head.close };
+    }
+    head?.close();
+    const opened = await openToRead(uid, gone, fromPlayer);
+    if (!opened) return null;
+    return { key: `${uid}|${opened.video.size}`, probe: () => trackStreamsOf(opened.video, tools.ffprobe, gone), done: opened.done };
+  });
+}
+
+/** The track list from the video the player opens, for a file whose head is not Matroska. */
+async function playerTracks(uid: string, gone: AbortSignal, fromPlayer: boolean, ffprobe: string): Promise<unknown[] | null> {
+  const opened = await openToRead(uid, gone, fromPlayer);
+  if (!opened) return null;
+  try {
+    return await trackStreamsOf(opened.video, ffprobe, gone);
+  } finally {
+    opened.done();
+  }
+}
+
+/** A video's sound and subtitle streams: a Matroska file's from the few ranges that hold them, any other through ffprobe. */
+async function trackStreamsOf(video: VideoSource, ffprobe: string, gone: AbortSignal): Promise<unknown[] | null> {
+  const read = async (start: number, end: number) => {
+    const parts: Uint8Array[] = [];
+    for await (const part of video.read(start, end, gone)) parts.push(part);
+    return Buffer.concat(parts);
+  };
+  const own = await matroskaStreams(read, video.size).catch(() => null);
+  if (own) return own.filter((s) => s.codec_type !== "video");
+  return probeTrackStreams(ffprobe, video, gone);
+}
+
+const lengthProbes = new ProbeJobs<number | null>(null);
+const LENGTH_PROBE_MAX_MS = 90_000;
+const LENGTHS_KEPT = 64;
+/** Container lengths by video and size, read once for the viewer's bar and a seek that needs them. */
+const lengthsRead = new Map<string, Promise<number | null>>();
+
+/** The length kept for `key`, else the one `read` gives, kept unless it says none. */
+function lengthOf(key: string, read: () => Promise<number | null>): Promise<number | null> {
+  const kept = lengthsRead.get(key);
+  if (kept) {
+    lengthsRead.delete(key);
+    lengthsRead.set(key, kept);
+    return kept;
+  }
+  const reading = read().catch(() => null).then((s) => {
+    if (s === null && lengthsRead.get(key) === reading) lengthsRead.delete(key);
+    return s;
+  });
+  lengthsRead.set(key, reading);
+  while (lengthsRead.size > LENGTHS_KEPT) lengthsRead.delete(lengthsRead.keys().next().value!);
+  return reading;
+}
+
+/** How long the video `uid` plays in seconds, from Drive or else its container; null when neither says, PENDING while read. */
+export function videoLength(uid: string, fromPlayer: boolean): number | null | typeof PENDING {
+  const tools = appTools();
+  if (!tools || !UID_SHAPE.test(uid)) return null;
+  return lengthProbes.ask(uid, async () => {
+    const gone = AbortSignal.timeout(LENGTH_PROBE_MAX_MS);
+    const opened = await openToRead(uid, gone, fromPlayer);
+    if (!opened) return null;
+    const key = `${uid}|${opened.video.size}`;
+    const own = () => containerLengthS(tools.ffprobe, opened.video, gone);
+    // A read another asker started and lost is made again with this one's own download.
+    const probe = async () => opened.video.durationS || ((await lengthOf(key, own)) ?? (await lengthOf(key, own)));
+    return { key, probe, done: opened.done };
+  });
+}
+
+const subtitleJobs = new TextJobs();
+
+/** Starts reading subtitle stream `n` of the video `uid` as WebVTT; the id to read it by, or null without the app's ffmpeg. */
+export function startSubtitle(uid: string, n: number, fromPlayer: boolean): string | null {
+  const tools = appTools();
+  if (!tools || !UID_SHAPE.test(uid)) return null;
+  return subtitleJobs.start(async (write, gone) => {
+    const opened = await openToRead(uid, gone, fromPlayer);
+    if (!opened) return false;
+    try {
+      return await extractSubtitle(tools.ffmpeg, opened.video, n, write, gone);
+    } finally {
+      opened.done();
+    }
+  });
+}
+
+export const readSubtitle = (id: string, from: number): TextRead | null => subtitleJobs.read(id, from);
+export const stopSubtitle = (id: string): void => subtitleJobs.stop(id);
 
 /**
  * One range of a video, or all of it, as a player asks: `206 Partial Content` for a

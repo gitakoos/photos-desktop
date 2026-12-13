@@ -121,3 +121,27 @@ export async function readMp4CreationTime(path: string): Promise<Date | null> {
     await fh?.close().catch(() => {});
   }
 }
+
+/** How long an `mvhd` box body says the movie plays, in ms; null when it says nothing usable. */
+export function parseMvhdDurationMs(body: Buffer): number | null {
+  const v1 = body[0] === 1;
+  if (body.length < (v1 ? 32 : 20)) return null;
+  const scale = body.readUInt32BE(v1 ? 20 : 12);
+  const units = v1 ? Number(body.readBigUInt64BE(24)) : body.readUInt32BE(16);
+  if (!scale || !units || units === 0xffffffff) return null;
+  return Math.round((units / scale) * 1000);
+}
+
+/** How long an MP4/MOV read through `source` plays, from its `mvhd`; null when it cannot be read. */
+export async function readMp4DurationMs(source: BoxSource): Promise<number | null> {
+  try {
+    const moov = await findBox(source, 0, null, "moov");
+    const mvhd = moov && (await findBox(source, moov.start, moov.end, "mvhd"));
+    if (!mvhd) return null;
+    const body = Buffer.alloc(Math.min(mvhd.end - mvhd.start, 32));
+    const { bytesRead } = await source.read(body, 0, body.length, mvhd.start);
+    return parseMvhdDurationMs(body.subarray(0, bytesRead));
+  } catch {
+    return null;
+  }
+}

@@ -63,6 +63,10 @@ export type ReadProgress = { done: number; total: number };
 type ReadStatus<T> = { state: "loading"; done: number; total: number } | { state: "ready"; value: T };
 /** `checked` is false for kept bytes of the revision asked for, shown before Drive was asked. */
 export type FileContent = { base64: string; revisionUid: string; size: number; checked?: boolean };
+/** A file of a zip let in to play: the id the server reads it by, its size and, for an MP4 stored as it is, its length. */
+export type ZipMedia = { id: string; size: number; durationMs: number | null };
+/** Where a save out of a zip went, and how many files it holds. */
+export type ZipSaved = { path: string; saved: number; failed: number };
 /** One version Drive keeps of a file, newest first in a list. */
 export type FileVersion = { uid: string; current: boolean; createdMs: number; size: number; author: string | null };
 
@@ -102,10 +106,10 @@ export const myFilesApi = {
   /** Invitations to files and folders waiting for an answer, the newest first. */
   invitations: () => rpc<Invitation[]>("myFilesInvitations"),
   answerInvitation: (uid: string, accept: boolean) => rpc<void>("myFilesInvitationAnswer", { uid, accept }),
-  /** The host stages a picture of each video first, as for a Photos upload, so videos get thumbnails too. */
+  /** The host stages a picture of each video first, as for a Photos upload, so videos get thumbnails and their length too. */
   upload: async (parentUid: string | undefined, paths: string[]) => {
-    const prep = await invoke<{ frames: Record<string, string> }>("upload_frames", { paths }).catch(() => ({ frames: {} }));
-    return rpc<{ started: boolean }>("myFilesUpload", { parentUid, paths, frames: prep.frames });
+    const prep = await invoke<{ frames: Record<string, string>; media?: Record<string, unknown> }>("upload_frames", { paths }).catch(() => ({ frames: {}, media: {} }));
+    return rpc<{ started: boolean }>("myFilesUpload", { parentUid, paths, frames: prep.frames, media: prep.media ?? {} });
   },
   uploadStatus: () => rpc<MyFilesUploadStatus>("myFilesUploadStatus"),
   uploadCancel: () => rpc("myFilesUploadCancel"),
@@ -172,6 +176,34 @@ export const myFilesApi = {
   video: (uid: string, signal?: AbortSignal) => rpc<{ durationMs: number | null }>("myFilesVideo", { uid }, { signal }),
   /** A zip's entries, read from its directory; nothing in it is extracted. */
   zip: (uid: string, signal?: AbortSignal) => rpc<ZipListing>("myFilesZip", { uid }, { signal }),
+  /** One file of a zip unpacked for the viewer; the password goes along with each poll and is kept nowhere. */
+  zipEntry: (
+    uid: string,
+    index: number,
+    password: string | undefined,
+    kind: "text" | "document",
+    progress?: (p: ReadProgress) => void,
+    signal?: AbortSignal,
+  ) =>
+    untilRead<FileContent>(
+      () => rpc<ReadStatus<FileContent>>("myFilesZipEntry", { uid, index, password, kind }),
+      progress,
+      signal,
+      () => rpc("myFilesZipCancel", { uid, index }),
+    ),
+  /** Lets a photo, video or sound of a zip be read in ranges from the thumbnail server under the id answered. */
+  zipMedia: (uid: string, index: number, password: string | undefined, mediaType: string, signal?: AbortSignal) =>
+    untilRead<ZipMedia>(
+      () => rpc<ReadStatus<ZipMedia>>("myFilesZipMedia", { uid, index, password, mediaType }),
+      undefined,
+      signal,
+      () => rpc("myFilesZipMediaDone", { uid, index }),
+    ),
+  /** Lets go of a file of a zip `zipMedia` let in. */
+  zipMediaDone: (id: string) => void rpc("myFilesZipMediaDone", { id }).catch(() => {}),
+  /** One file of a zip, or every one (`index` null) into a folder named after the zip, saved into a picked folder. */
+  zipSave: (uid: string, index: number | null, password: string | undefined, destDir: string, name: string) =>
+    untilRead<ZipSaved>(() => rpc<ReadStatus<ZipSaved>>("myFilesZipSave", { uid, index, password, destDir, name })),
   /** Moves the items into a folder, the root when none; `moveStatus` follows it. */
   move: (uids: string[], targetUid?: string) => rpc<{ started: true }>("myFilesMove", { uids, targetUid }),
   /** Copies the items into a folder under names it has free; followed as `move`. */

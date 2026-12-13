@@ -260,6 +260,31 @@ export async function getVideo(photos: any, uid: string): Promise<VideoBytes> {
   return { base64: Buffer.concat(chunks).toString("base64"), mime };
 }
 
+/** The file name a photo is saved under: its cloud name made safe, with a media extension. */
+export function savedName(node: any, uid: string): string {
+  return withMediaExtension(safeFileName(nodeName(node) || uid), node?.mediaType);
+}
+
+/** When the photo was taken, else when it was uploaded, in milliseconds; 0 when neither is known. */
+export function takenMillis(node: any): number {
+  return toMillis(node?.photo?.captureTime) || toMillis(node?.creationTime);
+}
+
+/** Streams an opened download through `write`, which applies backpressure by returning a promise. */
+export async function streamDownload(
+  downloader: any,
+  write: (chunk: Uint8Array) => Promise<void> | void,
+  abort?: () => void,
+): Promise<void> {
+  const stream = new WritableStream<Uint8Array>({
+    write: (chunk) => write(chunk),
+    abort() {
+      abort?.();
+    },
+  });
+  await downloader.downloadToStream(stream as any).completion();
+}
+
 /**
  * Stream one original straight to the folder the user picked and return whether it
  * landed. The run continues past a single failure, and a partial file from a failed
@@ -271,25 +296,17 @@ async function saveOne(photos: any, uid: string, destDir: string): Promise<boole
   let opened: OpenedDownloader | null = null;
   try {
     const node = await photos.getNode(uid);
-    const name = uniqueFileName(
-      destDir,
-      withMediaExtension(safeFileName(nodeName(node) || uid), (node as any).mediaType),
-    );
+    const name = uniqueFileName(destDir, savedName(node, uid));
     dest = join(destDir, name);
     opened = await openDownloader(photos, uid);
     const { downloader } = opened;
     file = guarded(createWriteStream(dest));
     const handle = file;
-    const stream = new WritableStream<Uint8Array>({
-      write(chunk) {
-        // Respect backpressure so a large file does not balloon the write buffer.
-        return writeChunk(handle, chunk);
-      },
-      abort() {
-        handle.destroy();
-      },
-    });
-    await downloader.downloadToStream(stream as any).completion();
+    await streamDownload(
+      downloader,
+      (chunk) => writeChunk(handle, chunk),
+      () => handle.destroy(),
+    );
     // Close the file ourselves and wait for the flush. Waiting on the SDK to call
     // the stream's close() could hang forever and, since RPC is serialized, froze
     // the whole app; end(cb) cannot.
@@ -299,7 +316,7 @@ async function saveOne(photos: any, uid: string, destDir: string): Promise<boole
     markFromInternet(dest);
     // Stamp the file with the photo's original capture time so Explorer shows the
     // real date, not the moment it was downloaded.
-    const whenMs = toMillis((node as any).photo?.captureTime) || toMillis((node as any).creationTime);
+    const whenMs = takenMillis(node);
     if (whenMs > 0) {
       try {
         utimesSync(dest, new Date(whenMs), new Date(whenMs));

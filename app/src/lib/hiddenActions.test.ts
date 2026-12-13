@@ -49,6 +49,10 @@ describe("what a hidden photo is offered", () => {
     expect(offeredWhenHidden("share")).toBe(false);
   });
 
+  it("leaves out Download as ZIP and keeps Download", () => {
+    expect([offeredWhenHidden("downloadZip"), offeredWhenHidden("download")]).toEqual([false, true]);
+  });
+
   it("leaves out the editor, whose copy would land on the timeline", () => {
     expect(offeredWhenHidden("edit")).toBe(false);
   });

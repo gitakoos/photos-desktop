@@ -319,6 +319,18 @@ export function DownloadIcon({ size = 17 }: Props) {
   );
 }
 
+/** An archive box with a zip pull, for Download as ZIP. */
+export function ZipIcon({ size = 17 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="3" y="4" width="18" height="4" rx="1.5" />
+      <path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2V8" />
+      <path d="M12 8v3" />
+      <rect x="10.5" y="11" width="3" height="4" rx="1" />
+    </svg>
+  );
+}
+
 /** A cloud — the photo lives in Drive. Solid as a grid-cell badge, outlined as a
     menu or toolbar action, so it sits with whichever set surrounds it. */
 export function CloudIcon({ size = 17, filled = false }: Props & { filled?: boolean }) {
@@ -1537,6 +1549,24 @@ export function ViewAgendaIcon({ size = 17 }: Props) {
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
       <rect x="4" y="4" width="16" height="7" rx="2" />
       <rect x="4" y="13" width="16" height="7" rx="2" />
+    </svg>
+  );
+}
+
+/** Closed captions: the video's sound and subtitle tracks. */
+export function ClosedCaptionIcon({ size = 17 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+      <path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1z" />
+    </svg>
+  );
+}
+
+/** Closed captions, outlined: the tracks button while no subtitle shows. */
+export function ClosedCaptionOffIcon({ size = 17 }: Props) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+      <path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 14H5V6h14zM7 15h3a1 1 0 0 0 1-1v-1H9.5v.5h-2v-3h2v.5H11v-1a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1zm7 0h3a1 1 0 0 0 1-1v-1h-1.5v.5h-2v-3h2v.5H18v-1a1 1 0 0 0-1-1h-3a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1z" />
     </svg>
   );
 }

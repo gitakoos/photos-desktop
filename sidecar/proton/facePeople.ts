@@ -44,6 +44,7 @@ import {
   resolveClusterNames,
   runPausable,
   runPausableSliced,
+  sharePhoto,
   splitOutUnclaimedNames,
   suggestPersonMatchesSteps,
   timeSlicer,
@@ -81,6 +82,7 @@ function sampleOf(face: FaceRecord, people: PeopleState): FaceSample {
     score: face.score,
     confident: isConfidentFace(face.score, face.blur, face.sideways),
     confirmed: people.confirmed[face.id] !== undefined,
+    uid: face.uid,
   };
 }
 
@@ -123,6 +125,7 @@ export async function regroupAll(store: FaceStore, isActive: () => boolean = () 
     confirmed,
     FACE_CLUSTER_THRESHOLD,
     blocked,
+    faces.map((f) => f.uid),
   );
   const kept = keepNamedOwners(
     oldPerson.map((old) => (old === null ? null : (names.get(old) ?? null))),
@@ -197,6 +200,7 @@ export function groupMergeOwed(store: FaceStore): boolean {
  * group goes under a named person only when none of its faces was marked as not being them, and the
  * named or larger group survives. The faces moved are not confirmed. Stops with nothing changed when
  * `isActive` turns false or the user changes something meanwhile. Answers how many groups folded.
+ * Two groups that share a photo never fold.
  */
 export async function mergeSplitGroups(store: FaceStore, isActive: () => boolean = () => true): Promise<number> {
   const p = store.people;
@@ -210,6 +214,7 @@ export async function mergeSplitGroups(store: FaceStore, isActive: () => boolean
   const counts = groups.map((x) => byPerson.get(x.id)!.length);
   const names = groups.map((x) => x.name);
   const blocked = await runPausableSliced(blockedSteps(groups, byPerson, p), slice);
+  const photos = await runPausableSliced(photoSteps(groups, byPerson), slice);
   const alive = new Array<boolean>(n).fill(true);
   const version = new Array<number>(n).fill(0);
   const root = Array.from({ length: n }, (_, i) => i);
@@ -263,6 +268,7 @@ export async function mergeSplitGroups(store: FaceStore, isActive: () => boolean
     const nameA = names[a];
     const nameB = names[b];
     if (nameA && nameB && nameA !== nameB) continue;
+    if (sharePhoto(photos[a], photos[b])) continue;
     const survivor = nameA && !nameB ? a : nameB && !nameA ? b : counts[a] >= counts[b] ? a : b;
     const dropped = survivor === a ? b : a;
     const survivorName = names[survivor];
@@ -274,6 +280,7 @@ export async function mergeSplitGroups(store: FaceStore, isActive: () => boolean
     centroids[survivor] = meanDirection([merged], merged.length);
     counts[survivor] += counts[dropped];
     for (const name of blocked[dropped]) blocked[survivor].add(name);
+    for (const uid of photos[dropped]) photos[survivor].add(uid);
     alive[dropped] = false;
     root[dropped] = survivor;
     version[survivor]++;
@@ -355,6 +362,7 @@ export async function settleTakenIn(store: FaceStore, autoMerging: boolean): Pro
  * matched nobody before may now clear the bar for them. Only the usual bar takes a face in (a
  * stricter one for a weak face), never a person it was marked as not being. Returns how many moved;
  * none when the people changed while it looked, which leaves them for the next call.
+ * Never into a person already on its photo.
  */
 export async function reconsiderLeftovers(store: FaceStore): Promise<number> {
   const p = store.people;
@@ -368,10 +376,15 @@ export async function reconsiderLeftovers(store: FaceStore): Promise<number> {
   const named = p.people.filter((x) => x.name && (byPerson.get(x.id)?.length ?? 0) > 0);
   if (leftovers.length === 0 || named.length === 0) return 0;
   const centroids = await runPausableSliced(centroidSteps(named, byPerson));
+  const photos = await runPausableSliced(photoSteps(named, byPerson));
   if (changedMeanwhile(store, p, edits, before)) return 0;
   const matched = await assignIncrementalAsync(
     leftovers.map((f) => sampleOf(f, p)),
     centroids,
+    FACE_CLUSTER_THRESHOLD,
+    FACE_CLUSTER_STRICT_DELTA,
+    timeSlicer(),
+    { heldUids: photos, accepts: (f, c) => !p.blocked[leftovers[f].id]?.includes(named[c].name!) },
   );
   if (changedMeanwhile(store, p, edits, before)) return 0;
   let moved = 0;
@@ -454,6 +467,21 @@ function* blockedSteps(groups: Person[], byPerson: Map<string, FaceRecord[]>, p:
   return out;
 }
 
+/** The photos each of `people` is on, asking for a turn as it goes. */
+function* photoSteps(people: Person[], byPerson: Map<string, FaceRecord[]>): Pausable<Set<string>[]> {
+  const out: Set<string>[] = [];
+  let n = 0;
+  for (const x of people) {
+    const uids = new Set<string>();
+    for (const f of byPerson.get(x.id) ?? []) {
+      if (++n % FACES_PER_STEP === 0) yield;
+      uids.add(f.uid);
+    }
+    out.push(uids);
+  }
+  return out;
+}
+
 /** The faces placed with a group that `into` folds into another, asking for a turn as it goes. */
 function* movingSteps(p: PeopleState, into: Map<string, string>): Pausable<string[]> {
   const ids = Object.keys(p.assign);
@@ -513,6 +541,7 @@ export function otherPerson(p: PeopleState): Person {
  * one it was said not to be), the clear ones left over group among themselves into new people,
  * and the rest go to the leftovers. Left for the next call when the user changes something, or
  * a regroup puts new people in place, while it runs. One placement at a time per store.
+ * A face never joins a person already on its photo, counting the faces placed before it.
  */
 export function placeNew(store: FaceStore): Promise<void> {
   const before = placing.get(store) ?? Promise.resolve();
@@ -529,6 +558,7 @@ export function placeNew(store: FaceStore): Promise<void> {
 const placing = new WeakMap<FaceStore, Promise<void>>();
 
 async function placeNewNow(store: FaceStore): Promise<void> {
+  splitSharedPhotos(store);
   const p = store.people;
   const edits = store.edits;
   const before = groupingOf(p);
@@ -539,9 +569,14 @@ async function placeNewNow(store: FaceStore): Promise<void> {
   const byPerson = await runPausableSliced(facesByPersonSteps(store), slice);
   const targets = p.people.filter((x) => !x.isOther && (byPerson.get(x.id)?.length ?? 0) > 0);
   const centroids = await runPausableSliced(centroidSteps(targets, byPerson), slice);
+  const photos = await runPausableSliced(photoSteps(targets, byPerson), slice);
   if (changedMeanwhile(store, p, edits, before)) return;
   const samples = await runPausableSliced(sampleSteps(fresh, p), slice);
-  const matched = await assignIncrementalAsync(samples, centroids, FACE_CLUSTER_THRESHOLD, FACE_CLUSTER_STRICT_DELTA, slice);
+  const blockedFrom = (i: number, target: Person) => !!target.name && !!p.blocked[fresh[i].id]?.includes(target.name);
+  const matched = await assignIncrementalAsync(samples, centroids, FACE_CLUSTER_THRESHOLD, FACE_CLUSTER_STRICT_DELTA, slice, {
+    heldUids: photos,
+    accepts: (i, c) => !blockedFrom(i, targets[c]),
+  });
   if (changedMeanwhile(store, p, edits, before)) return;
   const clearFirst: number[] = [];
   for (let i = 0; i < fresh.length; i++) if (matched[i] < 0 && samples[i].confident) clearFirst.push(i);
@@ -569,7 +604,7 @@ async function placeNewNow(store: FaceStore): Promise<void> {
   for (let i = 0; i < fresh.length; i++) {
     if (!held(i)) continue;
     const target = matched[i] >= 0 ? targets[matched[i]] : null;
-    if (target && !(target.name && p.blocked[fresh[i].id]?.includes(target.name))) {
+    if (target && !blockedFrom(i, target)) {
       p.assign[fresh[i].id] = target.id;
     } else {
       unplaced.push(i);
@@ -597,6 +632,41 @@ async function placeNewNow(store: FaceStore): Promise<void> {
     for (const i of rest) p.assign[fresh[i].id] = other.id;
   }
   store.markPeople();
+}
+
+/** Once: of each photo an unnamed group holds twice, it keeps the confirmed or closest face and lets the others go. */
+export function splitSharedPhotos(store: FaceStore): number {
+  const p = store.people;
+  if (p.sharedPhotosSplit) return 0;
+  const byPerson = facesByPerson(store);
+  let freed = 0;
+  for (const person of p.people) {
+    if (person.name || person.isOther) continue;
+    const faces = byPerson.get(person.id) ?? [];
+    const byUid = new Map<string, FaceRecord[]>();
+    for (const f of faces) {
+      const list = byUid.get(f.uid);
+      if (list) list.push(f);
+      else byUid.set(f.uid, [f]);
+    }
+    let centre: Float32Array | null = null;
+    for (const same of byUid.values()) {
+      if (same.length < 2) continue;
+      centre ??= meanDirection(faces.map((f) => f.embedding));
+      const direction = centre;
+      const keep =
+        same.find((f) => p.confirmed[f.id] !== undefined) ??
+        same.reduce((a, b) => (dot(b.embedding, direction) > dot(a.embedding, direction) ? b : a));
+      for (const f of same) {
+        if (f === keep || p.confirmed[f.id] !== undefined) continue;
+        delete p.assign[f.id];
+        freed++;
+      }
+    }
+  }
+  p.sharedPhotosSplit = true;
+  store.markPeople();
+  return freed;
 }
 
 /**
@@ -750,6 +820,7 @@ export function dismissSuggestion(store: FaceStore, unnamedId: string, namedId: 
  * automatic merge does: only a match past the bar a face joins a person at (FACE_CLUSTER_THRESHOLD),
  * never two named people, and the faces taken in are not confirmed, so a regroup can still take apart
  * a merge nobody looked at. Returns how many groups went into someone.
+ * Never a group that shares a photo with the person.
  */
 export function autoMerge(store: FaceStore): number {
   return runPausable(autoMergeSteps(store));
@@ -769,17 +840,28 @@ function* autoMergeSteps(store: FaceStore): Pausable<number> {
     const held = store.people;
     const marks = store.peopleMarks;
     const edits = store.edits;
-    const suggestions = (yield* suggestionSteps(store)).filter((s) => s.similarity > FACE_CLUSTER_THRESHOLD);
+    const byPerson = yield* facesByPersonSteps(store);
+    const suggestions = (yield* suggestionSteps(store, byPerson)).filter((s) => s.similarity > FACE_CLUSTER_THRESHOLD);
     if (store.people !== held || store.peopleMarks !== marks || store.edits !== edits) break;
-    if (suggestions.length === 0) break;
     const taken = new Set<string>();
+    const photos = new Map<string, Set<string>>();
+    const photosOf = (id: string) => {
+      let uids = photos.get(id);
+      if (!uids) photos.set(id, (uids = new Set((byPerson.get(id) ?? []).map((f) => f.uid))));
+      return uids;
+    };
     const p = store.people;
     const pairs: [Person, Person][] = [];
     for (const s of suggestions) {
       if (taken.has(s.unnamed)) continue;
+      const into = photosOf(s.named);
+      const from = photosOf(s.unnamed);
+      if (sharePhoto(into, from)) continue;
       taken.add(s.unnamed);
+      for (const uid of from) into.add(uid);
       pairs.push([personOf(p, s.unnamed), personOf(p, s.named)]);
     }
+    if (pairs.length === 0) break;
     mergeAllInPlace(p, pairs);
     store.markPeople();
     store.edits += pairs.length;

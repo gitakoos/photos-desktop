@@ -159,6 +159,7 @@ export const PALETTES: PaletteDef[] = [
   },
 ];
 
+import { emit, listen } from "@tauri-apps/api/event";
 import { mix, textOnAccent } from "./colour";
 
 const prefersLight = window.matchMedia("(prefers-color-scheme: light)");
@@ -213,11 +214,10 @@ function paint(): void {
   style.setProperty("--frame-bg", mix(FRAME[side].frame, a.accent, tint));
   style.setProperty("--strip-field", light ? FRAME[side].field : mix(FRAME[side].field, a.accent, tint));
   style.removeProperty("--panel-edge");
-  // The viewer stands on an even dark grey, as Windows Photos does, tinted toward the
-  // palette like the window's frame; pure black under AMOLED. It stays dark in the light
-  // theme, where a photo still reads best on a dark ground.
+  // Behind the picture: an even dark grey tinted like the frame, black under AMOLED, dark in the light theme too.
   const ground = black && !light ? "#000000" : mix("#1f1f1f", p.dark.accent, p.key === "mono" ? 0 : FRAME_TINT.dark);
   style.setProperty("--viewer-ground", ground);
+  style.setProperty("--viewer-chrome", light ? mix(FRAME.light.frame, a.accent, tint) : ground);
 
   // Only AMOLED overrides the base surfaces, and only in dark mode; every other
   // palette (and light mode) clears the overrides so theme.css applies.
@@ -242,9 +242,20 @@ prefersLight.addEventListener("change", () => {
   if (mode === "system") paint();
 });
 
-export function applyTheme(nextMode: ThemeMode, nextPalette?: PaletteKey, nextAmoled?: boolean): void {
+type ThemeChoice = { mode: ThemeMode; palette: PaletteKey; amoled: boolean };
+const THEME_EVENT = "theme-changed";
+
+/** `tellOthers` false for a window restoring the saved theme as it starts, which the others already show. */
+export function applyTheme(nextMode: ThemeMode, nextPalette?: PaletteKey, nextAmoled?: boolean, tellOthers = true): void {
   mode = nextMode;
   if (nextPalette) palette = nextPalette;
   if (nextAmoled !== undefined) amoled = nextAmoled;
   paint();
+  if (tellOthers) void emit<ThemeChoice>(THEME_EVENT, { mode, palette, amoled }).catch(() => {});
 }
+
+// The viewer and tray windows repaint as soon as another window changes the theme.
+void listen<ThemeChoice>(THEME_EVENT, (e) => {
+  ({ mode, palette, amoled } = e.payload);
+  paint();
+}).catch(() => {});

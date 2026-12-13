@@ -1,0 +1,213 @@
+/*
+ * Photos for Proton
+ * Copyright (C) 2026 Akoos <https://akoos.eu>
+ *
+ * Source:  https://github.com/gitakoos/photos-desktop
+ * Website: https://www.photosforproton.eu
+ *
+ * This file is part of Photos for Proton.
+ *
+ * Photos for Proton is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/* The tracks button lights up while a subtitle shows, as the Android pill's does. */
+.lbx-vbtn.vt-btn.on {
+  color: var(--accent);
+}
+
+/* The menu rises from the bar's right end, its pages turned like the filter panel's. */
+.vt-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 4;
+  box-sizing: border-box;
+  width: 320px;
+  max-width: calc(100vw - 40px);
+  max-height: min(420px, 70vh);
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 14px 16px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--menu-shadow);
+  color: var(--fg-primary);
+  font-size: 13px;
+  text-align: left;
+}
+
+.vt-on {
+  animation: vt-on 0.18s ease;
+}
+.vt-back {
+  animation: vt-back 0.18s ease;
+}
+@keyframes vt-on {
+  from {
+    transform: translateX(24px);
+    opacity: 0;
+  }
+}
+@keyframes vt-back {
+  from {
+    transform: translateX(-24px);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vt-on,
+  .vt-back {
+    animation: none;
+  }
+}
+
+.vt-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.vt-title {
+  flex: 1;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--fg-primary);
+}
+
+.vt-x {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+
+.vt-x:hover {
+  background: var(--line);
+  color: var(--fg-primary);
+}
+
+.vt-nav,
+.vt-it {
+  width: calc(100% + 20px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 -10px;
+  padding: 9px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vt-it {
+  padding: 7px 10px;
+}
+
+.vt-nav:hover,
+.vt-it:hover {
+  background: var(--line-06);
+}
+
+.vt-k,
+.vt-t {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vt-v {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-dim);
+}
+
+.vt-nav svg {
+  flex: none;
+  color: var(--fg-mute);
+}
+
+.vt-ck {
+  display: grid;
+  flex: none;
+  width: 16px;
+  color: var(--accent);
+  visibility: hidden;
+}
+
+.vt-it.sel .vt-ck,
+.vt-load .vt-ck {
+  visibility: visible;
+}
+
+.vt-d {
+  flex: none;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-mute);
+  font-size: 12px;
+}
+
+.vt-load {
+  color: var(--accent);
+}
+
+/* The subtitle on screen: over the picture, above the bar, and never zoomed with the video. */
+.vt-cue {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 84px;
+  z-index: 2;
+  padding: 0 48px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.vt-cue span {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: pre-line;
+}
+
+.vt-s span {
+  font-size: clamp(13px, 2.2vh, 22px);
+}
+.vt-m span {
+  font-size: clamp(15px, 2.9vh, 30px);
+}
+.vt-l span {
+  font-size: clamp(18px, 3.8vh, 40px);
+}

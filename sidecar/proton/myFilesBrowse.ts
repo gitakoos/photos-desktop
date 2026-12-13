@@ -60,6 +60,7 @@ import {
   currentRevision,
   downloadRevision,
   isProtonNative,
+  holdZipOnDrive,
   readContent,
   readZipListing,
   saveEditedPhoto,
@@ -68,6 +69,7 @@ import {
   webUrl,
   type ContentKind,
   type FileContent,
+  type ZipUse,
   type OpenedKeep,
   type SavedText,
 } from "./myFilesContent.ts";
@@ -89,10 +91,12 @@ import {
   volumeOf,
 } from "./myFilesShared.ts";
 import type { ZipListing } from "./zipListing.ts";
+import type { HeldZip } from "./zipEntryStream.ts";
+import { extractZip, readZipEntry, saveZipEntry, zipRecordAt } from "./zipEntry.ts";
 import { SDK_STALL_MS, untilIdle, withStallGuard } from "./stallGuard.ts";
 import { isTransient } from "./transient.ts";
 import { folderAlbum } from "./takeout.ts";
-import { frameKey, makeThumbnails, ownFrames, thumbnailPair } from "./upload.ts";
+import { frameKey, makeThumbnails, mediaAttributes, ownFrames, thumbnailPair, type ShellMediaInfo } from "./upload.ts";
 
 /** The media type the player plays a file of this name with: a video's, or a sound's the webview decodes; null for anything else. */
 export function playableMediaType(name: string, mediaTypeOf: (name: string) => string | null): string | null {
@@ -214,6 +218,8 @@ export type MyFilesBrowserDeps = {
   changed?: () => void;
   /** Reads a zip's entries off Drive. */
   zipListing?: (client: any, uid: string, signal?: AbortSignal) => Promise<ZipListing>;
+  /** Holds a zip on Drive open for range reads. */
+  zipHold?: (client: any, uid: string, signal: AbortSignal | undefined) => Promise<HeldZip>;
   /** Reads a file's first bytes off Drive; null when it cannot be read in ranges. */
   readHead?: (client: any, uid: string, signal?: AbortSignal) => Promise<Uint8Array | null>;
 };
@@ -313,12 +319,15 @@ export class MyFilesBrowser {
   private indexing: { done: Promise<void>; abort: AbortController } | null = null;
   private upload = idle();
   private uploadRows: UploadRow[] = [];
+  /** What the host learned of each video of the upload, by path, kept for a retry. */
+  private uploadMedia = new Map<string, ShellMediaInfo>();
   private uploadAbort: AbortController | null = null;
   private download = idle();
   private downloadAbort: AbortController | null = null;
   private reads = new ReadJobs<FileContent>();
   /** A version copied or downloaded runs as long as it takes; only an hour with nobody asking after it stops it. */
   private transfers = new ReadJobs<{ uid: string; name: string } | { path: string }>(4, 60 * 60_000);
+  private zipSaves = new ReadJobs<ZipSaved>(2, 60 * 60_000);
   /** The items shared with the account at the top of what it can reach of another's Drive, by uid. */
   private sharedRoots: Map<string, { role: SharedRole; sharedBy: string; sharedAt?: number }> | null = null;
   /** What the account shares out of My files, as last read. */
@@ -331,7 +340,7 @@ export class MyFilesBrowser {
 
   constructor(client: any, deps: MyFilesBrowserDeps) {
     this.client = client;
-    this.deps = { check: byNameAlone, now: Date.now, fresh: () => this.client, zipListing: readZipListing, readHead: readDriveHead, ...deps };
+    this.deps = { check: byNameAlone, now: Date.now, fresh: () => this.client, zipListing: readZipListing, zipHold: holdZipOnDrive, readHead: readDriveHead, ...deps };
   }
 
   /** Forgets every listing, so the next look reads Drive again; a running search stops. */
@@ -1092,10 +1101,49 @@ export class MyFilesBrowser {
 
   /** The entries of a zip, read from its directory in ranges; nothing in it is extracted. */
   async zip(uid: string, signal?: AbortSignal): Promise<ZipListing> {
+    await this.zipNode(uid);
+    return this.deps.zipListing(this.deps.fresh(), uid, signal);
+  }
+
+  private async zipNode(uid: string): Promise<void> {
     const nodes = await this.guard(uid, false, false);
     const node = nodes[nodes.length - 1];
     if (node?.type !== "file" || extOfName(nodeName(node) || "") !== "zip") throw new Error(NOT_FOUND);
-    return this.deps.zipListing(this.deps.fresh(), uid, signal);
+  }
+
+  /** A zip of My files on Drive held open for range reads until closed. */
+  async zipHold(uid: string, signal: AbortSignal | undefined): Promise<HeldZip> {
+    await this.zipNode(uid);
+    return this.deps.zipHold(this.deps.fresh(), uid, signal);
+  }
+
+  /** One file of a zip unpacked into memory for the viewer, up to `cap` bytes; polled as `content`. */
+  zipEntry(uid: string, index: number, password: string | undefined, cap: number, open: ZipOpener): ReadStatus<FileContent> {
+    return this.reads.poll(zipEntryKey(uid, index), (signal, progress) =>
+      open(signal, async (read, size) => {
+        const bytes = await readZipEntry(read, await zipRecordAt(read, size, index), password, cap, signal, progress);
+        return { base64: bytes.toString("base64"), revisionUid: "", size: bytes.length };
+      }),
+    );
+  }
+
+  /** Stops unpacking a file of a zip for the viewer. */
+  cancelZipEntry(uid: string, index: number): void {
+    this.reads.cancel(zipEntryKey(uid, index));
+  }
+
+  /** One file of a zip, or every one (`index` null) into a folder named after `zipName`, saved into `destDir`; polled. */
+  zipSave(uid: string, index: number | null, password: string | undefined, destDir: string, zipName: string, open: ZipOpener): ReadStatus<ZipSaved> {
+    return this.zipSaves.poll(`${uid}#${index ?? "all"}:${destDir}`, async (signal, progress) => {
+      const dest = resolve(destDir);
+      if (!isAbsolute(destDir) || !(await stat(dest).catch(() => null))?.isDirectory()) throw new Error(NOT_FOUND);
+      const marked = (path: string) => this.deps.saved?.(path);
+      return open(signal, async (read, size) =>
+        index === null
+          ? extractZip(read, size, zipName, dest, password, signal, progress, marked)
+          : saveZipEntry(read, await zipRecordAt(read, size, index), password, dest, signal, progress, marked),
+      );
+    });
   }
 
   /**
@@ -1397,6 +1445,7 @@ export class MyFilesBrowser {
     parentUid: string | undefined,
     paths: string[],
     given: Record<string, string> = {},
+    described: Record<string, ShellMediaInfo> = {},
   ): Promise<{ started: boolean }> {
     const frames = new Map(Object.entries(ownFrames(given)).map(([path, frame]) => [frameKey(path), frame]));
     const discardFrames = async () => {
@@ -1421,6 +1470,7 @@ export class MyFilesBrowser {
     this.uploadAbort = controller;
     this.upload = { ...idle(), running: true };
     this.uploadRows = [];
+    this.uploadMedia = new Map(Object.entries(described).map(([path, info]) => [frameKey(path), info]));
     const status = this.upload;
     void (async () => {
       try {
@@ -1464,7 +1514,7 @@ export class MyFilesBrowser {
       row.status = "uploading";
       try {
         if (!row.folderUid) throw new Error(NOT_FOUND);
-        await this.uploadOne(row.folderUid, row.file, frames.get(frameKey(row.file.path)), controller.signal, (sent) => {
+        await this.uploadOne(row.folderUid, row.file, frames.get(frameKey(row.file.path)), this.uploadMedia.get(frameKey(row.file.path)), controller.signal, (sent) => {
           row.sent = Math.min(sent, row.size);
           status.bytesDone = before + row.sent;
         });
@@ -1511,10 +1561,11 @@ export class MyFilesBrowser {
     parent: string,
     file: LocalFile,
     framePath: string | undefined,
+    media: ShellMediaInfo | undefined,
     signal: AbortSignal,
     progress: (sent: number) => void,
   ): Promise<void> {
-    return uploadLocalFile(this.client, this.deps.mediaTypeOf, parent, file, { framePath, signal, progress }).then(() => {});
+    return uploadLocalFile(this.client, this.deps.mediaTypeOf, parent, file, { framePath, media, signal, progress }).then(() => {});
   }
 
   downloadStatus(): MyFilesTransferStatus {
@@ -1634,7 +1685,7 @@ export async function uploadLocalFile(
   mediaTypeOf: (name: string) => string | null,
   parent: string,
   file: { path: string; size: number; modified: Date },
-  opts: { framePath?: string; exact?: boolean; revisionOf?: string; signal: AbortSignal; progress: (sent: number) => void },
+  opts: { framePath?: string; media?: ShellMediaInfo; exact?: boolean; revisionOf?: string; signal: AbortSignal; progress: (sent: number) => void },
 ): Promise<{ uid: string; rev: string } | undefined> {
   const name = basename(file.path);
   const media = mediaTypeOf(name);
@@ -1643,6 +1694,7 @@ export async function uploadLocalFile(
     expectedSize: file.size,
     modificationTime: file.modified,
     ...(opts.exact ? { overrideExistingDraftByOtherClient: true } : {}),
+    ...(opts.media ? { additionalMetadata: mediaAttributes(opts.media) } : {}),
   };
   const thumbnails = await makeThumbnails(file.path, metadata.mediaType, opts.framePath);
   for (let attempt = 0; ; attempt++) {
@@ -1687,6 +1739,14 @@ export function freeOnDisk(dir: string, name: string, folder: boolean, used: Set
   used.add(candidate.toLowerCase());
   return candidate;
 }
+
+/** Opens the zip being read, from Drive or from its kept copy, for one use. */
+export type ZipOpener = <T>(signal: AbortSignal, use: ZipUse<T>) => Promise<T>;
+
+/** Where a save out of a zip went: the file, or the folder every file went into. */
+export type ZipSaved = { path: string; saved: number; failed: number };
+
+const zipEntryKey = (uid: string, index: number) => `zip:${uid}#${index}`;
 
 /** `folder` null: straight into the target folder. */
 type LocalFile = { path: string; size: number; modified: Date; folder: string | null };

@@ -122,6 +122,8 @@ export type PeopleState = {
   hidden: Record<string, HiddenRow>;
   /** Whether the first whole-library grouping has run. */
   grouped: boolean;
+  /** Whether the unnamed groups an older grouping gave two faces of one photo were taken apart. */
+  sharedPhotosSplit: boolean;
   nextId: number;
   /** This install's id among the devices that save to Drive, made the first time it saves. */
   deviceId: string | null;
@@ -192,6 +194,7 @@ export function emptyPeople(): PeopleState {
     curation: {},
     hidden: {},
     grouped: false,
+    sharedPhotosSplit: false,
     nextId: 1,
     deviceId: null,
     applied: {},

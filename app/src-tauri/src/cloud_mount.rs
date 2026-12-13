@@ -1055,7 +1055,7 @@ fn keep_offline_one(
     match convert_file_to_placeholder(&path, uid.unwrap_or("")) {
         Ok(()) => {
             if let (Some(uid), Some(entry)) = (uid, file_attribute_data(&path)) {
-                verify::want(app, &path, uid, stamp_of(&entry));
+                verify::want(app, &path, uid, stamp_of(&entry), verify::Origin::Taken);
             }
             true
         }
@@ -1117,10 +1117,17 @@ fn reconcile_existing(
         // Cloud-only: no bytes here, so whichever photo it stood for, nothing is lost by making
         // it stand for this one. It is retargeted rather than adopted as it is, or the name
         // would lead to this photo while the file opens another.
+        let met = || crate::explorer_sync::fill_met(app, uid, &rel_of(path), None);
         return match placeholder {
-            Some(info) if info.is(uid) => Existing::Ours,
+            Some(info) if info.is(uid) => {
+                met();
+                Existing::Ours
+            }
             Some(_) => match identity::retarget_cloud_only(path, uid, size, filetime) {
-                Ok(()) => Existing::Adopted,
+                Ok(()) => {
+                    met();
+                    Existing::Adopted
+                }
                 Err(e) => {
                     crate::note(app, &format!("[reconcile] retarget failed: {e}"));
                     Existing::Foreign
@@ -1138,8 +1145,9 @@ fn reconcile_existing(
         if !info.is(uid) {
             return Existing::Foreign;
         }
+        crate::explorer_sync::fill_met(app, uid, &rel_of(path), Some(info.in_sync));
         if !info.in_sync {
-            verify::want(app, path, uid, stamp_of(&entry));
+            verify::want(app, path, uid, stamp_of(&entry), verify::Origin::Copy);
         }
         return Existing::Ours;
     }
@@ -1155,10 +1163,16 @@ fn reconcile_existing(
     if on_disk != size {
         return Existing::Foreign;
     }
+    // The file a downloaded copy of this photo was saved over while the app was closed is its edit.
+    let origin = if crate::explorer_sync::saved_over_while_closed(app, &rel_of(path), uid) {
+        verify::Origin::Copy
+    } else {
+        verify::Origin::Taken
+    };
     match convert_file_to_placeholder(path, uid) {
         Ok(()) => {
             if let Some(entry) = file_attribute_data(path) {
-                verify::want(app, path, uid, stamp_of(&entry));
+                verify::want(app, path, uid, stamp_of(&entry), origin);
             }
             Existing::Adopted
         }
@@ -1795,7 +1809,7 @@ fn settle_after_download(app: &tauri::AppHandle, path: &std::path::Path, uid: &s
     crate::note(app, "[cloud] in use after its download, left out of sync");
     // Checked against the revision's digest instead, in the background.
     if let Some(entry) = file_attribute_data(path) {
-        verify::want(app, path, uid, stamp_of(&entry));
+        verify::want(app, path, uid, stamp_of(&entry), verify::Origin::Download);
     }
 }
 
@@ -1990,6 +2004,9 @@ impl cloud_filter::filter::SyncFilter for ProtonSyncFilter {
         }
         // The photo this file opens, for reading the delete back once the file is gone.
         crate::explorer_sync::note_identity(&rel, &String::from_utf8_lossy(request.file_blob()));
+        if is_pinned(&request.path()) {
+            crate::explorer_sync::note_pinned(&rel);
+        }
         ticket.pass().map_err(|_| cloud_filter::error::CloudErrorKind::InvalidRequest)
     }
 
@@ -2028,6 +2045,12 @@ impl cloud_filter::filter::SyncFilter for ProtonSyncFilter {
                 }
                 // The photo this file opens, for reading the move back once it has left `from`.
                 crate::explorer_sync::note_identity(from, &String::from_utf8_lossy(request.file_blob()));
+            }
+        }
+        // A copy marked to keep that a save renames another file over: the file it becomes keeps the mark.
+        if let Some(to) = &to {
+            if is_pinned(&info.target_path()) {
+                crate::explorer_sync::note_pinned(to);
             }
         }
         ticket.pass().map_err(|_| cloud_filter::error::CloudErrorKind::InvalidRequest)
@@ -2425,6 +2448,11 @@ fn release_orphans(app: &tauri::AppHandle, orphans: Vec<(String, std::path::Path
             }
         }
     }
+    let replaced = replacements_of(app, &fates);
+    for (old, new) in replaced.iter().flatten() {
+        photo_replaced(app, old, new);
+    }
+    let uids = orphans_to_decide(uids, &fates, replaced.as_ref());
     let kept = crate::keep_all::kept(app);
     let decision = crate::keep_all::release_decision(&uids, &fates, &kept, crate::keep_all::mode(app));
     let go: std::collections::HashSet<&String> = decision.let_go.iter().collect();
@@ -2450,6 +2478,144 @@ fn release_orphans(app: &tauri::AppHandle, orphans: Vec<(String, std::path::Path
         let _ = app.emit("keep-progress", crate::keep_all::status(app));
     }
     released.len()
+}
+
+/// None in the trash when `replaced` is None: one of them may have taken another's place.
+#[cfg(windows)]
+fn orphans_to_decide(
+    uids: Vec<String>,
+    fates: &std::collections::HashMap<String, String>,
+    replaced: Option<&std::collections::HashMap<String, String>>,
+) -> Vec<String> {
+    uids.into_iter()
+        .filter(|uid| match replaced {
+            Some(replaced) => !replaced.contains_key(uid),
+            None => fates.get(uid).map(String::as_str) != Some("trashed"),
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn trashed_unasked(fates: &std::collections::HashMap<String, String>, asked: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> =
+        fates.iter().filter(|(uid, fate)| fate.as_str() == "trashed" && !asked.contains(*uid)).map(|(uid, _)| uid.clone()).collect();
+    out.sort();
+    out
+}
+
+/// Old uid to new, asked once a session; None when Drive could not answer for all, so all are asked again.
+#[cfg(windows)]
+fn replacements_of(
+    app: &tauri::AppHandle,
+    fates: &std::collections::HashMap<String, String>,
+) -> Option<std::collections::HashMap<String, String>> {
+    static ASKED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    let ask = trashed_unasked(fates, ASKED.lock().unwrap().get_or_insert_with(Default::default));
+    let mut out = std::collections::HashMap::new();
+    for chunk in ask.chunks(100) {
+        let answer = crate::sidecar_rpc(app, "mountReplacements", serde_json::json!({ "uids": chunk }))
+            .ok()
+            .and_then(|answer| serde_json::from_value::<std::collections::HashMap<String, String>>(answer).ok());
+        let Some(map) = answer else {
+            crate::note(app, "[keep] the replacements could not be looked up, the copies of trashed photos stay for now");
+            return None;
+        };
+        out.extend(map.into_iter().filter(|(old, new)| !old.is_empty() && !new.is_empty() && old != new));
+    }
+    ASKED.lock().unwrap().get_or_insert_with(Default::default).extend(ask);
+    if !out.is_empty() {
+        crate::note(app, &format!("[keep] {} photos kept here were replaced on another device", out.len()));
+    }
+    Some(out)
+}
+
+/// What a file in the folder holds against its photo's cloud revision, for an edit made here.
+#[cfg(windows)]
+pub(crate) enum EditedCopy {
+    /// Its bytes are not the revision's: the SHA-1 they have.
+    Changed([u8; 20]),
+    /// Its bytes are the revision's, or it cannot be told now.
+    NotChanged,
+    /// An ordinary file holding exactly the revision's bytes: to be made the photo's copy, in sync.
+    SameAsCloud([u8; 20]),
+}
+
+/// A copy still downloading, partly here, another photo's, or with no revision digest counts as not changed.
+#[cfg(windows)]
+pub(crate) fn edited_copy(app: &tauri::AppHandle, path: &std::path::Path, uid: &str) -> EditedCopy {
+    if identity::is_filling(path) {
+        return EditedCopy::NotChanged;
+    }
+    match identity::read(path) {
+        Some(info) if !info.is(uid) || info.in_sync => return EditedCopy::NotChanged,
+        Some(info) if std::fs::symlink_metadata(path).map_or(true, |m| m.len() as i64 != info.on_disk) => {
+            return EditedCopy::NotChanged
+        }
+        Some(_) => {}
+        None if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) => {
+            return EditedCopy::NotChanged
+        }
+        None => {}
+    }
+    let Some(local) = identity::sha1_of_path(path) else { return EditedCopy::NotChanged };
+    let answer = crate::sidecar_rpc(app, "mountDigests", serde_json::json!({ "uids": [uid] })).ok();
+    match verify::digest_in(answer.as_ref(), uid) {
+        verify::CloudDigest::Known(cloud) if identity::matches_digest(&local, &cloud) => {
+            if identity::read(path).is_none() {
+                return EditedCopy::SameAsCloud(local);
+            }
+            let _ = identity::mark_in_sync_if_digest(path, uid, &cloud);
+            EditedCopy::NotChanged
+        }
+        verify::CloudDigest::Known(_) => EditedCopy::Changed(local),
+        _ => EditedCopy::NotChanged,
+    }
+}
+
+/// Told from the record alone: a download or a pin also writes to a copy but leaves it in sync.
+#[cfg(windows)]
+pub(crate) fn may_be_edited(path: &std::path::Path, uid: &str) -> bool {
+    if identity::is_filling(path) {
+        return false;
+    }
+    match identity::read(path) {
+        Some(info) => info.is(uid) && !info.in_sync && holds_data(path),
+        None => std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()),
+    }
+}
+
+/// The SHA-1 of a file in the folder, read without downloading anything.
+#[cfg(windows)]
+pub(crate) fn sha1_of_file(path: &std::path::Path) -> Option<[u8; 20]> {
+    identity::sha1_of_path(path)
+}
+
+/// Some(true): in sync; Some(false): changed again since `sha1` went up; None: untouched. Caller holds `populate_lock`.
+#[cfg(windows)]
+pub(crate) fn adopt_edit(path: &std::path::Path, old: &str, new: &str, sha1: &[u8; 20]) -> Option<bool> {
+    match identity::adopt_as(path, old, new, sha1) {
+        identity::Adopted::InSync => Some(true),
+        identity::Adopted::Changed => Some(false),
+        identity::Adopted::No => None,
+    }
+}
+
+/// Whether the file at `path` is marked "Always keep on this device".
+#[cfg(windows)]
+pub(crate) fn is_pinned(path: &std::path::Path) -> bool {
+    file_attributes(path).is_some_and(|a| a & FILE_ATTRIBUTE_PINNED != 0)
+}
+
+/// Marks a copy "Always keep on this device" without downloading anything for the mark.
+#[cfg(windows)]
+pub(crate) fn pin_copy(path: &std::path::Path) -> bool {
+    replaced::set_pin_mark(path)
+}
+
+/// The photo a copy in the folder stands for; None for an ordinary file.
+#[cfg(windows)]
+pub(crate) fn photo_of_copy(path: &std::path::Path) -> Option<String> {
+    identity::photo_of(path)
 }
 
 /// The downloaded copies in `Photos\` of the given photos, found by the uid each carries.
@@ -2631,19 +2797,20 @@ fn populate_flat(app: &tauri::AppHandle, root: &std::path::Path, rel_dir: &str, 
         if *size == 0 {
             continue;
         }
-        let unique = unique_name(base, &mut seen);
-        let placeholder = PlaceholderFile::new(&unique)
-            .mark_in_sync()
-            .metadata(Metadata::file().size(*size).creation_time(*ft).last_write_time(*ft))
-            .blob(uid.as_bytes().to_vec());
-        let owned = if placeholder.create::<&std::path::Path>(&dir).is_ok() {
-            made += 1;
-            true
-        } else {
-            reconcile_existing(app, &dir.join(&unique), uid, *size, *ft) != Existing::Foreign
-        };
-        mark_not_indexed(&dir.join(&unique));
-        if owned {
+        let first = unique_name(base, &mut seen);
+        let placed = place_by_name(first, base, &mut seen, |unique| {
+            let placeholder = PlaceholderFile::new(unique)
+                .mark_in_sync()
+                .metadata(Metadata::file().size(*size).creation_time(*ft).last_write_time(*ft))
+                .blob(uid.as_bytes().to_vec());
+            if placeholder.create::<&std::path::Path>(&dir).is_ok() {
+                made += 1;
+                return AtName::Placed(());
+            }
+            at_name(app, reconcile_existing(app, &dir.join(unique), uid, *size, *ft), &format!("{rel_dir}\\{unique}"), uid)
+        });
+        if let Some((unique, ())) = placed {
+            mark_not_indexed(&dir.join(&unique));
             index_push(uid, &format!("{rel_dir}\\{unique}"));
         }
     }
@@ -2704,6 +2871,10 @@ pub(crate) fn clear_after_sign_out(app: &tauri::AppHandle) {
     // What the folder held is this account's business; the next one takes its own look.
     if let Ok(dir) = crate::secure_store::app_dir(app) {
         let _ = std::fs::remove_file(dir.join(crate::explorer_sync::SEEN_FILE));
+        let _ = std::fs::remove_file(dir.join(crate::explorer_sync::EDITS_FILE));
+        let _ = std::fs::remove_file(dir.join(crate::explorer_sync::EDITS_BASE_FILE));
+        let _ = std::fs::remove_file(dir.join(crate::explorer_sync::COPIES_FILE));
+        crate::explorer_sync::forget_edits();
         let _ = std::fs::remove_file(dir.join(relocate::RESTORE_FILE));
     }
     let _fill = populate_lock();
@@ -2857,6 +3028,7 @@ fn populate_locked(app: &tauri::AppHandle) -> Result<(), String> {
     let folder = sync_root_path();
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     mark_not_indexed(&folder);
+    crate::explorer_sync::fill_begins(app);
     // What the previous fill knew, for `prune_stale` to recognise a downloaded copy that
     // is still a photo of the library under the name it had before a rename. The new index
     // is built aside and replaces it whole once everything is placed.
@@ -2922,7 +3094,8 @@ fn populate_locked(app: &tauri::AppHandle) -> Result<(), String> {
             let ft = unix_ms_to_filetime(item.get("captureTime").and_then(|v| v.as_i64()).unwrap_or(0));
             let base = sanitize_name(name);
             let unique = unique_name(&base, &mut photos_seen);
-            meta.insert(uid.to_string(), (base, size, ft));
+            let unique_fallback = unique.clone();
+            meta.insert(uid.to_string(), (base.clone(), size, ft));
             size_push(uid, size);
             all_uids.push(uid.to_string());
             let left_out = removed_here.contains(uid);
@@ -2933,27 +3106,27 @@ fn populate_locked(app: &tauri::AppHandle) -> Result<(), String> {
                 continue;
             }
 
-            let placeholder = PlaceholderFile::new(&unique)
-                .mark_in_sync() // it faithfully mirrors the cloud file: in sync, not "pending"
-                .metadata(Metadata::file().size(size).creation_time(ft).last_write_time(ft))
-                .blob(uid.as_bytes().to_vec());
-            let owned = if placeholder.create::<&std::path::Path>(&photos_dir).is_ok() {
-                made += 1;
-                true
-            } else {
+            let placed = place_by_name(unique, &base, &mut photos_seen, |unique| {
+                let placeholder = PlaceholderFile::new(unique)
+                    .mark_in_sync() // it faithfully mirrors the cloud file: in sync, not "pending"
+                    .metadata(Metadata::file().size(size).creation_time(ft).last_write_time(ft))
+                    .blob(uid.as_bytes().to_vec());
+                if placeholder.create::<&std::path::Path>(&photos_dir).is_ok() {
+                    made += 1;
+                    return AtName::Placed(());
+                }
                 // A copy already sits here; create only fails on a name collision.
                 // One of ours from an earlier run is reconciled so it is not stranded
                 // on "waiting to sync" and the app still sees it as kept offline. It
                 // predates the folder's no-index bit, so it does not inherit it.
-                match reconcile_existing(app, &photos_dir.join(&unique), uid, size, ft) {
-                    Existing::Adopted => {
-                        reconciled += 1;
-                        true
-                    }
-                    Existing::Ours => true,
-                    Existing::Foreign => false,
+                let existing = reconcile_existing(app, &photos_dir.join(unique), uid, size, ft);
+                if existing == Existing::Adopted {
+                    reconciled += 1;
                 }
-            };
+                at_name(app, existing, &format!("Photos\\{unique}"), uid)
+            });
+            let owned = placed.is_some();
+            let unique = placed.map(|(name, ())| name).unwrap_or(unique_fallback);
             // Indexed only once this pass established that the path belongs to the
             // mount: either `create` made it, or `reconcile_existing` matched the
             // cloud file byte for byte and adopted it. A collision with a file the
@@ -3007,6 +3180,7 @@ fn populate_locked(app: &tauri::AppHandle) -> Result<(), String> {
     prune_stale(app, &folder, &previous);
     // The index now names copies an earlier run downloaded, which the badge has to show.
     rescan_hydrated();
+    crate::explorer_sync::fill_done(app);
     // Files put in the folder while the app was closed, or whose upload failed, go up
     // once per session, after the first fill has said what the library already has.
     static WAITING: std::sync::Once = std::sync::Once::new();
@@ -3118,27 +3292,29 @@ fn populate_albums(
             for u in uids {
                 let Some(uid) = u.as_str() else { continue };
                 let Some((base, size, ft)) = meta.get(uid) else { continue };
-                let unique = unique_name(base, &mut file_seen);
-                let rel = format!("Albums\\{dir_name}\\{unique}");
-                let placeholder = PlaceholderFile::new(&unique)
-                    .mark_in_sync()
-                    .metadata(Metadata::file().size(*size).creation_time(*ft).last_write_time(*ft))
-                    .blob(uid.as_bytes().to_vec());
-                let owned = if placeholder.create::<&std::path::Path>(&album_folder).is_ok() {
-                    made += 1;
-                    true
-                } else {
+                let first = unique_name(base, &mut file_seen);
+                let placed = place_by_name(first, base, &mut file_seen, |unique| {
+                    let placeholder = PlaceholderFile::new(unique)
+                        .mark_in_sync()
+                        .metadata(Metadata::file().size(*size).creation_time(*ft).last_write_time(*ft))
+                        .blob(uid.as_bytes().to_vec());
+                    if placeholder.create::<&std::path::Path>(&album_folder).is_ok() {
+                        made += 1;
+                        return AtName::Placed(());
+                    }
                     // A copy already sits here: reconcile it so Explorer shows the green
                     // check instead of "waiting to sync". A cloud-only one needs nothing
                     // doing and is ours all the same, so only a foreign file is excluded.
-                    reconcile_existing(app, &album_folder.join(&unique), uid, *size, *ft) != Existing::Foreign
-                };
-                mark_not_indexed(&album_folder.join(&unique));
+                    let existing = reconcile_existing(app, &album_folder.join(unique), uid, *size, *ft);
+                    at_name(app, existing, &format!("Albums\\{dir_name}\\{unique}"), uid)
+                });
                 // Indexed only once it belongs to the mount, on the same grounds as the
                 // `Photos\` pass: an album copy that was neither created nor adopted is
                 // someone else's file with a name that happens to match, and both indexes
                 // lead straight to hydrating and dehydrating whatever they list.
-                if owned {
+                if let Some((unique, ())) = placed {
+                    mark_not_indexed(&album_folder.join(&unique));
+                    let rel = format!("Albums\\{dir_name}\\{unique}");
                     index_push(uid, &rel);
                     members.push(rel);
                 }
@@ -3180,6 +3356,62 @@ fn unique_name(base: &str, seen: &mut std::collections::HashSet<String>) -> Stri
         }
     }
     base.to_string()
+}
+
+/// What a photo's placement at one name came to.
+#[cfg(windows)]
+#[derive(Debug, PartialEq)]
+enum AtName<T> {
+    Placed(T),
+    /// A file that is not this photo's copy holds the name: the next free name is tried.
+    Taken,
+    /// The name is kept for the file there, and the photo is not placed this fill.
+    Held,
+}
+
+/// Names tried for one photo while files that are not its copy hold them.
+#[cfg(windows)]
+const NAME_TRIES: usize = 8;
+
+/// While a file that is not the photo's copy holds `first`, the next free name is used, so an edited copy keeps its name.
+#[cfg(windows)]
+fn place_by_name<T>(
+    first: String,
+    base: &str,
+    seen: &mut std::collections::HashSet<String>,
+    mut at: impl FnMut(&str) -> AtName<T>,
+) -> Option<(String, T)> {
+    let mut name = first;
+    for _ in 0..NAME_TRIES {
+        match at(&name) {
+            AtName::Placed(done) => return Some((name, done)),
+            AtName::Held => return None,
+            AtName::Taken => name = unique_name(base, seen),
+        }
+    }
+    None
+}
+
+/// A file being taken up as an edit, or saved over the copy while the app was closed, keeps its name.
+#[cfg(windows)]
+fn at_name(app: &tauri::AppHandle, existing: Existing, rel: &str, uid: &str) -> AtName<()> {
+    match existing {
+        Existing::Adopted | Existing::Ours => AtName::Placed(()),
+        Existing::Foreign if crate::explorer_sync::edit_pending(rel) => AtName::Held,
+        Existing::Foreign
+            if identity::read(&sync_root_path().join(rel)).is_none()
+                && crate::explorer_sync::saved_over_while_closed(app, rel, uid) =>
+        {
+            AtName::Held
+        }
+        Existing::Foreign => AtName::Taken,
+    }
+}
+
+/// A path in the folder as a path under its root, for the records kept by path.
+#[cfg(windows)]
+fn rel_of(path: &std::path::Path) -> String {
+    crate::explorer_sync::relative(&sync_root_path(), path).unwrap_or_default()
 }
 
 /// The outcome of a pin pass: how many copies were kept offline in place, and the
@@ -3901,6 +4133,96 @@ mod identity_on_disk_tests {
         placeholder.convert_to_placeholder(ConvertOptions::default().mark_in_sync().blob(UID.as_bytes().to_vec()), None).unwrap();
     }
 
+    #[test]
+    #[ignore]
+    fn a_copy_saved_over_while_the_app_is_closed_leaves_an_ordinary_file() {
+        let root = TestPath::new(std::env::temp_dir().join(format!("pfp-closed-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let id = SyncRootIdBuilder::new("PfpClosedTest").user_security_id(SecurityId::current_user().unwrap()).build();
+        super::register_with_insync_policy(&id, &root, r"%SystemRoot%\system32\shell32.dll,0").unwrap();
+        let connection = Session::new().connect(&root, Provider).unwrap();
+        let (saved_over, written, deleted) = (root.join("saved-over.jpg"), root.join("written.jpg"), root.join("deleted.jpg"));
+        for path in [&saved_over, &written, &deleted] {
+            in_sync_copy(path, CLOUD);
+        }
+        drop(connection);
+
+        let temp = root.join("saved-over.tmp");
+        std::fs::write(&temp, b"saved over").unwrap();
+        let replaced = std::fs::rename(&temp, &saved_over);
+        let written_in_place = std::fs::OpenOptions::new().write(true).open(&written).and_then(|mut f| f.write_all(b"W"));
+        let removed = std::fs::remove_file(&deleted);
+        let saved_over_now = identity::read(&saved_over).map(|info| (info.identity, info.in_sync));
+        let written_now = identity::read(&written).map(|info| (info.is(UID), info.in_sync));
+        let saved_over_bytes = std::fs::read(&saved_over).unwrap_or_default();
+        let _ = id.unregister();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(replaced.is_ok(), "{replaced:?}");
+        assert!(written_in_place.is_ok(), "{written_in_place:?}");
+        assert!(removed.is_ok(), "{removed:?}");
+        assert_eq!(saved_over_now, None);
+        assert_eq!(saved_over_bytes, b"saved over");
+        assert_eq!(written_now, Some((true, false)));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_file_whose_edit_went_up_becomes_the_new_photos_copy() {
+        const NEW: &str = "volume-of-the-photos~the-new-link-id==";
+        let root = TestPath::new(std::env::temp_dir().join(format!("pfp-adopt-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let id = SyncRootIdBuilder::new("PfpAdoptTest").user_security_id(SecurityId::current_user().unwrap()).build();
+        super::register_with_insync_policy(&id, &root, r"%SystemRoot%\system32\shell32.dll,0").unwrap();
+        let connection = Session::new().connect(&root, Provider).unwrap();
+
+        let (edited, again, plain, other) =
+            (root.join("edited.jpg"), root.join("again.jpg"), root.join("plain.jpg"), root.join("other.jpg"));
+        for path in [&edited, &again] {
+            in_sync_copy(path, CLOUD);
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().write_all(b"EDITED").unwrap();
+        }
+        std::fs::write(&plain, b"edited bytes").unwrap();
+        std::fs::write(&other, b"EDITED bytes").unwrap();
+        let mut placeholder: Placeholder = std::fs::OpenOptions::new().write(true).open(&other).unwrap().into();
+        placeholder.convert_to_placeholder(ConvertOptions::default().blob(b"volume~photo-b".to_vec()), None).unwrap();
+        drop(placeholder);
+        let sent = |path: &std::path::Path| identity::sha1_of(std::fs::File::open(path).unwrap()).unwrap();
+        let (edited_sent, plain_sent, other_sent) = (sent(&edited), sent(&plain), sent(&other));
+        let mut changed_since = edited_sent;
+        changed_since[0] ^= 0xff;
+
+        let edited_out_of_sync = !identity::read(&edited).unwrap().in_sync;
+        let adopted = identity::adopt_as(&edited, UID, NEW, &edited_sent);
+        let adopted_again = identity::adopt_as(&edited, UID, NEW, &edited_sent);
+        let changed = identity::adopt_as(&again, UID, NEW, &changed_since);
+        let adopted_plain = identity::adopt_as(&plain, UID, NEW, &plain_sent);
+        let adopted_other = identity::adopt_as(&other, UID, NEW, &other_sent);
+        let states: Vec<Option<(bool, bool)>> = [&edited, &again, &plain, &other]
+            .iter()
+            .map(|p| identity::read(p).map(|info| (info.is(NEW), info.in_sync)))
+            .collect();
+        let contents: Vec<Vec<u8>> = [&edited, &plain].iter().map(|p| std::fs::read(p).unwrap_or_default()).collect();
+        drop(connection);
+        let _ = id.unregister();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(edited_out_of_sync);
+        assert_eq!(adopted, identity::Adopted::InSync);
+        assert_eq!(adopted_again, identity::Adopted::InSync);
+        assert_eq!(changed, identity::Adopted::Changed);
+        assert_eq!(adopted_plain, identity::Adopted::InSync);
+        assert_eq!(adopted_other, identity::Adopted::No);
+        assert_eq!(states[0], Some((true, true)));
+        assert_eq!(states[1], Some((true, false)));
+        assert_eq!(states[2], Some((true, true)));
+        assert_eq!(states[3], Some((false, false)));
+        assert_eq!(contents[0], b"EDITEDbytes");
+        assert_eq!(contents[1], b"edited bytes");
+    }
+
     /// Registers a throwaway sync root under another name, so it is run by hand only:
     /// `cargo test --lib identity_on_disk_tests -- --ignored`.
     #[test]
@@ -4288,4 +4610,92 @@ pub async fn local_usage() -> LocalUsage {
     }
     #[cfg(not(windows))]
     LocalUsage::default()
+}
+
+#[cfg(windows)]
+#[cfg(test)]
+mod placement_tests {
+    use super::{place_by_name, unique_name, AtName, NAME_TRIES};
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_photo_whose_name_holds_another_copy_is_placed_at_the_next_free_name() {
+        let mut seen = HashSet::new();
+        let first = unique_name("IMG.jpg", &mut seen);
+        let mut asked = Vec::new();
+        let placed = place_by_name(first, "IMG.jpg", &mut seen, |name| {
+            asked.push(name.to_string());
+            if name == "IMG.jpg" { AtName::Taken } else { AtName::Placed(()) }
+        });
+        assert_eq!(placed, Some(("IMG (2).jpg".to_string(), ())));
+        assert_eq!(asked, vec!["IMG.jpg", "IMG (2).jpg"]);
+        // The next photo of the same name does not take the one now used.
+        assert_eq!(unique_name("IMG.jpg", &mut seen), "IMG (3).jpg");
+    }
+
+    #[test]
+    fn a_free_name_is_placed_at_once() {
+        let mut seen = HashSet::new();
+        let first = unique_name("a.jpg", &mut seen);
+        assert_eq!(place_by_name(first, "a.jpg", &mut seen, |_| AtName::Placed(7)), Some(("a.jpg".to_string(), 7)));
+    }
+
+    #[test]
+    fn a_name_held_for_an_edit_places_the_photo_nowhere_this_fill() {
+        let mut seen = HashSet::new();
+        let first = unique_name("a.jpg", &mut seen);
+        let mut tries = 0;
+        let placed = place_by_name(first, "a.jpg", &mut seen, |_| -> AtName<()> {
+            tries += 1;
+            AtName::Held
+        });
+        assert_eq!(placed, None);
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn a_folder_full_of_other_files_gives_up_after_a_few_names() {
+        let mut seen = HashSet::new();
+        let first = unique_name("a.jpg", &mut seen);
+        let mut tries = 0;
+        let placed = place_by_name(first, "a.jpg", &mut seen, |_| -> AtName<()> {
+            tries += 1;
+            AtName::Taken
+        });
+        assert_eq!(placed, None);
+        assert_eq!(tries, NAME_TRIES);
+    }
+}
+
+#[cfg(windows)]
+#[cfg(test)]
+mod replaced_orphan_tests {
+    use super::{orphans_to_decide, trashed_unasked};
+    use std::collections::{HashMap, HashSet};
+
+    fn fates() -> HashMap<String, String> {
+        [("vol~a", "trashed"), ("vol~b", "trashed"), ("vol~c", "gone")].iter().map(|(u, f)| (u.to_string(), f.to_string())).collect()
+    }
+
+    fn uids() -> Vec<String> {
+        vec!["vol~a".to_string(), "vol~b".to_string(), "vol~c".to_string()]
+    }
+
+    #[test]
+    fn no_trashed_copy_is_let_go_of_while_the_replacements_are_unknown() {
+        assert_eq!(orphans_to_decide(uids(), &fates(), None), vec!["vol~c".to_string()]);
+    }
+
+    #[test]
+    fn a_replaced_copy_is_left_to_follow_its_replacement() {
+        let replaced: HashMap<String, String> = [("vol~a".to_string(), "vol~new".to_string())].into_iter().collect();
+        assert_eq!(orphans_to_decide(uids(), &fates(), Some(&replaced)), vec!["vol~b".to_string(), "vol~c".to_string()]);
+    }
+
+    #[test]
+    fn only_trashed_photos_not_answered_yet_are_asked_about() {
+        let asked: HashSet<String> = ["vol~a".to_string()].into_iter().collect();
+        assert_eq!(trashed_unasked(&fates(), &asked), vec!["vol~b".to_string()]);
+        assert_eq!(trashed_unasked(&fates(), &HashSet::new()), vec!["vol~a".to_string(), "vol~b".to_string()]);
+    }
 }

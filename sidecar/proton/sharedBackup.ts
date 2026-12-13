@@ -104,6 +104,11 @@ export const SAVE_AFTER_MS = 3 * 60_000;
 export const ROUND_EVERY_MS = 30 * 60_000;
 /** After a failed round, the next one comes this soon rather than at the half hour. */
 export const RETRY_AFTER_MS = 2 * 60_000;
+
+/** When the next round comes after [failures] failed rounds in a row: doubling from [RETRY_AFTER_MS], at most the half hour. */
+export function nextRoundAfterMs(failures: number): number {
+  return failures <= 0 ? ROUND_EVERY_MS : Math.min(RETRY_AFTER_MS * 2 ** (failures - 1), ROUND_EVERY_MS);
+}
 /** While the app runs, Drive's folder listings are asked this often whether another device saved something. */
 export const LOOK_EVERY_MS = 2 * 60_000;
 /** A look asked for by the window coming back waits this long after the last look or round. */
@@ -143,6 +148,7 @@ export class SharedBackup {
   private hidden = false;
   /** Looks in a row that could not reach Drive: each waits twice as long as the one before. */
   private lookFailures = 0;
+  private roundFailures = 0;
   private status: BackupStatus = { on: false, running: false, lastAt: null, failed: false, saved: {} };
   /** Told what is not on Drive after each change and each round, and nothing once turned off. */
   private unsavedListener: ((kinds: BackupKind[]) => void) | null = null;
@@ -499,7 +505,8 @@ export class SharedBackup {
           }
         } catch (e) {
           failed = true;
-          process.stderr.write(`[backup] the ${part.kind} copy was not saved: ${(e as Error)?.name ?? "error"}\n`);
+          const code = (e as { code?: unknown })?.code;
+          process.stderr.write(`[backup] the ${part.kind} copy was not saved: ${(e as Error)?.name ?? "error"}${typeof code === "number" ? ` ${code}` : ""}\n`);
         }
       }
     } catch (e) {
@@ -508,6 +515,7 @@ export class SharedBackup {
       process.stderr.write(`[backup] the copies on Drive could not be read: ${(e as Error)?.name ?? "error"}\n`);
     }
     this.status.failed = failed;
+    this.roundFailures = failed ? Math.min(this.roundFailures + 1, 5) : 0;
     this.status.lastAt = this.timers.now();
     diag.log("backup", "round", { s: Math.round((this.status.lastAt - started) / 1000), parts_saved: written, unreadable, parts_held: held, failed });
     if (this.on) {
@@ -518,7 +526,7 @@ export class SharedBackup {
           this.every = null;
           void this.syncNow();
         },
-        failed ? RETRY_AFTER_MS : ROUND_EVERY_MS,
+        nextRoundAfterMs(this.roundFailures),
       );
       this.armLook();
     }

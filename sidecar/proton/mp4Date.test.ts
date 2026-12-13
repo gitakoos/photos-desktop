@@ -25,7 +25,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseMvhdCreationTime, readMp4CreationTime } from "./mp4Date.ts";
+import { parseMvhdCreationTime, parseMvhdDurationMs, readMp4CreationTime, readMp4DurationMs } from "./mp4Date.ts";
 
 const EPOCH_1904_TO_1970 = 2_082_844_800;
 
@@ -98,5 +98,54 @@ describe("readMp4CreationTime", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+const memory = (bytes: Buffer) => ({
+  read: async (buffer: Buffer, offset: number, length: number, position: number) => {
+    const part = bytes.subarray(position, position + length);
+    part.copy(buffer, offset);
+    return { bytesRead: part.length };
+  },
+});
+
+describe("how long an MP4 plays", () => {
+  it("reads a version 0 mvhd's units over its scale", () => {
+    const body = Buffer.alloc(100);
+    body.writeUInt32BE(600, 12);
+    body.writeUInt32BE(600 * 95, 16);
+
+    expect(parseMvhdDurationMs(body)).toBe(95_000);
+  });
+
+  it("reads a version 1 mvhd's 64-bit length", () => {
+    const body = Buffer.alloc(112);
+    body[0] = 1;
+    body.writeUInt32BE(1000, 20);
+    body.writeBigUInt64BE(2_400_500n, 24);
+
+    expect(parseMvhdDurationMs(body)).toBe(2_400_500);
+  });
+
+  it("says nothing for a zero scale or an unknown length", () => {
+    const body = Buffer.alloc(100);
+    body.writeUInt32BE(0xffffffff, 16);
+    body.writeUInt32BE(600, 12);
+
+    expect(parseMvhdDurationMs(body)).toBeNull();
+    expect(parseMvhdDurationMs(Buffer.alloc(100))).toBeNull();
+  });
+
+  it("finds the mvhd past the picture data", async () => {
+    const mvhd = Buffer.alloc(100);
+    mvhd.writeUInt32BE(1000, 12);
+    mvhd.writeUInt32BE(61_000, 16);
+    const file = Buffer.concat([box("ftyp", Buffer.alloc(16)), box("mdat", Buffer.alloc(5000)), box("moov", box("mvhd", mvhd))]);
+
+    expect(await readMp4DurationMs(memory(file))).toBe(61_000);
+  });
+
+  it("says nothing for a file with no moov", async () => {
+    expect(await readMp4DurationMs(memory(box("ftyp", Buffer.alloc(16))))).toBeNull();
   });
 });

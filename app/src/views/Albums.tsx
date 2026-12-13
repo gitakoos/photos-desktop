@@ -40,6 +40,7 @@ import { useFollowOpenPhoto } from "../lib/viewerFollow";
 import { downloadMessage, downloadPhotos, type SaveProgress } from "../lib/download";
 import { pinOffline, unpinOffline } from "../lib/offline";
 import { DownloadProgress } from "../components/DownloadProgress";
+import { useZipSave } from "../components/ZipSave";
 import { useThumbnails } from "../hooks/useThumbnails";
 import { filterAlbums } from "../lib/albumSearch";
 import {
@@ -81,6 +82,7 @@ import {
   CloudIcon,
   DeleteForeverIcon,
   DownloadIcon,
+  ZipIcon,
   DragHandleIcon,
   FolderOpenIcon,
   HeartIcon,
@@ -380,6 +382,7 @@ export function Albums({
   const settle = (acting: Acting) => {
     if (acting === "selection") sel.clear();
   };
+  const zip = useZipSave(setToast);
   // Whether one of the selection's actions is still working, so the bar can stand
   // down instead of taking a second click on work already in flight. The ref is what
   // actually bars it: the right-click menu offers the same actions and does not wait
@@ -899,6 +902,20 @@ export function Albums({
     }
   }
 
+  /** Every photo of the selected albums, each once and the hidden ones left out, into one ZIP. */
+  async function zipAlbums() {
+    const run = await runInTurn(
+      selectedAlbums.map((a) => a.uid),
+      (uid) => rpc<AlbumPhoto[]>("getAlbumPhotos", { uid }).then((rows) => rows.map((r) => r.uid)),
+    );
+    if (run.ok.length === 0) {
+      setToast(String(run.failed[0]?.error ?? ""));
+      return;
+    }
+    const lists = run.ok.map((r) => (hidden ? r.value.filter((u) => !hidden.isPhoto(u)) : r.value));
+    zip.start(photosToDownload(lists, new Set()), listSel.clear);
+  }
+
   /** Keeps the selected albums available offline in the app, or stops keeping them. */
   async function offlineAlbums(on: boolean) {
     const uids = selectedAlbums.filter((a) => syncedAlbums.has(a.uid) !== on).map((a) => a.uid);
@@ -1311,6 +1328,12 @@ export function Albums({
           onSelect: () => void runSelection(() => (photoOffline ? offlineRemoveSelected(acting) : offlineAddSelected(acting))),
         },
         download: { key: "download", label: t("selection.download"), icon: <DownloadIcon />, onSelect: () => void runSelection(() => downloadSelected(acting)) },
+        downloadZip: {
+          key: "downloadZip",
+          label: t("selection.downloadZip"),
+          icon: <ZipIcon />,
+          onSelect: () => zip.start(uidsOf(acting), () => settle(acting)),
+        },
         reveal: photoTarget.uids.length === 1 &&
           localUids.has(photoMenu.target) && {
             key: "reveal",
@@ -1412,6 +1435,7 @@ export function Albums({
             sel.selected.size === 1 ? () => void runSelection(setCoverFromSelection) : undefined
           }
           onDownload={() => void runSelection(downloadSelected)}
+          onDownloadZip={offeredFor(openHidden, "downloadZip") ? () => zip.start([...sel.selected], sel.clear) : undefined}
           onFreeUp={isWindows ? () => void runSelection(freeUpSelected) : undefined}
           onOfflineAdd={
             allSelectedOffline ? undefined : () => void runSelection(offlineAddSelected)
@@ -1511,6 +1535,7 @@ export function Albums({
           />
         )}
 
+        {zip.ui}
         {(busy || toast) && (
           <div className="g-toast">
             {busy ? (
@@ -1637,6 +1662,7 @@ export function Albums({
         busy={selectionBusy || albumRun !== null}
         onCancel={listSel.clear}
         onDownload={albumOffer.download ? () => void runSelection(downloadAlbums) : undefined}
+        onDownloadZip={albumOffer.download ? () => void runSelection(zipAlbums) : undefined}
         onOfflineAdd={albumOffer.offlineAdd ? () => void runSelection(() => offlineAlbums(true)) : undefined}
         onOfflineRemove={albumOffer.offlineRemove ? () => void runSelection(() => offlineAlbums(false)) : undefined}
         onHide={albumOffer.hide && hidden?.set ? () => askBulk("hide") : undefined}
@@ -1652,6 +1678,12 @@ export function Albums({
               label: t("selection.download"),
               icon: <DownloadIcon />,
               onSelect: () => void runSelection(downloadAlbums),
+            },
+            albumOffer.download && {
+              key: "downloadZip",
+              label: t("selection.downloadZip"),
+              icon: <ZipIcon />,
+              onSelect: () => void runSelection(zipAlbums),
             },
             albumOffer.offlineAdd && {
               key: "offlineAdd",
@@ -1731,6 +1763,7 @@ export function Albums({
           onCancel={() => setStranded(null)}
         />
       )}
+      {zip.ui}
       {(busy || albumRun || toast) && (
         <div className="g-toast">
           {albumRun ? (

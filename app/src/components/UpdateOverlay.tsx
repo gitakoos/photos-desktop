@@ -28,7 +28,7 @@ import { useT } from "../lib/i18n";
 import { isWindows } from "../lib/platform";
 import { isNewer } from "../lib/version";
 import { autoUpdateOn } from "../lib/updatePrefs";
-import logo from "../assets/applogo.png";
+import { useAppLogo } from "../lib/seasonalLogo";
 import "../styles/UpdateOverlay.css";
 
 /** Asks the overlay to start an update now, from Settings' "Check for updates". */
@@ -53,6 +53,7 @@ function megabytes(bytes: number): string {
  */
 export function UpdateOverlay() {
   const t = useT();
+  const logo = useAppLogo();
   const [step, setStep] = useState<Step>("none");
   const [version, setVersion] = useState("");
   const [job, setJob] = useState<Job | null>(null);
@@ -179,7 +180,7 @@ export function UpdateOverlay() {
   return (
     <div className="uo-backdrop">
       <div className="uo-card" role="dialog" aria-live="polite" aria-label={t("update.title", { version })}>
-        <img className="uo-logo" src={logo} alt="" draggable={false} />
+        <img className={`uo-logo ${logo.className}`} src={logo.src} alt="" draggable={false} />
         <h2 className="uo-title">{t("update.title", { version })}</h2>
 
         {step === "downloading" && (

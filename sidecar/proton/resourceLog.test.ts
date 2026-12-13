@@ -25,24 +25,30 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ResourceLog, resourceLine, type ResourceReading } from "./resourceLog.ts";
 
 const MB = 1_048_576;
-const at = (atMs: number, cpuMicros: number, rssMb = 100, heapMb = 40): ResourceReading => ({
+const at = (atMs: number, cpuMicros: number, rssMb = 100, heapMb = 40, externalMb = 20, loopMaxMs = 12.4): ResourceReading => ({
   atMs,
   cpuMicros,
   rssBytes: rssMb * MB,
   heapBytes: heapMb * MB,
+  externalBytes: externalMb * MB,
+  loopMaxMs,
 });
 
 describe("a sidecar resource line", () => {
   it("gives CPU as a share of one core over the stretch, and memory in MB", () => {
-    expect(resourceLine(at(0, 0), at(5_000, 1_250_000, 180, 62))).toBe("[res] sidecar cpu=25.0 rss_mb=180 heap_mb=62");
+    expect(resourceLine(at(0, 0), at(5_000, 1_250_000, 180, 62))).toBe("[res] sidecar cpu=25.0 rss_mb=180 heap_mb=62 external_mb=20 loop_max_ms=12");
   });
 
   it("can pass one core when several threads work", () => {
-    expect(resourceLine(at(0, 0), at(1_000, 1_500_000))).toBe("[res] sidecar cpu=150.0 rss_mb=100 heap_mb=40");
+    expect(resourceLine(at(0, 0), at(1_000, 1_500_000))).toBe("[res] sidecar cpu=150.0 rss_mb=100 heap_mb=40 external_mb=20 loop_max_ms=12");
+  });
+
+  it("names the external buffers and the longest hold of the event loop", () => {
+    expect(resourceLine(at(0, 0), at(5_000, 0, 477, 32, 290, 940.6))).toBe("[res] sidecar cpu=0.0 rss_mb=477 heap_mb=32 external_mb=290 loop_max_ms=941");
   });
 
   it("never shows a negative or undefined share", () => {
-    expect(resourceLine(at(0, 0), at(0, 10))).toBe("[res] sidecar cpu=0.0 rss_mb=100 heap_mb=40");
+    expect(resourceLine(at(0, 0), at(0, 10))).toBe("[res] sidecar cpu=0.0 rss_mb=100 heap_mb=40 external_mb=20 loop_max_ms=12");
   });
 });
 
@@ -71,6 +77,6 @@ describe("the resource log", () => {
     log.tick();
     log.set(false);
     log.tick();
-    expect(lines).toEqual(["[res] sidecar cpu=10.0 rss_mb=100 heap_mb=40", "[res] sidecar cpu=0.0 rss_mb=100 heap_mb=40"]);
+    expect(lines).toEqual(["[res] sidecar cpu=10.0 rss_mb=100 heap_mb=40 external_mb=20 loop_max_ms=12", "[res] sidecar cpu=0.0 rss_mb=100 heap_mb=40 external_mb=20 loop_max_ms=12"]);
   });
 });

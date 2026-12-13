@@ -220,7 +220,6 @@ export function MotionClip({
           }}
         />
       )}
-      {phase === "idle" && <span className="lbx-motion-hint">{t("motion.hint")}</span>}
       {phase === "failed" && <span className="lbx-motion-hint err">{t("motion.failed")}</span>}
       <button className={`lbx-motion-pill${phase === "playing" ? " playing" : ""}`} onClick={toggle}>
         <span className="lbx-motion-ring">

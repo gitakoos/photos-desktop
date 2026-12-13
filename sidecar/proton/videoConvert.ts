@@ -33,6 +33,9 @@ import { isAbsolute } from "node:path";
 import type { OpenedSeekable, VerifiedSeekable } from "./downloadSlots.ts";
 import { probeBeside } from "./scanFrames.ts";
 import type { VideoSource } from "./videoStream.ts";
+import { laneRead } from "./blockLanes.ts";
+import { matroskaFeed, matroskaLengthS } from "./matroskaTracks.ts";
+import { readMp4DurationMs, type BoxSource } from "./mp4Date.ts";
 
 /** How the picture reaches the player: copied as it is (an HEVC one tagged so the player knows it), or encoded as H.264. */
 export type ConvertVideo = "copy" | "hvc1" | "x264";
@@ -42,9 +45,9 @@ export type ConvertPlan = { video: ConvertVideo; audio: ConvertAudio };
 
 /**
  * What ffprobe read off a video: its codecs, null for a stream it does not have, its container as
- * ffprobe names it, and the time its first packet carries.
+ * ffprobe names it, the time its first packet carries, and how long its header says it plays.
  */
-export type ProbedVideo = { video: string | null; audio: string | null; format?: string | null; startS?: number | null };
+export type ProbedVideo = { video: string | null; audio: string | null; format?: string | null; startS?: number | null; audios?: string[]; durationS?: number | null };
 
 /** How much of the start of a video ffprobe reads, enough for every container's header ahead of its pictures. */
 export const PROBE_HEAD_BYTES = 8 * 1024 * 1024;
@@ -59,12 +62,34 @@ const MAX_START_S = 48 * 3600;
  * What a converted video's address asks for: where to start, whether the webview plays HEVC, and
  * whether to encode the picture whatever it is. Null for an address this server does not answer.
  */
-export type ConvertAsk = { startS: number; hevcPlays: boolean; encode: boolean };
+export type ConvertAsk = {
+  startS: number;
+  hevcPlays: boolean;
+  encode: boolean;
+  /** The sound track to play. */
+  audio: number;
+  /** The picture subtitle to draw onto the picture. */
+  burn: number | null;
+};
+
+/** The highest track number of one kind an address may name. */
+const MAX_TRACK = 63;
+
+/** A track number from an address: null when it names none, undefined when it is no number. */
+function trackFrom(value: string | null): number | null | undefined {
+  if (value === null) return null;
+  if (!/^\d{1,2}$/.test(value)) return undefined;
+  const n = Number(value);
+  return n <= MAX_TRACK ? n : undefined;
+}
 
 export function askFromQuery(query: URLSearchParams): ConvertAsk | null {
   const ss = Number(query.get("ss") ?? 0);
   if (!Number.isFinite(ss) || ss < 0 || ss > MAX_START_S) return null;
-  return { startS: ss, hevcPlays: query.get("hevc") === "1", encode: query.get("enc") === "1" };
+  const audio = trackFrom(query.get("a"));
+  const burn = trackFrom(query.get("sub"));
+  if (audio === undefined || burn === undefined) return null;
+  return { startS: ss, hevcPlays: query.get("hevc") === "1", encode: query.get("enc") === "1", audio: audio ?? 0, burn };
 }
 
 /**
@@ -72,26 +97,29 @@ export function askFromQuery(query: URLSearchParams): ConvertAsk | null {
  * where the webview says so), its sound copied when it is AAC or MP3; the rest encoded. A video
  * ffprobe could not read is encoded whole, which is what ffmpeg has the best chance with.
  */
-export function choosePlan(probed: ProbedVideo | null, hevcPlays: boolean, encode: boolean): ConvertPlan {
+export function choosePlan(probed: ProbedVideo | null, hevcPlays: boolean, encode: boolean, audioTrack = 0, burn = false): ConvertPlan {
   if (!probed) return { video: "x264", audio: "aac" };
-  const video: ConvertVideo = encode
+  const sound = audioTrack === 0 ? probed.audio : (probed.audios?.[audioTrack] ?? null);
+  const video: ConvertVideo = encode || burn
     ? "x264"
     : probed.video === "h264"
       ? "copy"
       : probed.video === "hevc" && hevcPlays
         ? "hvc1"
         : "x264";
-  const audio: ConvertAudio = !probed.audio
+  const audio: ConvertAudio = !sound
     ? "none"
     : encode
       ? "aac"
-      : probed.audio === "aac"
+      : sound === "aac"
         ? "copy-aac"
-        : probed.audio === "mp3"
+        : sound === "mp3"
           ? "copy-mp3"
           : "aac";
   return { video, audio };
 }
+
+const FIT_1920 = "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
 
 /** ffprobe's arguments for the streams and container of the video on its input pipe, as JSON. */
 export function probeArgs(): string[] {
@@ -105,7 +133,8 @@ export function startTimeArgs(): string[] {
 
 type ProbeJson = {
   streams?: { codec_type?: string; codec_name?: string; disposition?: { attached_pic?: number } }[];
-  format?: { format_name?: string; start_time?: string };
+  format?: { format_name?: string; start_time?: string; duration?: string };
+  packets?: { pts_time?: string; duration_time?: string }[];
 };
 
 function parsed(json: string): ProbeJson | null {
@@ -129,8 +158,29 @@ export function probedFrom(json: string): ProbedVideo | null {
   const streams = Array.isArray(read.streams) ? read.streams : [];
   // A cover picture inside the file is a video stream to ffprobe and nothing to play.
   const video = streams.find((s) => s.codec_type === "video" && !s.disposition?.attached_pic);
-  const audio = streams.find((s) => s.codec_type === "audio");
-  return { video: video?.codec_name ?? null, audio: audio?.codec_name ?? null, format: read.format?.format_name ?? null, startS: startOf(read) };
+  const audios = streams.filter((s) => s.codec_type === "audio").map((s) => s.codec_name ?? "");
+  const duration = Number(read.format?.duration);
+  const durationS = Number.isFinite(duration) && duration > 0 ? duration : null;
+  return { video: video?.codec_name ?? null, audio: audios[0] || null, format: read.format?.format_name ?? null, startS: startOf(read), audios, durationS };
+}
+
+/** ffprobe's arguments for the time and length of every packet on its input pipe, as JSON. */
+export function packetTimesArgs(): string[] {
+  return ["-v", "error", "-print_format", "json", "-show_entries", "packet=pts_time,duration_time", "pipe:0"];
+}
+
+/** Where the last packet in ffprobe's JSON ends, null when it lists none with a time. */
+export function lastTimeFrom(json: string): number | null {
+  const read = parsed(json);
+  let last: number | null = null;
+  for (const p of Array.isArray(read?.packets) ? read.packets : []) {
+    const at = Number(p.pts_time);
+    if (p.pts_time === undefined || !Number.isFinite(at)) continue;
+    const length = Number(p.duration_time);
+    const end = at + (Number.isFinite(length) && length > 0 ? length : 0);
+    if (last === null || end > last) last = end;
+  }
+  return last;
 }
 
 /** The time of the first packet in ffprobe's JSON, null when it says none. */
@@ -144,11 +194,15 @@ export function startTimeFrom(json: string): number | null {
  * in. The start is cut on the output side, the only side a pipe can be cut on: a copied picture
  * starts at the first key frame from there.
  */
-export function convertArgs(plan: ConvertPlan, startS: number): string[] {
+export function convertArgs(plan: ConvertPlan, startS: number, audioTrack = 0, burn: number | null = null): string[] {
+  const picture =
+    burn === null
+      ? ["-map", "0:v:0"]
+      : ["-filter_complex", `[0:v:0][0:s:${burn}]overlay=eof_action=pass,${FIT_1920}[v]`, "-map", "[v]"];
   // Encoded no larger than 1920 on a side, so a 4K clip keeps up with the player.
   const video =
     plan.video === "x264"
-      ? ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-vf", "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"]
+      ? ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", ...(burn === null ? ["-vf", FIT_1920] : [])]
       : plan.video === "hvc1"
         ? ["-c:v", "copy", "-tag:v", "hvc1"]
         : ["-c:v", "copy"];
@@ -169,9 +223,8 @@ export function convertArgs(plan: ConvertPlan, startS: number): string[] {
     "-i",
     "pipe:0",
     ...(startS > 0 ? ["-ss", startS.toFixed(3)] : []),
-    "-map",
-    "0:v:0",
-    ...(plan.audio === "none" ? [] : ["-map", "0:a:0?"]),
+    ...picture,
+    ...(plan.audio === "none" ? [] : ["-map", `0:a:${audioTrack}?`]),
     "-sn",
     "-dn",
     ...video,
@@ -304,8 +357,9 @@ const KEPT_PIECES = 16;
  * (a block did not match the file's signed list) nothing more is given, kept pieces included, and
  * the source says so. `close` gives its download slot back.
  */
-export function rangedSource(opened: OpenedSeekable & Partial<Pick<VerifiedSeekable, "refused">>, mime: string, durationS?: number): VideoSource {
+export function rangedSource(opened: OpenedSeekable & Partial<Pick<VerifiedSeekable, "refused" | "blockSizes" | "another">>, mime: string, durationS?: number): VideoSource {
   const kept = new Map<number, Buffer>();
+  const lanes = laneRead(opened);
   const refused = () => opened.refused?.() ?? false;
   const unlessRefused = () => {
     if (!refused()) return;
@@ -316,6 +370,11 @@ export function rangedSource(opened: OpenedSeekable & Partial<Pick<VerifiedSeeka
   const fetch = async (index: number): Promise<Buffer> => {
     const at = index * RANGE_PIECE;
     const want = Math.min(RANGE_PIECE, opened.size - at);
+    if (lanes) {
+      const bytes = await lanes(at, want);
+      if (bytes.length < want) throw new Error("the video ended before the size Drive gives it");
+      return Buffer.from(bytes);
+    }
     await opened.stream.seek(at);
     const parts: Uint8Array[] = [];
     let got = 0;
@@ -337,9 +396,9 @@ export function rangedSource(opened: OpenedSeekable & Partial<Pick<VerifiedSeeka
       kept.set(index, have);
       return have;
     }
-    // One seek and read at a time: the stream has one position.
-    const run = line.then(() => fetch(index));
-    line = run.catch(() => {});
+    // One seek and read at a time on a single stream: it has one position.
+    const run = lanes ? fetch(index) : line.then(() => fetch(index));
+    if (!lanes) line = run.catch(() => {});
     const bytes = await run;
     kept.set(index, bytes);
     if (kept.size > KEPT_PIECES) kept.delete(kept.keys().next().value!);
@@ -364,6 +423,7 @@ export function rangedSource(opened: OpenedSeekable & Partial<Pick<VerifiedSeeka
     },
     close: () => opened.close(),
     refused,
+    heldBytes: Math.min(opened.size, KEPT_PIECES * RANGE_PIECE),
   };
 }
 
@@ -381,8 +441,8 @@ export const SEEK_PROBE_BYTES = 2 * 1024 * 1024;
 const MAX_SEEK_GAP_S = 30;
 const SEEK_TRIES = 3;
 
-/** Where a feed starts, and how much of it ffmpeg then cuts off the front. */
-export type FeedStart = { from: number; cutS: number };
+/** Where a feed starts, how much of it ffmpeg then cuts off the front, and for a Matroska file how much of its head goes first. */
+export type FeedStart = { from: number; cutS: number; head?: number };
 
 /** The bytes one packet takes, which an offset is rounded down to: 188 for TS, 192 for M2TS, 1 for anything else. */
 export function packetBytes(head: Uint8Array): number {
@@ -417,6 +477,11 @@ export async function feedStart(
   run: Spawn = spawnHidden,
 ): Promise<FeedStart> {
   const fromStart = { from: 0, cutS: startS };
+  // Matroska goes from the cluster its Cues name, after its head.
+  if (startS > 0 && /matroska|webm/.test(probed?.format ?? "")) {
+    const cued = await matroskaFeed((start, end) => bytesOf(source, start, end, gone), source.size, startS).catch(() => null);
+    return cued ? { from: cued.from, cutS: startS - cued.atS, head: cued.headEnd } : fromStart;
+  }
   const durationS = source.durationS ?? 0;
   const firstS = probed?.startS ?? null;
   if (startS <= 0 || durationS <= 0 || firstS === null || !BYTE_SEEKABLE.has(probed?.format ?? "")) return fromStart;
@@ -438,6 +503,59 @@ export async function feedStart(
   return fromStart;
 }
 
+/** True for a container a feed is started inside of, by its packets' times. */
+export function seeksByBytes(probed: ProbedVideo | null): boolean {
+  return BYTE_SEEKABLE.has(probed?.format ?? "");
+}
+
+/** `source` read as a file by its offsets, as the MP4 box reader asks. */
+function boxSourceOf(source: VideoSource, gone: AbortSignal): BoxSource {
+  return {
+    read: async (buffer, offset, length, position) => {
+      if (position >= source.size || length <= 0) return { bytesRead: 0 };
+      const bytes = await bytesOf(source, position, Math.min(source.size, position + length) - 1, gone);
+      bytes.copy(buffer, offset);
+      return { bytesRead: bytes.length };
+    },
+  };
+}
+
+const usableLength = (s: number | null | undefined): s is number => typeof s === "number" && Number.isFinite(s) && s > 0 && s <= MAX_START_S;
+
+/** How long a transport or program stream plays: where the packets at its end stop, from the time its first one carries. */
+async function streamLengthS(ffprobe: string, source: VideoSource, firstS: number, gone: AbortSignal, run: Spawn): Promise<number | null> {
+  const from = Math.max(0, source.size - SEEK_PROBE_BYTES);
+  const json = await runProbe(ffprobe, packetTimesArgs(), source.read(from, source.size - 1, gone), gone, run);
+  const lastS = json === null ? null : lastTimeFrom(json);
+  return lastS === null ? null : lastS - firstS;
+}
+
+/** How long `source` plays by its own container, for a video Drive keeps no length of; `probed` is the head's probe if already made. */
+export async function containerLengthS(
+  ffprobe: string,
+  source: VideoSource,
+  gone: AbortSignal,
+  probed?: ProbedVideo | null,
+  run: Spawn = spawnHidden,
+): Promise<number | null> {
+  if (source.size <= 0) return null;
+  const mkv = await matroskaLengthS((start, end) => bytesOf(source, start, end, gone), source.size).catch(() => null);
+  if (usableLength(mkv)) return mkv;
+  const mp4Ms = await readMp4DurationMs(boxSourceOf(source, gone));
+  if (mp4Ms !== null && usableLength(mp4Ms / 1000)) return mp4Ms / 1000;
+  if (gone.aborted) return null;
+  const head = probed === undefined ? await probeSource(ffprobe, source, gone, run) : probed;
+  if (!head) return null;
+  const length = seeksByBytes(head) ? (head.startS == null ? null : await streamLengthS(ffprobe, source, head.startS, gone, run)) : head.durationS;
+  return usableLength(length) ? length : null;
+}
+
+/** The bytes of `source` from `from` to its end, after its first `head` bytes when it has a head to go first. */
+async function* fedFrom(source: VideoSource, head: number, from: number, gone: AbortSignal): AsyncIterable<Uint8Array> {
+  if (head > 0) yield* source.read(0, head - 1, gone);
+  yield* source.read(from, source.size - 1, gone);
+}
+
 // ---- Running the tools ----
 
 /** The app's ffmpeg and ffprobe, as the host names them in `PFP_FFMPEG`; null when they are not there. */
@@ -449,14 +567,14 @@ export function appTools(named = process.env.PFP_FFMPEG): { ffmpeg: string; ffpr
 
 export type Spawn = (command: string, args: string[]) => ChildProcess;
 
-const spawnHidden: Spawn = (command, args) => spawn(command, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+export const spawnHidden: Spawn = (command, args) => spawn(command, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
 
 /**
  * Writes `bytes` into the child's input until they end, `gone` fires or the child stops reading,
  * then closes it. A child that exits early breaks the pipe, which is no error here.
  */
 /** Writes `bytes` to the child's input and ends it; false when the source broke off, which the caller stops the child for. */
-async function feed(child: ChildProcess, bytes: AsyncIterable<Uint8Array>, gone: AbortSignal): Promise<boolean> {
+export async function feed(child: ChildProcess, bytes: AsyncIterable<Uint8Array>, gone: AbortSignal): Promise<boolean> {
   const stdin = child.stdin;
   if (!stdin) return true;
   stdin.on("error", () => {});
@@ -496,6 +614,14 @@ async function* headOf(bytes: AsyncIterable<Uint8Array>, limit: number): AsyncGe
 export async function probeSource(ffprobe: string, source: VideoSource, gone: AbortSignal, run: Spawn = spawnHidden): Promise<ProbedVideo | null> {
   const json = await runProbe(ffprobe, probeArgs(), headOf(pipeOrder(source, gone), PROBE_HEAD_BYTES), gone, run);
   return json === null ? null : probedFrom(json);
+}
+
+/** The sound and subtitle streams ffprobe lists in the start of `source`, as it writes them; null when it could not say. */
+export async function probeTrackStreams(ffprobe: string, source: VideoSource, gone: AbortSignal, run: Spawn = spawnHidden): Promise<unknown[] | null> {
+  const json = await runProbe(ffprobe, probeArgs(), headOf(pipeOrder(source, gone), PROBE_HEAD_BYTES), gone, run);
+  const read = json === null ? null : parsed(json);
+  if (!read) return null;
+  return (Array.isArray(read.streams) ? read.streams : []).filter((s) => s.codec_type === "audio" || s.codec_type === "subtitle");
 }
 
 /** What ffprobe at `ffprobe`, run with `args`, writes for `bytes` fed to it; null when it fails. */
@@ -544,12 +670,15 @@ export function serveConverted(
   gone: AbortSignal,
   run: Spawn = spawnHidden,
   from = 0,
+  audioTrack = 0,
+  burn: number | null = null,
+  head = 0,
 ): Promise<void> {
   return new Promise((resolve) => {
     if (gone.aborted) return resolve();
     let child: ChildProcess;
     try {
-      child = run(ffmpeg, convertArgs(plan, startS));
+      child = run(ffmpeg, convertArgs(plan, startS, audioTrack, burn));
     } catch {
       res.writeHead(500, { "Cache-Control": "no-store" });
       res.end();
@@ -586,7 +715,7 @@ export function serveConverted(
     let broke = false;
     child.on("error", () => finish(null));
     child.on("close", (code) => finish(broke ? null : code));
-    void feed(child, from > 0 ? source.read(from, source.size - 1, gone) : pipeOrder(source, gone), gone).then((fed) => {
+    void feed(child, from > 0 ? fedFrom(source, head, from, gone) : pipeOrder(source, gone), gone).then((fed) => {
       if (fed) return;
       broke = true;
       stop();

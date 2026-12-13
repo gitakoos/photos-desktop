@@ -78,7 +78,7 @@ mod test_path;
 #[allow(dead_code)]
 mod file_types;
 
-const VERSION: &str = "1.5.0";
+const VERSION: &str = "1.6.0";
 const PUBLISHER: &str = "Akoos";
 const DATA_DIR_NAME: &str = "eu.akoos.photos.desktop"; // where the app keeps its vault/caches
 

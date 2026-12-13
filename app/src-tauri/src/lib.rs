@@ -52,6 +52,7 @@ mod local_folder;
 mod photo_edit;
 mod raw_still;
 mod video_play;
+mod video_tracks;
 mod resource_log;
 mod secure_store;
 #[cfg(windows)]
@@ -158,6 +159,8 @@ fn classified(method: &str) -> Option<Priority> {
         // The user is waiting on the answer.
         "getPreview" | "getVideo" | "getMotionClip" | "localMotionClip" | "getNodeDetails" | "cachedNames" | "hydrateFile"
         | "startHydrate" | "videoNotStreamable"
+        // A video's sound and subtitle tracks and its length for its player, and the subtitles it reads while it plays.
+        | "videoTracks" | "videoLength" | "videoSubtitleStart" | "videoSubtitleRead" | "videoSubtitleStop"
         // Session lifecycle: must never sit behind a warm.
         | "__init" | "ping" | "lock" | "unlock" | "signOut" | "unlockDevice"
         | "localLockState" | "localLockCheck" | "localLockSet" | "localLockClear"
@@ -193,6 +196,12 @@ fn classified(method: &str) -> Option<Priority> {
         "myFilesVersions" | "myFilesVersionContent" | "myFilesRestoreVersion" | "myFilesCopyVersion" | "myFilesDownloadVersion" => {
             Priority::UserAction
         }
+
+        // A file of a zip in My files unpacked for the viewer, that read let go of, and one or every file saved out; polled.
+        "myFilesZipEntry" | "myFilesZipCancel" | "myFilesZipSave" => Priority::UserAction,
+
+        // A photo, video or sound of a zip let in to play from the thumbnail server, and let go of.
+        "myFilesZipMedia" | "myFilesZipMediaDone" => Priority::UserAction,
 
         // What Drive proves about one item for the details panels, and those facts saved as JSON
         // into a folder the user picked.
@@ -239,6 +248,12 @@ fn classified(method: &str) -> Option<Priority> {
         | "hydrateFileBg" | "mountFates" | "keepReady" | "mountHidden"
         // The digests the folder checks downloaded copies against, a batch at a time.
         | "mountDigests"
+        // Which photos took the place of trashed ones the folder kept copies of.
+        | "mountReplacements"
+        // What a file saved over a photo, staged by a replacement that did not finish, does next.
+        | "stagedReplaceNext"
+        // The photo an earlier drive drop went up as, for a save over it that waited on it.
+        | "stagedDropPhoto"
         // The trash read ahead for a view not yet open. It lists and decrypts every
         // trashed photo, which on a large trash takes seconds and on the foreground lane
         // held up every call the window made behind it. Opening Trash reads it as
@@ -280,7 +295,7 @@ fn classified(method: &str) -> Option<Priority> {
         }
 
         // The window's status polls: tiny answers.
-        "uploadStatus" | "dropReplaced" | "dateEditStatus" | "cloudCompressStatus" | "offlineStatus" | "offlineAlbums" | "saveStatus" | "hydrateProgress" | "updateStatus"
+        "uploadStatus" | "dropReplaced" | "dropUploadState" | "withdrawDrop" | "replaceFromFileStatus" | "dateEditStatus" | "cloudCompressStatus" | "offlineStatus" | "offlineAlbums" | "saveStatus" | "saveZipStatus" | "hydrateProgress" | "updateStatus"
         | "faceScanStatus" | "faceSweepStatus" | "labelsVersion" | "sharedBackupStatus" | "settingsSyncPull"
         | "duplicatesStatus" | "ocrModelStatus" | "ocrResult" | "hiddenState" | "faceWipeSeen" | "albumOrderGet"
         // The window, come back, asking the shared backup to look at Drive: it answers at once.
@@ -314,8 +329,8 @@ fn classified(method: &str) -> Option<Priority> {
         | "acceptInvitation" | "declineInvitation" | "invitePeople" | "removePerson"
         | "setPersonRole" | "resendInvitation" | "setEditorsCanShare"
         | "setPublicLink" | "removePublicLink" | "stopSharing" | "pinOffline" | "unpinOffline" | "offlineAlbumSet"
-        | "unpinAllOffline" | "startSaveOriginals" | "cancelHydrate" | "saveCloudEdit"
-        | "startUpload" | "startDropUpload" | "cancelUpload" | "clearUploads" | "startImport"
+        | "unpinAllOffline" | "startSaveOriginals" | "startSaveZip" | "cancelSaveZip" | "cancelHydrate" | "saveCloudEdit"
+        | "startUpload" | "startDropUpload" | "replaceFromFile" | "cancelUpload" | "clearUploads" | "startImport"
         | "dateEditInfo" | "metaInfo" | "startDateEdit" | "stopDateEdit" | "startCloudCompress" | "stopCloudCompress"
         | "gifBegin" | "gifFrame" | "gifCancel" | "gifFinish"
         | "videoEditSource" | "videoEditStage" | "videoEditCancel" | "saveEditedMedia"
@@ -1070,7 +1085,7 @@ fn packaged_command(app: &AppHandle) -> Result<Command, String> {
     // The process that holds the unlocked session reads none of these from whatever
     // environment the app was started in: each would let something else run code in
     // it (`NODE_OPTIONS=--require`, a module path) or turn its TLS checks off. A
-    // corporate CA added through NODE_EXTRA_CA_CERTS still applies, as it only adds trust.
+    // corporate CA added through NODE_EXTRA_CA_CERTS still applies, except to Proton's pinned hosts.
     for var in [
         "NODE_OPTIONS",
         "NODE_PATH",
@@ -1848,6 +1863,13 @@ fn host_only(method: &str) -> bool {
                 | "listExtrasForMount"
                 | "startDropUpload"
                 | "dropReplaced"
+                | "dropUploadState"
+                | "withdrawDrop"
+                | "replaceFromFile"
+                | "replaceFromFileStatus"
+                | "mountReplacements"
+                | "stagedReplaceNext"
+                | "stagedDropPhoto"
         )
 }
 
@@ -1880,6 +1902,11 @@ fn on_sidecar_notice(app: &AppHandle, notice: &str, value: &serde_json::Value) {
     if notice == "photoReplaced" {
         let uid = |key: &str| value.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
         crate::cloud_mount::photo_replaced(app, uid("oldUid"), uid("newUid"));
+    }
+    #[cfg(target_os = "linux")]
+    if notice == "photoReplaced" {
+        let uid = |key: &str| value.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
+        crate::files_drive::photo_replaced(uid("oldUid"), uid("newUid"));
     }
 }
 
@@ -2169,6 +2196,51 @@ async fn pick_diag_file(window: tauri::WebviewWindow, default_name: String, filt
     Some(path)
 }
 
+/// The ZIP files the user picked to save photos into, this session; `startSaveZip` writes only to one of them.
+static ZIP_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The save dialog for photos saved as one ZIP file, named [default_name], `.zip` added when left off.
+#[tauri::command]
+async fn pick_zip_file(window: tauri::WebviewWindow, default_name: String, filter_name: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_file_name(&default_name)
+            .add_filter(&filter_name, &["zip"])
+            .blocking_save_file()
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let picked = picked.into_path().ok()?.to_string_lossy().into_owned();
+    let path = zip_save_path(&picked, |p| std::path::Path::new(p).exists());
+    ZIP_FILES.lock().unwrap().push(path.clone());
+    Some(path)
+}
+
+/// The picked name with `.zip` added; a name the dialog never asked about gets a free " (n)" form instead of an existing file.
+fn zip_save_path(picked: &str, exists: impl Fn(&str) -> bool) -> String {
+    if picked.to_lowercase().ends_with(".zip") {
+        return picked.to_string();
+    }
+    let first = format!("{picked}.zip");
+    if !exists(&first) {
+        return first;
+    }
+    (1..)
+        .map(|n| format!("{picked} ({n}).zip"))
+        .find(|p| !exists(p))
+        .unwrap_or(first)
+}
+
+fn zip_file_was_picked(params: &serde_json::Value) -> bool {
+    let path = params.get("destFile").and_then(|v| v.as_str()).unwrap_or_default();
+    !path.is_empty() && ZIP_FILES.lock().unwrap().iter().any(|p| p == path)
+}
+
 /// The details files the user picked to save to, this session; the details saves write only to one of them.
 static DETAILS_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -2223,9 +2295,15 @@ fn diag_file_was_picked(params: &serde_json::Value) -> bool {
     !path.is_empty() && DIAG_FILES.lock().unwrap().iter().any(|p| p == path)
 }
 
-/// A call that writes files into a folder the window names, naming one the host did not see picked.
+/// A call that writes files into a folder or a ZIP file the window names, naming one the host did not see picked.
 fn saves_into_unpicked_folder(method: &str, params: &serde_json::Value) -> bool {
-    matches!(method, "startSaveOriginals" | "myFilesDownload" | "myFilesDownloadVersion" | "myFilesOfflineExport") && !save_folder_was_picked(params)
+    match method {
+        "startSaveZip" => !zip_file_was_picked(params),
+        "startSaveOriginals" | "myFilesDownload" | "myFilesDownloadVersion" | "myFilesOfflineExport" | "myFilesZipSave" => {
+            !save_folder_was_picked(params)
+        }
+        _ => false,
+    }
 }
 
 fn save_folder_was_picked(params: &serde_json::Value) -> bool {
@@ -2953,6 +3031,7 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<()> {
         .inner_size(1100.0, 720.0)
         .min_inner_size(720.0, 500.0)
         .resizable(true)
+        .general_autofill_enabled(false)
         .visible(false);
     #[cfg(not(target_os = "macos"))]
     let builder = framed(builder.decorations(false));
@@ -2999,6 +3078,7 @@ pub(crate) fn show_viewer_window(app: &AppHandle) {
             .min_inner_size(480.0, 360.0)
             .decorations(false)
             .resizable(true)
+            .general_autofill_enabled(false)
             .visible(false)
             .center(),
     )
@@ -3922,13 +4002,28 @@ mod capability_tests {
         assert!(saves_into_unpicked_folder("startSaveOriginals", &params));
         assert!(saves_into_unpicked_folder("myFilesDownloadVersion", &params));
         assert!(saves_into_unpicked_folder("myFilesOfflineExport", &params));
+        assert!(saves_into_unpicked_folder("myFilesZipSave", &params));
         SAVE_FOLDERS.lock().unwrap().push(picked.to_string());
         assert!(!saves_into_unpicked_folder("myFilesDownload", &params));
         assert!(!saves_into_unpicked_folder("myFilesDownloadVersion", &params));
         assert!(saves_into_unpicked_folder("myFilesDownload", &serde_json::json!({ "destDir": "C:/Windows" })));
         assert!(saves_into_unpicked_folder("myFilesDownloadVersion", &serde_json::json!({ "destDir": "C:/Windows" })));
         assert!(saves_into_unpicked_folder("myFilesOfflineExport", &serde_json::json!({ "destDir": "C:/Windows" })));
+        assert!(!saves_into_unpicked_folder("myFilesZipSave", &params));
+        assert!(saves_into_unpicked_folder("myFilesZipSave", &serde_json::json!({ "destDir": "C:/Windows" })));
         assert!(!saves_into_unpicked_folder("myFilesBrowse", &serde_json::json!({})));
+    }
+
+    #[test]
+    fn a_zip_is_saved_only_to_a_file_the_host_picked() {
+        let picked = "C:/Users/x/Downloads/pfp-zip-test.zip";
+        let params = serde_json::json!({ "uids": ["a"], "destFile": picked });
+        assert!(saves_into_unpicked_folder("startSaveZip", &params));
+        assert!(saves_into_unpicked_folder("startSaveZip", &serde_json::json!({ "uids": ["a"], "destDir": picked })));
+        ZIP_FILES.lock().unwrap().push(picked.to_string());
+        assert!(!saves_into_unpicked_folder("startSaveZip", &params));
+        assert!(saves_into_unpicked_folder("startSaveZip", &serde_json::json!({ "destFile": "C:/Windows/evil.zip" })));
+        assert!(saves_into_unpicked_folder("startSaveOriginals", &serde_json::json!({ "destDir": picked })));
     }
 
     #[test]
@@ -4007,7 +4102,7 @@ mod capability_tests {
         assert!(!capability()["permissions"].to_string().contains("allow-start-resize-dragging"));
     }
 
-    /// The renderer opens four fixed pages in the browser and nothing else, so that is
+    /// The renderer opens a few fixed pages in the browser and nothing else, so that is
     /// all it may open: `opener:default` would let a renderer that has been taken over
     /// open any web address, or reveal any path, on the user's desktop.
     #[test]
@@ -4250,6 +4345,12 @@ pub fn run() {
             local_file::local_file_info,
             local_file::local_file_url,
             video_play::local_video_convert,
+            video_tracks::local_video_tracks,
+            video_tracks::local_subtitle_start,
+            video_tracks::local_subtitle_read,
+            video_tracks::local_subtitle_stop,
+            video_tracks::read_subtitle_file,
+            video_tracks::pick_subtitle_file,
             local_file::decode_preview,
             local_file::decode_staged_original,
             local_file::release_decoded_original,
@@ -4279,7 +4380,8 @@ pub fn run() {
             set_keep_running,
             pick_save_folder,
             pick_diag_file,
-            pick_details_file
+            pick_details_file,
+            pick_zip_file
         ])
         .setup(|app| {
             // Asked to quit with nothing running to quit: start nothing either.
@@ -4701,6 +4803,7 @@ mod gate_tests {
             "myFilesContentCancel", "myFilesOpened", "myFilesRevision",
             "myFilesVideoEditSource", "myFilesSaveEditedVideo",
             "myFilesPendingList", "myFilesPendingDiscard", "myFilesPendingRetry", "myFilesOfflineExport",
+            "myFilesZipEntry", "myFilesZipCancel", "myFilesZipSave", "myFilesZipMedia", "myFilesZipMediaDone",
         ] {
             assert_eq!(priority_for(method), Priority::UserAction, "{method}");
         }
@@ -5000,7 +5103,7 @@ mod cancel_tests {
 
 #[cfg(test)]
 mod log_tests {
-    use super::{deadline_for, priority_for, scrub, Priority};
+    use super::{deadline_for, priority_for, scrub, zip_save_path, Priority};
 
     /// A node uid in the shape the mount actually holds one: two 86-character
     /// base64url halves joined by a tilde. This is what an SDK error string can carry
@@ -5080,5 +5183,21 @@ mod log_tests {
             );
         }
         assert_eq!(priority_for("warmThumbnails"), Priority::Background);
+    }
+
+    #[test]
+    fn a_zip_name_typed_with_its_extension_is_kept() {
+        assert_eq!(zip_save_path("C:/x/photos.ZIP", |_| true), "C:/x/photos.ZIP");
+    }
+
+    #[test]
+    fn a_zip_name_without_its_extension_gets_it() {
+        assert_eq!(zip_save_path("/home/a/photos", |_| false), "/home/a/photos.zip");
+    }
+
+    #[test]
+    fn an_added_extension_never_lands_on_an_existing_file() {
+        let taken = ["/home/a/photos.zip", "/home/a/photos (1).zip"];
+        assert_eq!(zip_save_path("/home/a/photos", |p| taken.contains(&p)), "/home/a/photos (2).zip");
     }
 }

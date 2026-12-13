@@ -29,8 +29,9 @@ import { MIN_SCALE, PhotoViewer, ZOOM_STEP, type ZoomApi, type ZoomState } from 
 import { TooltipLayer } from "./Tooltip";
 import { DOC_ZOOM_MAX, DOC_ZOOM_MIN, docZoomKey, docZoomStep, type DocZoom } from "../lib/docZoom";
 import { ViewerContents, ViewerFilmstrip } from "./ViewerFilmstrip";
-import { VideoControls, type VideoTimeline } from "./VideoControls";
-import { playsWithoutPicture } from "../lib/videoPlayback";
+import type { VideoTimeline } from "./VideoControls";
+import { StageVideoControls, type StageTracks } from "./VideoTracks";
+import { playsWithoutPicture, releaseMedia, startsOnLoad, type TrackSwitch } from "../lib/videoPlayback";
 import { useVideoZoom } from "../hooks/useVideoZoom";
 import { WindowButtons } from "./Titlebar";
 import { ContextMenu, type MenuAction } from "./ContextMenu";
@@ -55,7 +56,7 @@ import "../styles/Lightbox.css";
 export type ViewerStage =
   | { kind: "image"; src?: string; loading?: boolean }
   /** `url` null means the video cannot play yet, and `note` says why. */
-  | { kind: "video"; url: string | null; poster?: string; note?: string | null; startAt?: number; timeline?: VideoTimeline }
+  | { kind: "video"; url: string | null; poster?: string; note?: string | null; startAt?: number; timeline?: VideoTimeline; tracks?: StageTracks }
   /** Nothing to draw, only something to say: the file would not open at all. `action` is a way on, such as a download. */
   | { kind: "message"; text: string; detail?: string; action?: ReactNode; icon?: ReactNode }
   /** A document drawn by the caller (a PDF, a text): it scrolls in the stage; with `zoom`, the shell draws its zoom control and keys. */
@@ -282,6 +283,12 @@ export function ViewerShell({
   // State rather than a ref: the controls are a child, and this is what tells them
   // the element exists once it has mounted.
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
+  useEffect(() => () => releaseMedia(videoEl), [videoEl]);
+  const trackSwitch = useRef<TrackSwitch | null>(null);
+  const tracksKey = stage.kind === "video" ? (stage.tracks?.source.key ?? null) : null;
+  useEffect(() => {
+    trackSwitch.current = null;
+  }, [tracksKey]);
   const [moreAt, setMoreAt] = useState<{ x: number; y: number } | null>(null);
   // The filmstrip can be put away, as in Windows Photos, and the choice is remembered.
   const [stripOn, setStripOn] = useState(() => readStripPref());
@@ -575,7 +582,7 @@ export function ViewerShell({
       )}
 
       <div
-        className="lbx-stage"
+        className={`lbx-stage${stage.kind === "document" || stage.kind === "message" ? " themed" : ""}`}
         onClick={guardedClose}
         onContextMenu={
           onContextMenu &&
@@ -631,7 +638,9 @@ export function ViewerShell({
                 onLoadedMetadata={(e) => {
                   // Opened again after its stream failed: on from where it had got to.
                   if (stage.startAt) e.currentTarget.currentTime = stage.startAt;
-                  void e.currentTarget.play().catch(() => {});
+                  const pending = trackSwitch.current;
+                  if (pending && pending.from !== stage.url) trackSwitch.current = null;
+                  if (startsOnLoad(pending, stage.url ?? "")) void e.currentTarget.play().catch(() => {});
                 }}
                 onClick={(e) => e.stopPropagation()}
                 onError={(e) => {
@@ -656,7 +665,12 @@ export function ViewerShell({
                   else onVideoPlaying?.();
                 }}
               />
-              <VideoControls video={videoEl} timeline={stage.timeline} />
+              <StageVideoControls
+                video={videoEl}
+                timeline={stage.timeline}
+                tracks={stage.tracks}
+                onSwitch={(playing) => (trackSwitch.current = { from: stage.url ?? "", playing })}
+              />
             </>
           ) : (
             <div className="lbx-video-fallback" onClick={(e) => e.stopPropagation()}>

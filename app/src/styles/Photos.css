@@ -72,11 +72,15 @@
   color: var(--fg-soft);
   white-space: nowrap;
   overflow: hidden;
+  /* Room for the Christmas logo's overhang inside the clip, the layout unchanged. */
+  padding: 8px 0 8px 2px;
+  margin: -8px 0 -8px -2px;
 }
 .g-strip-logo {
+  --logo: 20px;
   flex: 0 0 auto;
-  width: 20px;
-  height: 20px;
+  width: var(--logo);
+  height: var(--logo);
   border-radius: 5px;
 }
 .g-strip-search {
@@ -1673,6 +1677,7 @@
   border-radius: 12px;
   color: var(--fg-primary);
   font-size: 13px;
+  white-space: pre-line;
   box-shadow: 0 10px 34px rgba(0, 0, 0, 0.45);
 }
 /* The save-to-folder toast grows from the plain pill into a short column: the count

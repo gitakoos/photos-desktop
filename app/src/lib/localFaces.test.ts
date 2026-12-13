@@ -25,7 +25,9 @@ import {
   facesStatus,
   inTimelineOrder,
   isScanSpeed,
+  MIN_PHOTOS_TO_NAME_GROUP,
   missReason,
+  nameableInTimeline,
   scanBusy,
   searchIndexing,
   shownSpeed,
@@ -34,6 +36,7 @@ import {
   type FaceScanStatus,
 } from "./localFaces";
 import { PeopleFeed, applyPeopleAnswer, tokenOf } from "../../../sidecar/proton/peopleFeed.ts";
+import faceClusterSource from "../../../sidecar/proton/faceCluster.ts?raw";
 
 const status = (over: Partial<FaceScanStatus>): FaceScanStatus => ({
   state: "scanning",
@@ -110,6 +113,31 @@ describe("a person's photos", () => {
       ["b", 2],
     ]);
     expect(inTimelineOrder(["a", "x", "b", "c"], order)).toEqual(["c", "a", "b"]);
+  });
+
+  it("count a group with four faces on one photo as one photo", () => {
+    const order = new Map([["collage", 0]]);
+    expect(inTimelineOrder(["collage"], order)).toHaveLength(1);
+  });
+});
+
+describe("the unnamed groups to name", () => {
+  it("use the sidecar's floor", () => {
+    const floor = faceClusterSource.match(/export const MIN_FACES_TO_SHOW_PERSON = (\d+);/)?.[1];
+    expect(Number(floor)).toBe(MIN_PHOTOS_TO_NAME_GROUP);
+  });
+
+  it("keep a group in two photos of the timeline", () => {
+    const group = { uids: ["a", "b"] };
+    expect(nameableInTimeline([group])).toEqual([group]);
+  });
+
+  it("leave out a group in one photo of the timeline", () => {
+    expect(nameableInTimeline([{ uids: ["collage"] }])).toEqual([]);
+  });
+
+  it("leave out a group with no photo left", () => {
+    expect(nameableInTimeline([{ uids: [] }])).toEqual([]);
   });
 });
 

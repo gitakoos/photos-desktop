@@ -24,7 +24,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createHash } from "node:crypto";
 import "@protontech/crypto/polyfill";
 import { FileDownloader } from "@protontech/drive-sdk/dist/internal/download/fileDownloader.js";
-import { forgetSignedBlockLists, openDownloader, openSeekable, openVerifiedSeekable, slotLogTick, slotsInUse, UNVERIFIED } from "./downloadSlots.ts";
+import { blockListLanes, forgetSignedBlockLists, openDownloader, openSeekable, openVerifiedSeekable, sharedSignedList, slotLogTick, slotsInUse, UNVERIFIED } from "./downloadSlots.ts";
 import { diag } from "./diag.ts";
 import { getOriginal, getVideo, releaseOriginal } from "./download.ts";
 import { downloadWhole } from "./viewerMeta.ts";
@@ -307,11 +307,11 @@ function sdkClient(file: DriveFile, revisionUid = `rev-${Math.random()}`) {
   const telemetry = { getLoggerForRevision: () => logger, downloadFailed() {}, downloadFinished() {} };
   const hashes = file.blocks.map(sha256);
   const api = {
-    async *iterateRevisionBlocks(_uid: string, signal?: AbortSignal) {
+    async *iterateRevisionBlocks(_uid: string, signal?: AbortSignal, from = 1) {
       counts.listings++;
       if (file.listingFails) throw new Error("network down");
-      yield { type: "manifestSignature", armoredManifestSignature: "signature" };
-      for (let i = 0; i < hashes.length; i++) {
+      if (from === 1) yield { type: "manifestSignature", armoredManifestSignature: "signature" };
+      for (let i = from - 1; i < hashes.length; i++) {
         if (signal?.aborted) return;
         yield { type: "block", index: i + 1, base64sha256Hash: hashes[i], bareUrl: `block-${i + 1}`, token: "t" };
       }
@@ -376,6 +376,19 @@ const blocks = () => [Buffer.alloc(BLOCK, 1), Buffer.alloc(BLOCK, 2), Buffer.all
 
 describe("a file read in ranges, checked against its signed block list", () => {
   beforeEach(() => forgetSignedBlockLists());
+
+  it("lists a long file's blocks in lanes side by side and checks them as one signed list", async () => {
+    const many = Array.from({ length: 170 }, (_, i) => Buffer.alloc(16, i));
+    const client = sdkClient({ blocks: many });
+    const opened = await openVerifiedSeekable(client, "u");
+    if (!opened || opened === UNVERIFIED) throw new Error("not opened");
+
+    const bytes = await readAll(opened);
+    opened.close();
+
+    expect(bytes.equals(Buffer.concat(many))).toBe(true);
+    expect(client.counts.listings).toBe(5);
+  });
 
   it("gives the bytes of a file whose blocks match its signed list", async () => {
     const client = sdkClient({ blocks: blocks() });
@@ -509,5 +522,91 @@ describe("a download stopped while its blocks are under way", () => {
     } finally {
       process.off("unhandledRejection", record);
     }
+  });
+});
+
+describe("the lanes a block list is read in", () => {
+  it("is one lane for a file of a page or less", () => {
+    expect(blockListLanes(1)).toEqual([1, 2]);
+    expect(blockListLanes(20)).toEqual([1, 21]);
+  });
+
+  it("splits a long list into whole pages, one lane each up to eight", () => {
+    expect(blockListLanes(60)).toEqual([1, 21, 41, 61]);
+    expect(blockListLanes(170)).toEqual([1, 41, 81, 121, 161, 171]);
+  });
+
+  it("gives each of the eight lanes several pages for a 5 GB file", () => {
+    expect(blockListLanes(1307)).toEqual([1, 181, 361, 541, 721, 901, 1081, 1261, 1308]);
+  });
+});
+
+describe("a block list two readers of one file ask for at once", () => {
+  beforeEach(() => forgetSignedBlockLists());
+
+  const list = () => new Map([[1, "a"], [2, "b"]]);
+
+  it("is read once and given to both", async () => {
+    let reads = 0;
+    const read = async () => {
+      reads++;
+      await sleep(20);
+      return list();
+    };
+    const live = new AbortController().signal;
+
+    const [first, second] = await Promise.all([sharedSignedList("rev-1", read, live), sharedSignedList("rev-1", read, live)]);
+
+    expect(reads).toBe(1);
+    expect(second).toBe(first);
+  });
+
+  it("is read again by the second reader when the first one stopped", async () => {
+    let reads = 0;
+    const stopped = async () => {
+      reads++;
+      await sleep(10);
+      throw new Error("AbortError");
+    };
+    const fine = async () => {
+      reads++;
+      return list();
+    };
+    const live = new AbortController().signal;
+
+    const first = sharedSignedList("rev-2", stopped, live).catch((e) => e);
+    const second = await sharedSignedList("rev-2", fine, live);
+
+    expect((await first).message).toBe("AbortError");
+    expect([...second.keys()]).toEqual([1, 2]);
+    expect(reads).toBe(2);
+  });
+
+  it("gives a list that did not check out to the second reader as well", async () => {
+    const bad = async () => {
+      await sleep(10);
+      const e = new Error("manifest");
+      e.name = "SignatureVerificationError";
+      throw e;
+    };
+    const live = new AbortController().signal;
+
+    const first = sharedSignedList("rev-3", bad, live).catch((e) => e.name);
+    const second = await sharedSignedList("rev-3", async () => list(), live).catch((e) => e.name);
+
+    expect(await first).toBe("SignatureVerificationError");
+    expect(second).toBe("SignatureVerificationError");
+  });
+
+  it("lets a second reader go as soon as its own signal fires", async () => {
+    const slow = () => new Promise<Map<number, string>>((resolve) => setTimeout(() => resolve(list()), 200));
+    const live = new AbortController().signal;
+    const leaving = new AbortController();
+
+    void sharedSignedList("rev-4", slow, live);
+    const second = sharedSignedList("rev-4", slow, leaving.signal).catch((e) => e.message);
+    leaving.abort();
+
+    expect(await second).toBe("AbortError");
   });
 });

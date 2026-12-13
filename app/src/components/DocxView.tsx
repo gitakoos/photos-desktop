@@ -71,6 +71,28 @@ function plainColour(name: string, fallback: string): string {
   return /^[#\w(),.\s%-]+$/.test(value) && value ? value : fallback;
 }
 
+/** The frame's colours as the window paints them now. */
+function readLook(): FrameLook {
+  const scheme = getComputedStyle(document.documentElement).colorScheme.includes("dark") ? "dark" : "light";
+  return { ground: plainColour("--viewer-chrome", "transparent"), thumb: plainColour("--border", "#2c2c2e"), scheme };
+}
+
+/** The frame's colours, read again whenever the theme changes. */
+function useFrameLook(): FrameLook {
+  const [look, setLook] = useState(readLook);
+  useEffect(() => {
+    const watch = new MutationObserver(() =>
+      setLook((was) => {
+        const now = readLook();
+        return now.ground === was.ground && now.thumb === was.thumb && now.scheme === was.scheme ? was : now;
+      }),
+    );
+    watch.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style"] });
+    return () => watch.disconnect();
+  }, []);
+  return look;
+}
+
 /** The Word file as one HTML page with no script, link or outside address left in it, and the width of its widest page. */
 async function wordPage(bytes: Uint8Array, look: FrameLook): Promise<{ html: string; pageWidth: number | null }> {
   const options = {
@@ -107,11 +129,10 @@ export default function DocxView({ bytes, zoom, onFailed }: { bytes: Uint8Array;
   const [page, setPage] = useState<{ html: string; pageWidth: number | null } | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const [boxWidth, setBoxWidth] = useState(0);
+  const look = useFrameLook();
 
   useEffect(() => {
     let alive = true;
-    const scheme = getComputedStyle(document.documentElement).colorScheme.includes("dark") ? "dark" : "light";
-    const look = { ground: plainColour("--viewer-ground", "transparent"), thumb: plainColour("--border", "#2c2c2e"), scheme };
     void wordPage(bytes, look)
       .then((made) => alive && setPage(made))
       .catch(() => alive && onFailed());
@@ -119,7 +140,7 @@ export default function DocxView({ bytes, zoom, onFailed }: { bytes: Uint8Array;
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bytes]);
+  }, [bytes, look]);
 
   const drawn = page !== null;
   useEffect(() => {

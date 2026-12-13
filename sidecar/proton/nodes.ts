@@ -50,6 +50,17 @@ export async function collectResults(results: AsyncGenerator<any>): Promise<Node
   return out;
 }
 
+/** The node from the SDK's cache or a lookup of it alone: `getNode` waits up to 5 s behind a batch still decrypting it. */
+export async function nodeNow(client: any, uid: string): Promise<any> {
+  for await (const node of client.iterateNodes([uid])) {
+    if (!node || "missingUid" in node) continue;
+    // The node is cached now, so the downloads opened next for it need not wait for that batch either.
+    client.nodes?.access?.debouncer?.finishedLoadingNode?.(uid);
+    return node;
+  }
+  return client.getNode(uid);
+}
+
 /**
  * The node's active revision. The SDK hands it over directly; a node read back from a
  * cache written by an older build still carries the earlier `Result` wrapper, which is

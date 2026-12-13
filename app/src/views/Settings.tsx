@@ -91,6 +91,7 @@ import { myFilesOffered } from "../lib/myFiles";
 import type { StartPage } from "../lib/startPage";
 import { unpinAllOffline, watchOffline, type OfflineStatus } from "../lib/offline";
 import { applyTheme, PICKABLE_PALETTES, resolvedMode, type PaletteKey, type ThemeMode } from "../lib/theme";
+import { setSeasonalLogo } from "../lib/seasonalLogo";
 import { BROWSER_LANG, LANGS, useLang, useT, useTn, type Lang } from "../lib/i18n";
 import {
   SCAN_SPEEDS,
@@ -152,6 +153,8 @@ export type AppSettings = {
   sidebarCollapsed: boolean;
   /** Pure black behind everything in dark mode, beside whichever palette. */
   amoled: boolean;
+  /** The festive logo inside the window during a season of `SEASONS`. */
+  seasonalLogo: boolean;
   /** Read the labels the phone saved to Drive. */
   driveLabels: boolean;
   /** Find the faces in the photos on this computer and group them into people. Off until
@@ -167,6 +170,8 @@ export type AppSettings = {
    *  index, each device's copy taken in before this one is saved. On, the people and the search
    *  copies other devices saved are available here with the scan and the indexing off. */
   sharedBackup: boolean;
+  /** The question after What's New whether to turn on the backup was answered on this PC; kept across sign-outs. */
+  driveBackupAsked: boolean;
   /** Index the photos for the search by what they show on this computer, with the phone's model.
    *  Off until asked for: it downloads the models and reads every photo once. */
   localSearch: boolean;
@@ -220,12 +225,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sidebarLayout: true,
   sidebarCollapsed: false,
   amoled: false,
+  seasonalLogo: true,
   driveLabels: true,
   localFaces: false,
   faceAutoMerge: false,
   faceFindMore: false,
   scanSpeed: null,
   sharedBackup: false,
+  driveBackupAsked: false,
   localSearch: false,
   myFilesAccess: false,
   myFilesLayout: "grid",
@@ -1538,6 +1545,11 @@ export function Settings({
   // shows its true-black identity rather than its (unchanged) purple accent.
   const light = resolvedMode(settings.theme) === "light";
 
+  function pickSeasonalLogo(on: boolean) {
+    setSeasonalLogo(on);
+    onChange({ ...settings, seasonalLogo: on });
+  }
+
   function pickLang(lang: Lang) {
     setLang(lang); // switch the live UI and persist into the settings object
     onChange({ ...settings, lang });
@@ -1608,6 +1620,22 @@ export function Settings({
                     checked={settings.amoled}
                     disabled={light}
                     onChange={(e) => pickAmoled(e.currentTarget.checked)}
+                  />
+                </label>
+
+                <label className="st-row">
+                  <span className="st-row-ico" aria-hidden>
+                    <ImageIcon size={18} />
+                  </span>
+                  <div className="st-text">
+                    <div className="st-label">{t("settings.seasonalLogo")}</div>
+                    <div className="st-desc">{t("settings.seasonalLogoDesc")}</div>
+                  </div>
+                  <input
+                    className="st-switch"
+                    type="checkbox"
+                    checked={settings.seasonalLogo}
+                    onChange={(e) => pickSeasonalLogo(e.currentTarget.checked)}
                   />
                 </label>
 

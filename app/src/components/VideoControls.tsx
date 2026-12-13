@@ -20,7 +20,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -62,6 +62,10 @@ type Props = {
   timeline?: VideoTimeline;
   /** Keys act only while focus is inside this element (null until it mounts); left out, they act anywhere. */
   keyScope?: HTMLElement | null;
+  /** Drawn before the mute button: the tracks button and its menu. */
+  extra?: ReactNode;
+  /** Keeps the bar up, as while the tracks menu is open. */
+  hold?: boolean;
 };
 
 /**
@@ -95,7 +99,7 @@ const SCRUB_SEEK_MS = 250;
  * It is handed the element rather than owning it, the way the Android pill is handed
  * an ExoPlayer. The stage keeps its one `<video>`; this keeps only the controls.
  */
-export function VideoControls({ video, timeline, docked, keyScope }: Props) {
+export function VideoControls({ video, timeline, docked, keyScope, extra, hold }: Props) {
   const t = useT();
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -117,7 +121,7 @@ export function VideoControls({ video, timeline, docked, keyScope }: Props) {
 
   // Out of the way while a clip plays untouched, and back on the first movement of
   // the pointer. A paused clip always keeps it, and so does a drag in progress.
-  const visible = docked || !playing || scrubbing || hovering || awake;
+  const visible = docked || hold || !playing || scrubbing || hovering || awake;
 
   /** Show the bar, and start the count towards hiding it again. */
   const wake = useCallback(() => {
@@ -412,6 +416,8 @@ export function VideoControls({ video, timeline, docked, keyScope }: Props) {
       )}
 
       <span className="lbx-vtime">{time}</span>
+
+      {extra}
 
       <button
         type="button"

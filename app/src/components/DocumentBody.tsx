@@ -55,6 +55,7 @@ export function DocumentBody({
   zoom,
   onFailed,
   onNoPreview,
+  zipOpens,
 }: {
   kind: PreviewKind;
   uid: string;
@@ -65,9 +66,11 @@ export function DocumentBody({
   onFailed: () => void;
   /** The file holds nothing this view can draw, as a Pages file with no picture of its own. */
   onNoPreview: () => void;
+  /** A zip's files open and save out of it in this view. */
+  zipOpens?: boolean;
 }) {
   if (shown.state === "audio") return <AudioPlayer uid={uid} name={name} icon={icon} />;
-  if (shown.state === "zip") return <ZipView listing={shown.listing} zoom={zoom} />;
+  if (shown.state === "zip") return <ZipView listing={shown.listing} zoom={zoom} source={zipOpens ? { uid, name } : undefined} />;
   if (shown.state === "text") {
     return (
       <div className="dv-scroll">

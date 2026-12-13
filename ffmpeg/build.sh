@@ -5,8 +5,9 @@
 # Only what a video upload, the video editor, playing an older video and opening a HEIC, JPEG XL
 # or BMP still need goes in: reading MP4, MOV, MKV, AVI, MPEG-TS, MPEG program streams, WMV, FLV
 # and Ogg and the common music files; decoding the codecs phones and cameras write and the older
-# ones (MPEG-1 and MPEG-2, WMV and VC-1, Sorenson and VP6, Theora); JPEG XL through libjxl;
-# scaling, the HDR to SDR tone map (zimg), the editor's crop, turn, colour, speed and audio
+# ones (MPEG-1 and MPEG-2, WMV and VC-1, Sorenson and VP6, Theora) and DTS sound; JPEG XL through
+# libjxl; the subtitles a movie carries or has next to it (SubRip, ASS, MP4 text, WebVTT, read as
+# WebVTT; Blu-ray and DVD pictures, drawn onto the picture); scaling, the HDR to SDR tone map (zimg), the editor's crop, turn, colour, speed and audio
 # filters; writing MP4, fragmented MP4 for playback, GIF and JPEG.
 # Encoding runs on the graphics card (NVIDIA NVENC on both; Intel and AMD through Quick Sync and
 # AMF on Windows, VA-API on Linux) or on the processor with x264. With x264 the result is under
@@ -233,7 +234,7 @@ cmake --install "$work/build-libjxl-$target" >/dev/null
 # The same parts on every system: only the way to the graphics card differs, and macOS has no
 # x264 and no NVENC. Every build also opens HEIC stills: rotate and xstack turn a picture upright
 # and put a HEIC's tiles together.
-filters=rotate,xstack,scale,zscale,tonemap,format,hwupload,null,anull,aresample,aformat,testsrc2,setsar,fps,crop,transpose,hflip,vflip,eq,hue,colorbalance,colorchannelmixer,setpts,asetpts,atrim,atempo,volume,afade,amix,apad,split,hstack,palettegen,paletteuse
+filters=rotate,xstack,overlay,scale,zscale,tonemap,format,hwupload,null,anull,aresample,aformat,testsrc2,setsar,fps,crop,transpose,hflip,vflip,eq,hue,colorbalance,colorchannelmixer,setpts,asetpts,atrim,atempo,volume,afade,amix,apad,split,hstack,palettegen,paletteuse
 if [ -n "$mac_arch" ]; then
   libraries=(--enable-libzimg --enable-libjxl)
 else
@@ -247,14 +248,16 @@ common=(
   --enable-demuxer=mov,matroska,avi,mpegts,mp3,aac,wav,flac,ogg,asf,mpegps,flv,image_jpegxl_pipe,jpegxl_anim,image_bmp_pipe
   # An MPEG-PS video stream, and a TS stream of unknown type, is named by probing it against these.
   --enable-demuxer=mpegvideo,m4v,h264,hevc
-  --enable-muxer=mp4,mov,null,gif,mjpeg
+  --enable-demuxer=srt,webvtt,ass
+  --enable-muxer=mp4,mov,null,gif,mjpeg,webvtt
   --enable-indev=lavfi
   --enable-decoder=wrapped_avframe,rawvideo,h264,hevc,av1,mpeg4,h263,vp8,vp9,mjpeg,prores,aac,aac_latm,alac,mp3,mp3float,ac3,eac3,flac,amrnb,amrwb,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_u8,vorbis,opus,wmav1,wmav2,mpeg1video,mpeg2video,wmv1,wmv2,wmv3,vc1,msmpeg4v1,msmpeg4v2,msmpeg4v3,flv,vp6,vp6f,vp6a,theora,vp3,bmp,mp1,mp1float,mp2,mp2float,wmapro,adpcm_swf,libjxl,libjxl_anim
-  --enable-parser=h264,hevc,av1,vp8,vp9,mpeg4video,aac,ac3,flac,mjpeg,mpegaudio,opus,vorbis,mpegvideo,vc1,vp3,jpegxl,bmp
+  --enable-decoder=dca,subrip,srt,ass,ssa,movtext,webvtt,pgssub,dvdsub
+  --enable-parser=h264,hevc,av1,vp8,vp9,mpeg4video,aac,ac3,flac,mjpeg,mpegaudio,opus,vorbis,mpegvideo,vc1,vp3,jpegxl,bmp,dca,dvdsub
   --enable-bsf=aac_adtstoasc,extract_extradata,h264_mp4toannexb,hevc_mp4toannexb
   --enable-filter="$filters"
 )
-encoders=aac,wrapped_avframe,libx264,h264_nvenc,hevc_nvenc,av1_nvenc,gif,mjpeg
+encoders=aac,wrapped_avframe,libx264,h264_nvenc,hevc_nvenc,av1_nvenc,gif,mjpeg,webvtt
 if [ "$target" = windows ]; then
   platform=(
     --target-os=mingw32 --arch=x86_64 --enable-cross-compile --cross-prefix="$host-"
@@ -270,7 +273,7 @@ elif [ -n "$mac_arch" ]; then
     --cc="$CC" --cxx="$CXX" --pkg-config=pkg-config --pkg-config-flags=--static
     --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib" --extra-libs="-lc++"
     --enable-pthreads --enable-videotoolbox
-    --enable-encoder=aac,wrapped_avframe,h264_videotoolbox,hevc_videotoolbox,gif,mjpeg
+    --enable-encoder=aac,wrapped_avframe,h264_videotoolbox,hevc_videotoolbox,gif,mjpeg,webvtt
   )
   exe=
 else

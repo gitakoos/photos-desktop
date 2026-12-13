@@ -305,6 +305,11 @@ export function isPinned(uid: string): boolean {
   return pins().has(uid);
 }
 
+/** The photos kept offline one by one, not by an album. */
+export function keptOneByOne(): string[] {
+  return [...pins()];
+}
+
 /**
  * Mark photos as available offline and start fetching whatever is not stored yet.
  * Returns at once with the resulting state; the UI polls `offlineStatus` for progress.

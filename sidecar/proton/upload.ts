@@ -42,7 +42,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, statSync } from "node:fs";
 import { readdir, rm, stat } from "node:fs/promises";
 import { fileHasMotionClip } from "./motionPhoto.ts";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -76,6 +76,7 @@ import { readVideoTags } from "./videoTags.ts";
 import { withRetry } from "./transient.ts";
 import { contentHashOf, photoRootHashKey, type LibraryIndex } from "./importMatch.ts";
 import { freshNode } from "./dateEdit.ts";
+import { DropDone } from "./dropDone.ts";
 import { watchSlowUploads } from "./api.ts";
 import { PhotoTag, ThumbnailType } from "@protontech/drive-sdk";
 import { SHARP_DECODES, extensionOf, fileMediaType, importMediaType, isImportMediaFile, isMediaFile, isRawName } from "./fileTypes.ts";
@@ -124,6 +125,10 @@ export type UploadItem = {
   compressing?: number;
   /** Bytes the lighter copy that went up saved against the original. */
   saved?: number;
+  /** The file's own size, read when it was queued; absent when it could not be read. */
+  bytes?: number;
+  /** How far the file is through every step it runs, 0 to 1; it never goes back. */
+  share?: number;
 };
 
 /**
@@ -184,6 +189,9 @@ export type UploadStatus = {
   emptyDrops?: number;
   /** How many files dropped or picked by name were left out as not a photo or video, over every drop. */
   notMedia?: number;
+  /** The record's weight (each file's bytes plus a fixed share) and how much of it is done; only in the window's view. */
+  weightTotal?: number;
+  weightDone?: number;
 };
 
 /** The import's answer when the export or the chosen folders hold no photo or video; the window words it. */
@@ -332,6 +340,47 @@ export function takeDropReplaced(): string[] {
   return dropReplaced.splice(0, dropReplaced.length);
 }
 
+/** Where a drive drop's staged copy stands in the upload queue. `withdrawn`: a newer save took its place before it began. */
+export type DropState = { state: "pending" | "uploading" | "withdrawn" | "failed" } | { state: "done"; uid: string };
+
+/** Drive drops by staged path, the newest kept. */
+const dropStates = new Map<string, DropState>();
+const MAX_DROP_STATES = 5000;
+
+/** The finished ones, kept across a restart. */
+export const dropDone = new DropDone();
+
+function noteDropState(path: string, state: DropState): void {
+  dropStates.delete(path);
+  dropStates.set(path, state);
+  while (dropStates.size > MAX_DROP_STATES) dropStates.delete(dropStates.keys().next().value as string);
+  if (state.state !== "done") return;
+  try {
+    dropDone.note(path, state.uid);
+  } catch (e) {
+    process.stderr.write(`[upload] a finished drop could not be noted: ${(e as Error)?.name ?? "error"}\n`);
+  }
+}
+
+/** Where the drive drop staged at `path` stands; null for one neither this run nor the last minutes knew. */
+export function dropState(path: string): DropState | null {
+  const known = dropStates.get(path);
+  if (known) return known;
+  try {
+    const uid = dropDone.uidOf(path);
+    return uid ? { state: "done", uid } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** For a newer save to go up in its stead; false once its upload has begun, or for one not known. */
+export function withdrawPendingDrop(path: string): boolean {
+  if (dropStates.get(path)?.state !== "pending") return false;
+  noteDropState(path, { state: "withdrawn" });
+  return true;
+}
+
 /** Delete one staged copy and the folder it was staged in. Never throws. */
 async function discardStaged(path: string): Promise<void> {
   if (!isStagedDrop(path)) return;
@@ -420,7 +469,55 @@ const STATUS_ROWS = 200;
  * time, is what made the window lag while an import ran.
  */
 export function getUploadStatusView(): UploadStatus & { itemsTotal: number } {
-  return { ...status, items: statusRows(status.items, STATUS_ROWS), itemsTotal: status.items.length };
+  return { ...status, ...uploadWeights(status.items), items: statusRows(status.items, STATUS_ROWS), itemsTotal: status.items.length };
+}
+
+/** A file waiting in the record, with its size for the window's progress. */
+function queuedItem(file: string, album: string | null): UploadItem {
+  try {
+    return { name: basename(file), album, status: "pending", bytes: statSync(file).size };
+  } catch {
+    return { name: basename(file), album, status: "pending" };
+  }
+}
+
+/** The fixed weight every file adds to its bytes, for the steps that cost the same whatever its size. */
+export const UPLOAD_FILE_WEIGHT_BYTES = 4 * 1024 * 1024;
+const START_SHARE = 0.03;
+const COMPRESSED_START_SHARE = 0.45;
+const COMMIT_SHARE = 0.05;
+
+const unit = (value: number): number => Math.min(1, Math.max(0, value));
+
+/** A file's share while its lighter copy is being made, `fraction` of the way. */
+export function compressShare(fraction: number): number {
+  return START_SHARE + (COMPRESSED_START_SHARE - START_SHARE) * unit(fraction);
+}
+
+/** A file's share while it goes up: half for the bytes read and encrypted, half for those sent. */
+export function transferShare(compressed: boolean, read: number, sent: number, size: number): number {
+  const start = compressed ? COMPRESSED_START_SHARE : START_SHARE;
+  if (size <= 0) return start;
+  const readPart = unit(Math.max(read, sent) / size);
+  const sentPart = unit(sent / size);
+  return start + (1 - COMMIT_SHARE - start) * ((readPart + sentPart) / 2);
+}
+
+function advanceShare(item: UploadItem, share: number): void {
+  item.share = Math.max(item.share ?? 0, unit(share));
+}
+
+/** The record's weight, each file's bytes plus a fixed share, and the part of it finished or under way. */
+export function uploadWeights(items: readonly UploadItem[]): { weightTotal: number; weightDone: number } {
+  let weightTotal = 0;
+  let weightDone = 0;
+  for (const it of items) {
+    const weight = Math.max(0, it.bytes ?? 0) + UPLOAD_FILE_WEIGHT_BYTES;
+    weightTotal += weight;
+    if (it.status === "done" || it.status === "skipped" || it.status === "failed") weightDone += weight;
+    else if (it.status === "uploading") weightDone += weight * (it.share ?? 0);
+  }
+  return { weightTotal, weightDone };
 }
 
 /** The rows worth showing, in their order: failures, what is moving, what is next, the latest. */
@@ -569,7 +666,7 @@ async function walkMedia(dir: string, out: string[], depth: number): Promise<voi
   }
 }
 
-function sha1Of(path: string): Promise<string> {
+export function sha1Of(path: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = createHash("sha1");
     // Large reads: an export is read whole once, and small ones cost more than the hashing.
@@ -582,7 +679,7 @@ function sha1Of(path: string): Promise<string> {
 
 /** Whether sharp can open this file itself, which is also what decides where its
  *  dimensions come from: its own reading of the file, or what the shell said. */
-function sharpCanDecode(path: string, mediaType: string): boolean {
+export function sharpCanDecode(path: string, mediaType: string): boolean {
   return mediaType.startsWith("image/") && SHARP_DECODES.has(extensionOf(path));
 }
 
@@ -685,7 +782,7 @@ export function mediaAttributes(info: {
  * not come from here: what sharp is handed for one of those is the staged frame, whose
  * size is the thumbnail's rather than the video's.
  */
-async function stillDimensions(path: string): Promise<{ width: number; height: number } | null> {
+export async function stillDimensions(path: string): Promise<{ width: number; height: number } | null> {
   try {
     const meta = await sharp(path).metadata();
     return displayDimensions(meta.width, meta.height, meta.orientation);
@@ -763,7 +860,7 @@ export async function exifFactsOf(path: string): Promise<ExifFacts> {
  * A video's place and camera from its own MP4/MOV tags, which exifr does not read. Read from the
  * original, so a lighter copy goes up with what the file it was made from says.
  */
-async function videoFactsOf(path: string): Promise<ExifFacts> {
+export async function videoFactsOf(path: string): Promise<ExifFacts> {
   const tags = await readVideoTags(path);
   const facts: ExifFacts = {};
   if (tags.latitude !== undefined && tags.longitude !== undefined) {
@@ -871,7 +968,8 @@ async function uploadOne(
     fresh?: boolean;
     /** Called once the library is known not to have the file, just before it is sent. */
     onCleared?: () => void;
-    onProgress?: (sent: number, size: number) => void;
+    /** `read`: the bytes the SDK has read to encrypt, which run ahead of those sent. */
+    onProgress?: (sent: number, size: number, read: number) => void;
     /**
      * Make a lighter copy to upload in its place. The copy made on a first try is kept here and
      * used again by the next, so a retry does not compress twice.
@@ -886,7 +984,7 @@ async function uploadOne(
   if (options.known) return { uid: null, duplicates: [options.known] };
 
   const info = await stat(path);
-  options.onProgress?.(0, info.size);
+  options.onProgress?.(0, info.size, 0);
   const sha1 = await sha1Of(path);
 
   // A file the import's review has just found new is not asked about a second time. The
@@ -946,7 +1044,7 @@ async function uploadOne(
   const sendPath = copy?.path ?? path;
   const sendSize = copy?.size ?? info.size;
   options.onCleared?.();
-  options.onProgress?.(0, sendSize);
+  options.onProgress?.(0, sendSize, 0);
 
   // Dimensions come from whichever side actually opened the file. The shell answered for
   // a video and for the stills sharp has no decoder for; everything else sharp reads
@@ -1008,11 +1106,22 @@ async function uploadOne(
 
   // The SDK wants a web ReadableStream; Node gives us one straight off the disk
   // stream, so a large photo is never buffered in memory.
-  const stream = Readable.toWeb(createReadStream(sendPath)) as any;
-  // The SDK counts what has gone up, a block at a time, thumbnails included.
-  const controller = await uploader.uploadFromStream(stream, thumbnails, (sent: number) =>
-    options.onProgress?.(Math.min(sent, sendSize), sendSize),
+  let read = 0;
+  let sent = 0;
+  const stream = (Readable.toWeb(createReadStream(sendPath)) as ReadableStream<Uint8Array>).pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, out) {
+        read += chunk.byteLength;
+        options.onProgress?.(sent, sendSize, read);
+        out.enqueue(chunk);
+      },
+    }),
   );
+  // The SDK counts what has gone up, a block at a time, thumbnails included.
+  const controller = await uploader.uploadFromStream(stream as any, thumbnails, (done: number) => {
+    sent = Math.min(done, sendSize);
+    options.onProgress?.(sent, sendSize, read);
+  });
   const { nodeUid } = await controller.completion();
   if (copy) rememberCompressedUpload(sha1, nodeUid);
   return { uid: nodeUid, duplicates: [], saved: copy ? copy.sourceSize - copy.size : undefined, lighter: !!copy };
@@ -1447,11 +1556,20 @@ async function drain(photos: any): Promise<void> {
           }
           const item = status.items[group.itemOf?.get(file) ?? group.startIndex + i];
           if (abort.signal.aborted) return;
+          if (group.fromDrive && dropStates.get(file)?.state === "withdrawn") {
+            item.status = "skipped";
+            item.error = "saved over again";
+            status.skipped++;
+            return;
+          }
+          if (group.fromDrive) noteDropState(file, { state: "uploading" });
           const fileStarted = Date.now();
           item.status = "uploading";
-          const progress = (sent: number, size: number) => {
+          let compressed = false;
+          const progress = (sent: number, size: number, read: number) => {
             item.sent = sent;
             item.size = size;
+            advanceShare(item, transferShare(compressed, read, sent, size));
           };
           const videos = group.related?.get(file) ?? [];
           const video = videos[0];
@@ -1465,6 +1583,8 @@ async function drain(photos: any): Promise<void> {
             ? {
                 onProgress: (value: number) => {
                   item.compressing = value;
+                  compressed = true;
+                  advanceShare(item, compressShare(value));
                 },
                 keepOriginal:
                   group.fromDrive && process.platform === "linux"
@@ -1493,6 +1613,7 @@ async function drain(photos: any): Promise<void> {
                     fresh: attempt++ === 0 && group.fresh?.has(file),
                     onCleared: () => {
                       cleared = true;
+                      item.compressing = undefined;
                     },
                     extraTags: video ? [PhotoTag.LivePhotos] : [],
                     onProgress: progress,
@@ -1551,6 +1672,7 @@ async function drain(photos: any): Promise<void> {
             // Gone only once the photo is in the library, uploaded now or already there.
             // A failed one stays staged, since a move into the drive has already deleted
             // the original, and the host uploads it again at the next unlock.
+            if (group.fromDrive) noteDropState(file, item.status !== "failed" && mainUid ? { state: "done", uid: mainUid } : { state: "failed" });
             if (group.fromDrive && item.status !== "failed") await discardStaged(file);
             // An unpacked export's copy is only ever a copy: gone as soon as it is used,
             // so a large export never holds the disk for longer than it must.
@@ -1585,9 +1707,10 @@ async function drain(photos: any): Promise<void> {
               else joined = !afterAnother && !kept.any;
             }
             item.status = "uploading";
-            const progress = (sent: number, size: number) => {
+            const progress = (sent: number, size: number, read: number) => {
               item.sent = sent;
               item.size = size;
+              advanceShare(item, transferShare(false, read, sent, size));
             };
             const key = frameKey(video);
             let attempt = 0;
@@ -1762,7 +1885,7 @@ export function startUpload(
       group.media = framesForFiles(group.files, media);
       group.compress = true;
       for (const file of group.files) {
-        status.items.push({ name: basename(file), album: group.album, status: "pending" });
+        status.items.push(queuedItem(file, group.album));
       }
       queue.push(group);
     }
@@ -1814,7 +1937,8 @@ export function startDropUpload(
     if (!kept.has(frame)) void rm(frame, { force: true }).catch(() => {});
   }
   for (const file of files) {
-    status.items.push({ name: basename(file), album: group.album, status: "pending" });
+    status.items.push(queuedItem(file, group.album));
+    noteDropState(file, { state: "pending" });
   }
   queue.push(group);
   status.total = status.items.length;
@@ -2472,7 +2596,7 @@ export function confirmImport(
       files.push(item.file);
       itemOf.set(item.file, status.items.length);
       rowOf.set(item.file, status.items.length);
-      status.items.push({ name: basename(item.file), album, status: "pending" });
+      status.items.push(queuedItem(item.file, album));
       const videos = liveVideosOf(item);
       if (videos.length > 0) {
         if (live) related.set(item.file, videos);
@@ -2481,7 +2605,7 @@ export function confirmImport(
       for (const video of videos) {
         itemOf.set(video, status.items.length);
         rowOf.set(video, status.items.length);
-        status.items.push({ name: basename(video), album, status: "pending" });
+        status.items.push(queuedItem(video, album));
       }
     }
     const every = list.flatMap((item) => [item.file, ...liveVideosOf(item)]);

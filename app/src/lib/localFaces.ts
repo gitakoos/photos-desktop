@@ -126,6 +126,14 @@ export function inTimelineOrder(uids: string[], order: Map<string, number>): str
   return uids.filter((u) => order.has(u)).sort((a, b) => order.get(a)! - order.get(b)!);
 }
 
+/** The unnamed groups still in enough timeline photos to be offered for naming; the phone gates on the same count. */
+export function nameableInTimeline<T extends { uids: string[] }>(groups: T[]): T[] {
+  return groups.filter((g) => g.uids.length >= MIN_PHOTOS_TO_NAME_GROUP);
+}
+
+/** The sidecar's MIN_FACES_TO_SHOW_PERSON, held to it by a test: the sidecar's module does not load here. */
+export const MIN_PHOTOS_TO_NAME_GROUP = 2;
+
 /**
  * The status line under the switch, as a key and its values; null when there is nothing to say. A
  * line with `count` takes the plural form for it, and `more` is said after it.

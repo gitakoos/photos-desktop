@@ -604,7 +604,7 @@ describe("listing a zip of My files", () => {
     nodes.push({ uid: "z1", name: "Backup.ZIP", type: "file", size: 9 }, { uid: "z2", name: "backup.7z", type: "file", size: 9 });
     return nodes;
   };
-  const listing = { entries: [{ path: "a.txt", size: 1, compressedSize: 1, modifiedMs: null, folder: false }], total: 1, truncated: false };
+  const listing = { entries: [{ path: "a.txt", size: 1, compressedSize: 1, modifiedMs: null, folder: false, encrypted: false, readable: true }], total: 1, truncated: false };
 
   it("reads a zip's entries through the zip reader", async () => {
     const asked: string[] = [];
@@ -685,7 +685,7 @@ describe("uploading into My files", () => {
   it("sends empty files, long and accented names, and a large file a piece at a time", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pfp-myfiles-odd-"));
     temps.push(dir);
-    const long = `${"Árvíztűrő tükörfúrógép ".repeat(8).trim()}.txt`;
+    const long = `${"Árvíztűrő tükörfúrógép ".repeat(7).trim()}.txt`; // 227 bytes: Linux allows 255 per name
     writeFileSync(join(dir, "empty.txt"), "");
     writeFileSync(join(dir, long), "ok");
     writeFileSync(join(dir, "big.iso"), Buffer.alloc(4 * 1024 * 1024, 7));
@@ -777,6 +777,34 @@ describe("uploading into My files", () => {
     expect(b.uploadStatus()).toMatchObject({ total: 2, done: 2, failed: 0, bytesDone: 2 });
     expect(b.uploadStatus().items.map((i) => i.status)).toEqual(["done", "done"]);
     expect(client.calls.sent.map((s) => s.name)).toEqual(["a.txt", "flaky.txt"]);
+  });
+
+  it("sends a video again on a retry with the length the host read for it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pfp-myfiles-retrymedia-"));
+    temps.push(dir);
+    writeFileSync(join(dir, "film.mkv"), "v");
+    const client = fakeDrive(tree());
+    const upload = client.getFileUploader;
+    const written: unknown[] = [];
+    let refuse = true;
+    client.getFileUploader = async (parentUid: string, name: string, metadata?: any) => {
+      written.push(metadata?.additionalMetadata);
+      if (refuse) throw new Error("network");
+      return upload(parentUid, name, metadata);
+    };
+    const b = browser(client);
+    const path = join(dir, "film.mkv");
+    await b.startUpload("f2", [path], {}, { [path]: { width: 1920, height: 1080, durationSec: 60.5 } });
+    await waitFor(() => !b.uploadStatus().running);
+    refuse = false;
+
+    b.retryUpload();
+    await waitFor(() => !b.uploadStatus().running);
+
+    expect(written).toEqual([
+      { Media: { Width: 1920, Height: 1080, Duration: 60.5 } },
+      { Media: { Width: 1920, Height: 1080, Duration: 60.5 } },
+    ]);
   });
 
   it("starts nothing on a retry with nothing failed", async () => {
@@ -1432,6 +1460,22 @@ describe("uploadLocalFile under its own name", () => {
     expect(seen.revisions).toEqual(["v~f"]);
     expect(seen.names).toEqual([]);
     expect(seen.asked).toBe(0);
+  });
+
+  it("writes a video's size and length the host read, as a Photos upload does", async () => {
+    const { client, seen } = exactClient();
+
+    await uploadLocalFile(client, () => null, "v~p", localFile(), { media: { width: 3840, height: 2160, durationSec: 2453.984 }, signal: new AbortController().signal, progress: () => {} });
+
+    expect(seen.metadata[0].additionalMetadata).toEqual({ Media: { Width: 3840, Height: 2160, Duration: 2453.984 } });
+  });
+
+  it("writes no media block for a file the host said nothing about", async () => {
+    const { client, seen } = exactClient();
+
+    await uploadLocalFile(client, () => null, "v~p", localFile(), { signal: new AbortController().signal, progress: () => {} });
+
+    expect(seen.metadata[0]).not.toHaveProperty("additionalMetadata");
   });
 
   it("takes a free name and leaves drafts alone without exact", async () => {

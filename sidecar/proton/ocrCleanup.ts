@@ -38,6 +38,8 @@ export const MERGE_OVERLAP_RATIO = 0.6;
 export const SAME_LINE_BAND_RATIO = 0.6;
 /** Share of the shorter run's length two readings share along the line to be one run. */
 export const SAME_RUN_SPAN_RATIO = 0.5;
+/** Overlap along the line, as a share of the shorter run's height, that makes two runs of one line meet. */
+export const SEAM_OVERLAP_RATIO = 0.4;
 /** Confidence a reading needs before it is shown at all. */
 export const MIN_READ_CONFIDENCE = 0.5;
 /** Longest reading held to the short-text bar, in letters and digits. */
@@ -112,7 +114,14 @@ function sameRun(a: Quad, b: Quad): boolean {
   if (quadOverlapRatio(a, b) >= MERGE_OVERLAP_RATIO) return true;
   const along = readingAxis(dominant([a, b]));
   const across = { x: -along.y, y: along.x };
-  return spanOverlapRatio(a, b, across) >= SAME_LINE_BAND_RATIO && spanOverlapRatio(a, b, along) >= SAME_RUN_SPAN_RATIO;
+  if (spanOverlapRatio(a, b, across) < SAME_LINE_BAND_RATIO) return false;
+  return spanOverlapRatio(a, b, along) >= SAME_RUN_SPAN_RATIO || sharedAlong(a, b, along) >= SEAM_OVERLAP_RATIO * Math.min(quadHeight(a), quadHeight(b));
+}
+
+function sharedAlong(a: Quad, b: Quad, d: Point): number {
+  const [as, ae] = spanAlong(a, d);
+  const [bs, be] = spanAlong(b, d);
+  return Math.min(ae, be) - Math.max(as, bs);
 }
 
 function fused(parts: TextBlock[]): TextBlock {
@@ -124,10 +133,10 @@ function fused(parts: TextBlock[]): TextBlock {
       spanAlong(p.quad, across)[0] - spanAlong(q.quad, across)[0] ||
       (p.text < q.text ? -1 : p.text > q.text ? 1 : 0),
   );
-  const segments = segmentsOf(ordered);
+  const segments = segmentsOf(ordered, along);
   const characters = segments.reduce((n, s) => n + s.text.length, 0);
   return {
-    text: segments.map((s) => s.text).join(" "),
+    text: segments.map((s, i) => (i > 0 ? s.glue : "") + s.text).join(""),
     confidence:
       characters <= 0
         ? Math.max(...parts.map((p) => p.confidence))
@@ -140,9 +149,11 @@ function fused(parts: TextBlock[]): TextBlock {
   };
 }
 
-/** One entry per distinct piece of text, each with the surer reading of it. */
-function segmentsOf(ordered: TextBlock[]): { text: string; confidence: number }[] {
-  const segments: { text: string; confidence: number }[] = [];
+type Segment = { text: string; confidence: number; quad: Quad; glue: string };
+
+/** One entry per distinct piece of text, each with the surer reading of it and what joins it to the one before. */
+function segmentsOf(ordered: TextBlock[], along: Point): Segment[] {
+  const segments: Segment[] = [];
   for (const part of ordered) {
     const text = part.text.trim();
     if (!text) continue;
@@ -154,12 +165,32 @@ function segmentsOf(ordered: TextBlock[]): { text: string; confidence: number }[
     }
     const widened = segments.findIndex((s) => lower.includes(s.text.toLowerCase()));
     if (widened >= 0) {
-      segments[widened] = { text, confidence: Math.max(segments[widened].confidence, part.confidence) };
+      segments[widened] = { ...segments[widened], text, confidence: Math.max(segments[widened].confidence, part.confidence), quad: part.quad };
       continue;
     }
-    segments.push({ text, confidence: part.confidence });
+    const previous = segments[segments.length - 1];
+    const joint = previous ? seam(previous, text, part.quad, along) : null;
+    if (previous && joint) previous.text = joint.kept;
+    segments.push({ text, confidence: part.confidence, quad: part.quad, glue: joint?.glue ?? " " });
   }
   return segments;
+}
+
+/** Characters both runs read in their shared strip (case-sensitive) are kept once, on the right, restoring a swallowed space. */
+function seam(left: Segment, right: string, rightQuad: Quad, along: Point): { kept: string; glue: string } | null {
+  const [ls, le] = spanAlong(left.quad, along);
+  const [rs, re] = spanAlong(rightQuad, along);
+  const shared = le - rs;
+  if (shared <= EPSILON || re <= le) return null;
+  const widestCharacter = Math.max((le - ls) / left.text.length, (re - rs) / right.length);
+  const most = Math.min(Math.ceil(shared / widestCharacter), left.text.length - 1, right.length - 1);
+  for (let k = most; k >= 1; k--) {
+    if (!left.text.endsWith(right.slice(0, k))) continue;
+    const kept = left.text.slice(0, -k);
+    if (/\s$/.test(kept)) return { kept: kept.trimEnd(), glue: " " };
+    return { kept, glue: /\s/.test(right[k] ?? "") ? "" : " " };
+  }
+  return null;
 }
 
 /** How much of the smaller of two quads the other covers, 0 to 1. */

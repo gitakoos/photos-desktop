@@ -568,9 +568,11 @@ pub(crate) mod ff {
         let streams = read["streams"].as_array().unwrap_or(&empty);
         let video = streams.iter().find(|s| s["codec_type"] == "video");
         let audio = streams.iter().find(|s| s["codec_type"] == "audio");
+        let audio_tracks = streams.iter().filter(|s| s["codec_type"] == "audio").count();
+        let subtitle_tracks = streams.iter().filter(|s| s["codec_type"] == "subtitle").count();
         let Some(video) = video else {
             return json!({ "width": 0, "height": 0, "fps": 0.0, "durationMs": 0, "videoBitrate": 0, "audioBitrate": 0,
-                "hasAudio": audio.is_some(), "codec": "other", "hdr": false, "transfer": "sdr", "primaries": "",
+                "hasAudio": audio.is_some(), "audioTracks": audio_tracks, "subtitleTracks": subtitle_tracks, "codec": "other", "hdr": false, "transfer": "sdr", "primaries": "",
                 "bitDepth": 8, "dolbyVisionOnly": false, "rotation": 0, "size": size });
         };
         let fps = match rate(video.get("avg_frame_rate")) {
@@ -617,6 +619,8 @@ pub(crate) mod ff {
             "videoBitrate": number(video.get("bit_rate")).unwrap_or(0.0) as u64,
             "audioBitrate": audio.and_then(|a| number(a.get("bit_rate"))).unwrap_or(0.0) as u64,
             "hasAudio": audio.is_some(),
+            "audioTracks": audio_tracks,
+            "subtitleTracks": subtitle_tracks,
             "codec": codec,
             "hdr": transfer != "sdr",
             "transfer": transfer,
@@ -1052,6 +1056,22 @@ mod ff_tests {
         assert_eq!(p["dolbyVisionOnly"], false);
         assert_eq!(p["rotation"], 270);
         assert_eq!(p["size"], 99);
+    }
+
+    #[test]
+    fn a_probe_counts_the_sound_and_subtitle_tracks() {
+        let read = json!({
+            "streams": [
+                { "codec_type": "video", "codec_name": "h264", "width": 640, "height": 360 },
+                { "codec_type": "audio", "codec_name": "aac" },
+                { "codec_type": "subtitle", "codec_name": "subrip" },
+                { "codec_type": "audio", "codec_name": "ac3" }
+            ],
+            "format": { "duration": "5" }
+        });
+        let p = probe_from(&read, 1);
+        assert_eq!(p["audioTracks"], 2);
+        assert_eq!(p["subtitleTracks"], 1);
     }
 
     #[test]

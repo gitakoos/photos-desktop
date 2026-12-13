@@ -28,7 +28,7 @@ import { useT } from "../lib/i18n";
 import type { LabelUsage } from "../lib/labelQuery";
 import { LabelChip } from "./FilterPanel";
 import { stillMotion, useLeaving } from "../hooks/useLeaving";
-import logo from "../assets/applogo.png";
+import { useAppLogo } from "../lib/seasonalLogo";
 
 /** Something narrowing the photos, shown in the search: a date, a type, a category, a person
  *  or a label. */
@@ -119,6 +119,7 @@ export const TopStrip = forwardRef<
   searchRef,
 ) {
   const t = useT();
+  const appLogo = useAppLogo();
   // The name shows whole or not at all: a narrow strip would otherwise cut it to its
   // first letter. The brand's width comes from the strip, never from what it holds, so
   // hiding the name cannot change the width this measures.
@@ -132,8 +133,10 @@ export const TopStrip = forwardRef<
       const width = brand.querySelector<HTMLElement>(".g-strip-name")?.getBoundingClientRect().width ?? 0;
       if (width > 0) nameWidth.current = width;
       const logo = brand.querySelector<HTMLElement>(".g-strip-logo")?.getBoundingClientRect().width ?? 0;
-      const gap = parseFloat(getComputedStyle(brand).columnGap) || 0;
-      setNameFits(brand.clientWidth >= logo + gap + nameWidth.current);
+      const style = getComputedStyle(brand);
+      const gap = parseFloat(style.columnGap) || 0;
+      const room = brand.clientWidth - (parseFloat(style.paddingLeft) || 0);
+      setNameFits(room >= logo + gap + nameWidth.current);
     };
     const observer = new ResizeObserver(check);
     observer.observe(brand);
@@ -157,7 +160,7 @@ export const TopStrip = forwardRef<
   return (
     <header className="g-strip" data-tauri-drag-region>
       <span className="g-strip-brand" ref={brandRef} data-tauri-drag-region>
-        <img className="g-strip-logo" src={logo} alt="" draggable={false} />
+        <img className={`g-strip-logo ${appLogo.className}`} src={appLogo.src} alt="" draggable={false} />
         {nameFits && (
           <span className="g-strip-name" data-tauri-drag-region>
             Photos for Proton
