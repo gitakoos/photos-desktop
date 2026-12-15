@@ -1,8 +1,17 @@
 <p align="center">
-  <img src="docs/logo.png" alt="Photos for Proton" width="96" />
+  <a href="https://www.photosforproton.eu"><img src="docs/banner.png" alt="Photos for Proton on a phone and a desktop" width="100%" /></a>
 </p>
 
-<h1 align="center">Photos for Proton desktop</h1>
+<p align="center">
+  <a href="https://github.com/gitakoos/proton-photos/releases/latest"><img src="https://img.shields.io/badge/Download-Android-8B7CFF?style=for-the-badge&logo=android&logoColor=white" alt="Download for Android" /></a>
+  <a href="https://github.com/gitakoos/photos-desktop/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-8B7CFF?style=for-the-badge" alt="Download for Windows, Linux and macOS" /></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/gitakoos/proton-photos">Android app</a> ·
+  <a href="https://github.com/gitakoos/photos-desktop">Desktop app</a> ·
+  <a href="https://www.photosforproton.eu">www.photosforproton.eu</a>
+</p>
 
 <p align="center">
   End-to-end encrypted photo backup and browsing for your Proton Drive Photos library.<br />
@@ -12,7 +21,7 @@
 
 <p align="center">
   <a href="https://github.com/gitakoos/photos-desktop/releases/latest"><img src="https://img.shields.io/github/v/release/gitakoos/photos-desktop?label=release&color=blue" alt="Release" /></a>
-  <a href="https://github.com/gitakoos/photos-desktop/releases"><img src="https://img.shields.io/github/downloads/gitakoos/photos-desktop/total?label=downloads&color=8B7CFF" alt="Downloads" /></a>
+  <a href="https://github.com/gitakoos/photos-desktop/releases"><img src="https://img.shields.io/github/downloads/gitakoos/photos-desktop/total?label=all%20downloads&color=8B7CFF" alt="Downloads" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-green" alt="License" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-orange" alt="Windows 10 and 11" />
   <img src="https://img.shields.io/badge/macOS-13.5%2B-orange" alt="macOS 13.5 or newer" />
@@ -22,11 +31,6 @@
 
 <p align="center">
   <a href="https://www.buymeacoffee.com/akoos"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-100f0f?logo=buymeacoffee&logoColor=FFDD00" alt="Buy me a coffee" /></a>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/timeline.png" alt="The timeline" width="49%" />
-  <img src="docs/screenshots/albums.png" alt="Albums" width="49%" />
 </p>
 
 ## Features
