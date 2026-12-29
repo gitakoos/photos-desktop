@@ -41,6 +41,15 @@ describe("the selection bar's order", () => {
     expect(keys(["trash", "hide", "download", "addToAlbum"])).toEqual(["addToAlbum", "download", "hide", "trash"]);
   });
 
+  it("puts Share after Add to album and before the rest of the organize actions", () => {
+    expect(keys(["labels", "share", "addToAlbum", "download"])).toEqual([
+      "addToAlbum",
+      "share",
+      "labels",
+      "download",
+    ]);
+  });
+
   it("puts Restore first and Delete forever last in the trash", () => {
     expect(keys(["deleteForever", "restore"])).toEqual(["restore", "deleteForever"]);
   });

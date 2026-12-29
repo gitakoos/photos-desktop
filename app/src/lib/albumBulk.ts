@@ -32,6 +32,7 @@ export type AlbumFacts = {
 
 /** The actions a selection of albums is offered; each one only when it applies to every album picked. */
 export type AlbumBulkOffer = {
+  share: boolean;
   delete: boolean;
   leave: boolean;
   hide: boolean;
@@ -41,6 +42,7 @@ export type AlbumBulkOffer = {
 };
 
 const NOTHING: AlbumBulkOffer = {
+  share: false,
   delete: false,
   leave: false,
   hide: false,
@@ -59,6 +61,9 @@ export function albumBulkOffer(albums: readonly AlbumFacts[]): AlbumBulkOffer {
   const owned = albums.every((a) => !a.sharedWithMe);
   const allOffline = albums.every((a) => a.offline);
   return {
+    // Sharing is the owner's, like deleting. The Albums view lists the owner's albums today, but
+    // keeping the same gate here means a mixed or shared-with-you selection never reaches a write.
+    share: owned,
     delete: owned,
     leave: albums.every((a) => !!a.sharedWithMe),
     hide: true,
@@ -78,25 +83,41 @@ export function keepShown(selected: ReadonlySet<string>, shown: readonly string[
 export type InTurnResult<T> = {
   ok: { uid: string; value: T }[];
   failed: { uid: string; error: unknown }[];
+  /** Items after an answer that stopped the run; absent when every item was attempted. */
+  unattempted?: string[];
 };
+
+export type InTurnOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
 
 /**
  * Runs `step` over the albums one at a time. Each album is its own request on the server, and one
- * that fails leaves the rest to run. `onProgress` hears after each album how many are done.
+ * that fails leaves the rest to run unless `stopWhen` asks to stop. `onProgress` hears after each
+ * attempted album how many are done.
  */
 export async function runInTurn<T>(
   uids: readonly string[],
   step: (uid: string) => Promise<T>,
   onProgress?: (progress: { done: number; failed: number; total: number }) => void,
+  stopWhen?: (outcome: InTurnOutcome<T>) => boolean,
 ): Promise<InTurnResult<T>> {
   const result: InTurnResult<T> = { ok: [], failed: [] };
-  for (const uid of uids) {
+  for (let i = 0; i < uids.length; i++) {
+    const uid = uids[i];
+    let outcome: InTurnOutcome<T>;
     try {
-      result.ok.push({ uid, value: await step(uid) });
+      const value = await step(uid);
+      result.ok.push({ uid, value });
+      outcome = { ok: true, value };
     } catch (error) {
       result.failed.push({ uid, error });
+      outcome = { ok: false, error };
     }
     onProgress?.({ done: result.ok.length + result.failed.length, failed: result.failed.length, total: uids.length });
+    if (stopWhen?.(outcome)) {
+      const unattempted = uids.slice(i + 1);
+      if (unattempted.length > 0) result.unattempted = unattempted;
+      break;
+    }
   }
   return result;
 }

@@ -396,6 +396,7 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
     session.setPublicLink(String(p.uid), { customPassword: p.customPassword, expiration: p.expiration, role: p.role }),
   removePublicLink: (p) => session.removePublicLink(String(p.uid)),
   invitePeople: (p) => session.invitePeople(String(p.uid), p.emails, p.role ?? "viewer", p.message),
+  shareAlbum: (p, signal) => session.shareAlbum(String(p.uid), p.emails, p.role ?? "viewer", p.message, signal),
   setPersonRole: (p) => session.setPersonRole(String(p.uid), p.email, p.role),
   resendInvitation: (p) => session.resendInvitation(String(p.uid), p.invitationUid),
   setEditorsCanShare: (p) => session.setEditorsCanShare(String(p.uid), p.on),

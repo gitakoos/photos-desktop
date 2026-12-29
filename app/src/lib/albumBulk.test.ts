@@ -29,6 +29,7 @@ const guest = (uid: string, photoCount = 3) => ({ uid, photoCount, offline: fals
 describe("albumBulkOffer", () => {
   it("offers nothing for an empty selection", () => {
     expect(albumBulkOffer([])).toEqual({
+      share: false,
       delete: false,
       leave: false,
       hide: false,
@@ -40,6 +41,7 @@ describe("albumBulkOffer", () => {
 
   it("offers delete, hide, download and keeping offline for own albums", () => {
     expect(albumBulkOffer([own("a"), own("b")])).toEqual({
+      share: true,
       delete: true,
       leave: false,
       hide: true,
@@ -51,12 +53,14 @@ describe("albumBulkOffer", () => {
 
   it("offers leave and not delete when every album was shared with the user", () => {
     const offer = albumBulkOffer([guest("a"), guest("b")]);
+    expect(offer.share).toBe(false);
     expect(offer.leave).toBe(true);
     expect(offer.delete).toBe(false);
   });
 
   it("offers neither delete nor leave for a mix of own and shared albums", () => {
     const offer = albumBulkOffer([own("a"), guest("b")]);
+    expect(offer.share).toBe(false);
     expect(offer.delete).toBe(false);
     expect(offer.leave).toBe(false);
     expect(offer.hide).toBe(true);
@@ -134,6 +138,21 @@ describe("runInTurn", () => {
       { done: 1, failed: 1, total: 2 },
       { done: 2, failed: 1, total: 2 },
     ]);
+  });
+
+  it("stops when told and hands back the albums not attempted", async () => {
+    const seen: string[] = [];
+    const run = await runInTurn(
+      ["a", "b", "c", "d"],
+      async (uid) => {
+        seen.push(uid);
+        return uid;
+      },
+      undefined,
+      (outcome) => outcome.ok && outcome.value === "b",
+    );
+    expect(seen).toEqual(["a", "b"]);
+    expect(run.unattempted).toEqual(["c", "d"]);
   });
 
   it("does nothing for no albums", async () => {

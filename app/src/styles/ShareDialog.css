@@ -257,6 +257,118 @@
   gap: 6px;
 }
 
+/* Sharing several albums: the invitation card only, with the selected albums kept visible. */
+.bs-albums {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 92px;
+  margin-bottom: 12px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.bs-album {
+  max-width: 100%;
+  padding: 4px 9px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--line-soft);
+  color: var(--fg-dim);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.bs-policy,
+.bs-note {
+  margin: 8px 2px 0;
+  color: var(--fg-dim);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.bs-policy {
+  color: var(--fg-primary);
+}
+.bs-message {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 13px;
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+.bs-message .sh-message {
+  width: 100%;
+  box-sizing: border-box;
+}
+.bs-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+  margin-top: 16px;
+}
+.bs-progress {
+  position: relative;
+  height: 30px;
+  margin-top: 12px;
+  overflow: hidden;
+  border-radius: 9px;
+  background: var(--line-soft);
+}
+.bs-progress span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--accent-wash);
+  transition: width 180ms ease;
+}
+.bs-progress b {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 100%;
+  color: var(--fg-dim);
+  font-size: 12px;
+  font-weight: 500;
+}
+.bs-result h4 {
+  margin: 0 0 10px;
+  color: var(--fg-primary);
+  font-size: 14px;
+}
+.bs-result > ul {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--fg-dim);
+  font-size: 12.5px;
+}
+.bs-result-failedRecipients,
+.bs-result-failedAlbums,
+.bs-result-skippedAlbums,
+.bs-result-locked {
+  color: color-mix(in srgb, var(--status-pending) 72%, var(--fg-primary));
+}
+.bs-attention {
+  margin-top: 13px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--line-soft);
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+.bs-attention > span {
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+.bs-attention ul {
+  max-height: 88px;
+  margin: 6px 0 0;
+  padding-left: 18px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
 /* A quiet text action; red where it undoes something. */
 .sh-textbtn {
   padding: 4px 2px;

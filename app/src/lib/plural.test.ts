@@ -23,9 +23,29 @@
 import { describe, expect, it } from "vitest";
 import { pluralKey } from "./plural";
 import { cs } from "./locales/cs";
+import { de } from "./locales/de";
 import { en } from "./locales/en";
+import { es } from "./locales/es";
+import { fr } from "./locales/fr";
+import { hu } from "./locales/hu";
+import { it as itLocale } from "./locales/it";
+import { nl } from "./locales/nl";
 import { pl } from "./locales/pl";
+import { sk } from "./locales/sk";
 import { sl } from "./locales/sl";
+
+const locales = { en, cs, de, es, fr, hu, it: itLocale, nl, pl, sk, sl };
+const bulkShareCounts = [
+  "bulkShare.title",
+  "bulkShare.invited",
+  "bulkShare.promoted",
+  "bulkShare.unchanged",
+  "bulkShare.keptHigher",
+  "bulkShare.locked",
+  "bulkShare.failedRecipients",
+  "bulkShare.failedAlbums",
+  "bulkShare.skippedAlbums",
+];
 
 describe("the plural form a count takes", () => {
   it("is the one form for a single item in English", () => {
@@ -82,5 +102,24 @@ describe("the plural form a count takes", () => {
 
   it("falls back to the other form when the dictionary lacks the one the language asks for", () => {
     expect(pluralKey({ "x.other": "x" }, "cs", "x", 3)).toBe("x.other");
+  });
+
+  it("has every bulk-share count form its language uses", () => {
+    const missing: string[] = [];
+    for (const [lang, dict] of Object.entries(locales)) {
+      const forms = new Intl.PluralRules(lang).resolvedOptions().pluralCategories;
+      for (const base of bulkShareCounts) {
+        for (const form of forms) {
+          const key = `${base}.${form}`;
+          if (!(key in dict)) missing.push(`${lang}: ${key}`);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it("words five shared albums with the integer plural form in Czech and Slovak", () => {
+    expect(cs[pluralKey(cs, "cs", "bulkShare.title", 5)]).toBe("Sdílet {count} alb");
+    expect(sk[pluralKey(sk, "sk", "bulkShare.title", 5)]).toBe("Zdieľať {count} albumov");
   });
 });

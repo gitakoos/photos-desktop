@@ -30,6 +30,7 @@ export const SELECTION_BAR_ORDER = [
   "unhide",
   "mergePeople",
   "addToAlbum",
+  "share",
   "labels",
   "editDate",
   "editPlace",
