@@ -33,7 +33,6 @@ import {
   useEffect,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { rpc } from "../lib/rpc";
@@ -41,8 +40,8 @@ import { useT } from "../lib/i18n";
 import { locale } from "../lib/format";
 import { fileIconOf } from "../lib/filePreview";
 import { backdropClose } from "../lib/backdrop";
+import { dialogKeyAction } from "../lib/dialogKeys";
 import {
-  MAX_INVITEES,
   MAX_INVITE_MESSAGE_LENGTH,
   MAX_LINK_PASSWORD_LENGTH,
   expiryAllowed,
@@ -50,11 +49,15 @@ import {
   fromDateField,
   initialOf,
   shareErrorKey,
-  splitAddresses,
   toDateField,
 } from "../lib/share";
 import { Confirm } from "./Confirm";
 import { ContextMenu, type MenuAction } from "./ContextMenu";
+import {
+  ShareInviteField,
+  ShareInviteRoleMenu,
+  useShareInviteField,
+} from "./ShareInviteField";
 import {
   CalendarIcon,
   ChevronDownIcon,
@@ -109,7 +112,6 @@ export type SharingInfo = {
 };
 
 type Menu =
-  | { x: number; y: number; of: "invite" }
   | { x: number; y: number; of: "link" }
   | { x: number; y: number; of: "person"; person: SharePerson };
 
@@ -179,9 +181,6 @@ export function ShareDialog({
   const [notice, setNotice] = useState("");
   const [copied, setCopied] = useState(false);
 
-  const [chips, setChips] = useState<string[]>([]);
-  const [draftText, setDraftText] = useState("");
-  const [draftRole, setDraftRole] = useState<Role>("viewer");
   const [message, setMessage] = useState("");
   const [writingMessage, setWritingMessage] = useState(false);
 
@@ -198,6 +197,7 @@ export function ShareDialog({
   const blocked = !online || cutOff;
   const busy = !!pending;
   const locked = busy || blocked;
+  const inviteField = useShareInviteField(locked);
 
   const load = useCallback(
     async (quiet: boolean) => {
@@ -253,18 +253,19 @@ export function ShareDialog({
   // menu or confirmation answers its own keys.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (confirming || replacing) return;
-      if (e.key !== "Escape") {
-        if (!panel.current?.contains(e.target as Node)) e.stopPropagation();
-        return;
-      }
-      if (menu) return;
+      const action = dialogKeyAction(
+        e.key,
+        !!panel.current?.contains(e.target as Node),
+        !!(menu || inviteField.menuOpen || confirming || replacing),
+        true,
+      );
+      if (action === "allow") return;
       e.stopPropagation();
-      onClose();
+      if (action === "close") onClose();
     }
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose, menu, confirming, replacing]);
+  }, [onClose, menu, inviteField.menuOpen, confirming, replacing]);
 
   const copy = useCallback(
     async (url: string) => {
@@ -356,47 +357,15 @@ export function ShareDialog({
     updateLink({ expiration: fromDateField(draftExpiry) }, () => setEditing(null), "saveExpiry");
   }
 
-  /** Adds the addresses in `text` to the chips; what is not an address stays in the field. */
-  function absorb(text: string): { emails: string[]; ok: boolean } {
-    const { emails, invalid } = splitAddresses(text);
-    const known = new Set(chips.map((c) => c.toLowerCase()));
-    const merged = [...chips, ...emails.filter((e) => !known.has(e.toLowerCase()))];
-    setChips(merged);
-    setDraftText(invalid.join(", "));
-    if (invalid.length > 0) setError(t("share.badEmail"));
-    else if (error === t("share.badEmail")) setError("");
-    return { emails: merged, ok: invalid.length === 0 };
-  }
-
   function invite() {
-    const { emails, ok } = absorb(draftText);
-    if (!ok || emails.length === 0) return;
-    if (emails.length > MAX_INVITEES) {
-      setError(t("share.tooMany", { max: MAX_INVITEES }));
-      return;
-    }
+    const emails = inviteField.collect();
+    if (!emails) return;
     const note = message.trim();
-    void run("invitePeople", { emails, role: draftRole, ...(note ? { message: note } : {}) }, () => {
-      setChips([]);
+    void run("invitePeople", { emails, role: inviteField.role, ...(note ? { message: note } : {}) }, () => {
+      inviteField.clear();
       setMessage("");
       setWritingMessage(false);
     });
-  }
-
-  function onDraftKey(e: ReactKeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      if (draftText.trim()) absorb(draftText);
-      else if (chips.length > 0) invite();
-    } else if (e.key === "Backspace" && !draftText && chips.length > 0) {
-      setChips(chips.slice(0, -1));
-    }
-  }
-
-  // A separator typed, or a list pasted: what is complete becomes chips.
-  function onDraftChange(value: string) {
-    if (/[,;\n]/.test(value) || value.length - draftText.length > 1) absorb(value);
-    else setDraftText(value);
   }
 
   const roleLabel = (role: string | undefined): string =>
@@ -416,14 +385,6 @@ export function ShareDialog({
         : "";
 
   function menuActions(open: Menu): MenuAction[] {
-    if (open.of === "invite") {
-      return (["viewer", "editor"] as Role[]).map((r) => ({
-        key: r,
-        label: roleLabel(r),
-        checked: draftRole === r,
-        onSelect: () => setDraftRole(r),
-      }));
-    }
     if (open.of === "link") {
       return linkRoles.map((r) => ({
         key: r,
@@ -537,54 +498,9 @@ export function ShareDialog({
 
           {ready && info && (
             <>
-              <div
-                className={`sh-field${locked ? " off" : ""}`}
-                onClick={(e) => e.currentTarget.querySelector("input")?.focus()}
-              >
-                {chips.map((chip) => (
-                  <span className="sh-chip" key={chip.toLowerCase()}>
-                    <span className="sh-chiptext">{chip}</span>
-                    <button
-                      className="sh-chipx"
-                      disabled={locked}
-                      aria-label={t("share.remove")}
-                      onClick={() => setChips(chips.filter((c) => c !== chip))}
-                    >
-                      <CloseIcon size={12} />
-                    </button>
-                  </span>
-                ))}
-                <input
-                  className="sh-fieldinput"
-                  type="text"
-                  inputMode="email"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={draftText}
-                  placeholder={chips.length ? "" : t("share.emailsPlaceholder")}
-                  aria-label={t("share.emailsPlaceholder")}
-                  disabled={locked}
-                  onChange={(e) => onDraftChange(e.currentTarget.value)}
-                  onKeyDown={onDraftKey}
-                  onBlur={() => {
-                    if (draftText.trim()) absorb(draftText);
-                  }}
-                />
-                <button
-                  className="sh-rolebtn sh-fieldrole"
-                  disabled={locked}
-                  aria-haspopup="menu"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMenu({ ...below(e), of: "invite" });
-                  }}
-                >
-                  {roleLabel(draftRole)}
-                  <ChevronDownIcon size={14} />
-                </button>
-              </div>
+              <ShareInviteField invite={inviteField} disabled={locked} onEnter={invite} />
 
-              {(chips.length > 0 || draftText.trim() !== "") && (
+              {(inviteField.chips.length > 0 || inviteField.draftText.trim() !== "") && (
                 <div className="sh-compose">
                   {writingMessage ? (
                     <textarea
@@ -848,12 +764,12 @@ export function ShareDialog({
           </section>
         )}
 
-        {error && (
+        {(inviteField.problem || error) && (
           <p className="sh-error" role="alert">
-            {error}
+            {inviteField.problem || error}
           </p>
         )}
-        {notice && !error && (
+        {notice && !error && !inviteField.problem && (
           <p className="sh-notice" role="status">
             {notice}
           </p>
@@ -866,6 +782,8 @@ export function ShareDialog({
 
         {menu && <ContextMenu x={menu.x} y={menu.y} align="end" actions={menuActions(menu)} onClose={() => setMenu(null)} />}
       </div>
+
+      <ShareInviteRoleMenu invite={inviteField} />
 
       {confirming === "link" && (
         <Confirm

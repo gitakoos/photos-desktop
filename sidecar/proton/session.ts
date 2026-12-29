@@ -350,7 +350,9 @@ import {
   setEditorsCanShare as runSetEditorsCanShare,
   setPersonRole as runSetPersonRole,
   setPublicLink as runSetPublicLink,
+  shareAlbum as runShareAlbum,
   stopSharing as runStopSharing,
+  type AlbumShareResult,
   type Invitation,
   type PublicLinkOptions,
   type SharingInfo,
@@ -5465,6 +5467,17 @@ export class ProtonSession {
 
   async invitePeople(uid: string, emails: unknown, role: unknown, message?: unknown): Promise<SharingInfo> {
     return runInvitePeople(await this.shareWriteClient(uid), uid, emails, role, message);
+  }
+
+  /** Adds people to an owned album without lowering anyone whose access is already higher. */
+  async shareAlbum(
+    uid: string,
+    emails: unknown,
+    role: unknown,
+    message?: unknown,
+    signal?: AbortSignal,
+  ): Promise<AlbumShareResult> {
+    return runShareAlbum(await this.shareWriteClient(uid), uid, emails, role, message, signal);
   }
 
   async setPersonRole(uid: string, email: unknown, role: unknown): Promise<SharingInfo> {

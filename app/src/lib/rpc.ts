@@ -102,6 +102,8 @@ const TIMEOUT_MS: Record<string, number> = {
   addPhotosToAlbum: 15 * MINUTE,
   removePhotosFromAlbum: 15 * MINUTE,
   deleteAlbum: 15 * MINUTE,
+  // One album, but every selected recipient is looked up and changed in turn.
+  shareAlbum: 15 * MINUTE,
 
   // Opening the account: the saved session, then the account keys. Giving up early here
   // costs the user their password a second time, so it is the most generous of the lot.

@@ -326,7 +326,7 @@ fn classified(method: &str) -> Option<Priority> {
         "renamePhoto" | "trashPhotos" | "restorePhotos"
         | "deletePhotosForever" | "emptyTrash" | "setFavorite" | "createAlbum" | "renameAlbum"
         | "deleteAlbum" | "setAlbumCover" | "addPhotosToAlbum" | "removePhotosFromAlbum"
-        | "acceptInvitation" | "declineInvitation" | "invitePeople" | "removePerson"
+        | "acceptInvitation" | "declineInvitation" | "invitePeople" | "shareAlbum" | "removePerson"
         | "setPersonRole" | "resendInvitation" | "setEditorsCanShare"
         | "setPublicLink" | "removePublicLink" | "stopSharing" | "pinOffline" | "unpinOffline" | "offlineAlbumSet"
         | "unpinAllOffline" | "startSaveOriginals" | "startSaveZip" | "cancelSaveZip" | "cancelHydrate" | "saveCloudEdit"
@@ -1658,6 +1658,9 @@ fn deadline_for(method: &str) -> Duration {
         "metaInfo" | "dateEditInfo" => TRANSFER,
         // A made GIF joined and uploaded, which can be tens of megabytes.
         "gifFinish" => TRANSFER,
+        // One album's recipients are looked up and changed in turn; the window waits 15
+        // minutes, so the host must not give up first and take the signed-in session with it.
+        "shareAlbum" => TRANSFER,
         // An edited photo uploaded, then joined to the original's albums or put in its place.
         "saveCloudEdit" => TRANSFER,
         // An edited video uploaded as a new copy, or into My files as a new version or a file beside it.
@@ -5170,6 +5173,7 @@ mod log_tests {
         assert_eq!(deadline_for("listForMount"), long);
         assert_eq!(deadline_for("listTrashed"), long, "a large trash must not cost the session");
         assert_eq!(deadline_for("listTrashedAhead"), long, "nor the same walk read ahead");
+        assert_eq!(deadline_for("shareAlbum"), long, "a large album share must not sign the user out");
         assert!(deadline_for("getPreview") < long);
         assert!(deadline_for("aMethodAddedLater") < long, "an unknown method waits the short one");
     }

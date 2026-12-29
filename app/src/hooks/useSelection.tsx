@@ -50,6 +50,7 @@ import {
   OfflinePinIcon,
   PersonRemoveIcon,
   RefreshIcon,
+  ShareIcon,
   SweepIcon,
   TrashIcon,
   VisibilityIcon,
@@ -479,6 +480,7 @@ export function SelectionBar({
   onRestore,
   onDeleteForever,
   onAddToAlbum,
+  onShare,
   onLabels,
   onEditDate,
   onEditPlace,
@@ -516,6 +518,8 @@ export function SelectionBar({
   onRestore?: () => void;
   onDeleteForever?: () => void;
   onAddToAlbum?: () => void;
+  /** Adds people to the selected owned items without lowering existing access. */
+  onShare?: () => void;
   /** Puts labels on the selection, or takes them off. */
   onLabels?: () => void;
   /** Opens the date editor for the selection. */
@@ -558,6 +562,7 @@ export function SelectionBar({
     add(onRestore, "restore", <RefreshIcon size={18} />, "primary");
     add(onUnhide, "unhide", <VisibilityIcon size={18} />, "primary");
     add(onAddToAlbum, "addToAlbum", <LibraryAddIcon size={18} />);
+    add(onShare, "share", <ShareIcon size={18} />);
     add(onLabels, "labels", <LabelIcon size={18} />);
     add(onEditDate, "editDate", <CalendarIcon size={18} />);
     add(onEditPlace, "editPlace", <PlaceIcon size={18} />);
@@ -581,6 +586,7 @@ export function SelectionBar({
   }, [
     onRestore,
     onAddToAlbum,
+    onShare,
     onLabels,
     onEditDate,
     onEditPlace,

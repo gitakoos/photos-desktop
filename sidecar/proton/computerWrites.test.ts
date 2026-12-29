@@ -133,6 +133,7 @@ describe("writes on a computer's synced folders", () => {
     await expect(session.setPublicLink("v1~notes")).rejects.toThrow(READ_ONLY);
     await expect(session.removePublicLink("v1~notes")).rejects.toThrow(READ_ONLY);
     await expect(session.invitePeople("v1~docs", ["a@example.com"], "viewer")).rejects.toThrow(READ_ONLY);
+    await expect(session.shareAlbum("v1~docs", ["a@example.com"], "viewer")).rejects.toThrow(READ_ONLY);
     await expect(session.setPersonRole("v1~docs", "a@example.com", "editor")).rejects.toThrow(READ_ONLY);
     await expect(session.resendInvitation("v1~docs", "inv")).rejects.toThrow(READ_ONLY);
     await expect(session.setEditorsCanShare("v1~docs", true)).rejects.toThrow(READ_ONLY);

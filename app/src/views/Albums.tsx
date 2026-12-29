@@ -74,6 +74,16 @@ import { AlbumPhotoLossDialog, AlbumPicker, NameDialog } from "../components/Alb
 import { SelectDot } from "../components/SelectDot";
 import { albumAddMessage } from "../lib/albumAdd";
 import { albumBulkOffer, keepShown, photosToDownload, runInTurn, sortDeletes } from "../lib/albumBulk";
+import {
+  bulkShareMayHaveChanged,
+  runBulkShare,
+  summarizeBulkShare,
+  type BulkShareAnswer,
+  type BulkShareProgress,
+  type BulkShareSummary,
+  type BulkShareTarget,
+} from "../lib/bulkShare";
+import { BulkShareDialog, type BulkShareRole } from "../components/BulkShareDialog";
 import { ShareDialog } from "../components/ShareDialog";
 import {
   CalendarIcon,
@@ -808,6 +818,12 @@ export function Albums({
   );
   const [stranded, setStranded] = useState<{ uids: string[]; count: number } | null>(null);
   const [albumRun, setAlbumRun] = useState<{ done: number; failed: number; total: number } | null>(null);
+  const [bulkShareTargets, setBulkShareTargets] = useState<BulkShareTarget[] | null>(null);
+  const [bulkShareProgress, setBulkShareProgress] = useState<BulkShareProgress | null>(null);
+  const [bulkShareSummary, setBulkShareSummary] = useState<BulkShareSummary | null>(null);
+  const bulkShareAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => () => bulkShareAbort.current?.abort(), []);
 
   function askBulk(kind: "delete" | "hide") {
     const uids = shown.filter((a) => listSel.selected.has(a.uid)).map((a) => a.uid);
@@ -936,6 +952,66 @@ export function Albums({
         ? t("albums.bulkPartial", { ok: changed.length, total: uids.length })
         : tn(on ? "albums.bulkOfflineOn" : "albums.bulkOfflineOff", changed.length),
     );
+  }
+
+  function openBulkShare() {
+    const targets = selectedAlbums.map((album) => ({ uid: album.uid, name: album.name }));
+    if (targets.length === 0) return;
+    bulkShareAbort.current?.abort();
+    bulkShareAbort.current = null;
+    setBulkShareProgress(null);
+    setBulkShareSummary(null);
+    setBulkShareTargets(targets);
+  }
+
+  function closeBulkShare() {
+    if (selectionBusy) return;
+    setBulkShareTargets(null);
+    setBulkShareProgress(null);
+    setBulkShareSummary(null);
+  }
+
+  /**
+   * Runs one album RPC at a time. The sidecar owns the access-order rules; this layer only reports
+   * progress and leaves failed, locked or unattempted albums selected so a retry starts there.
+   */
+  async function shareAlbums(emails: string[], role: BulkShareRole, message: string) {
+    const targets = bulkShareTargets;
+    if (!targets) return;
+    const stop = new AbortController();
+    bulkShareAbort.current?.abort();
+    bulkShareAbort.current = stop;
+    setBulkShareSummary(null);
+    setBulkShareProgress({ done: 0, failed: 0, total: targets.length });
+    try {
+      const run = await runBulkShare(
+        targets,
+        (uid) => rpc<BulkShareAnswer>("shareAlbum", { uid, emails, role, message }, { signal: stop.signal }),
+        setBulkShareProgress,
+        stop.signal,
+      );
+      const result = summarizeBulkShare(targets, run);
+      setBulkShareSummary(result);
+      setBulkShareProgress(null);
+
+      const keep = new Set<string>();
+      for (const failed of result.failedAlbums) keep.add(failed.uid);
+      for (const skipped of result.skippedAlbums) keep.add(skipped.uid);
+      for (const { uid, value } of run.ok) {
+        if (value.recipients.some((recipient) => recipient.action === "failed" || recipient.action === "locked")) {
+          keep.add(uid);
+        }
+      }
+      if (keep.size > 0) listSel.setSelected(keep);
+      else listSel.clear();
+      if (bulkShareMayHaveChanged(result)) onChanged?.();
+    } finally {
+      if (bulkShareAbort.current === stop) bulkShareAbort.current = null;
+    }
+  }
+
+  function stopBulkShare() {
+    bulkShareAbort.current?.abort();
   }
 
   const coverUids = useMemo(
@@ -1661,6 +1737,7 @@ export function Albums({
         countKey="albums.countLabel"
         busy={selectionBusy || albumRun !== null}
         onCancel={listSel.clear}
+        onShare={albumOffer.share ? openBulkShare : undefined}
         onDownload={albumOffer.download ? () => void runSelection(downloadAlbums) : undefined}
         onDownloadZip={albumOffer.download ? () => void runSelection(zipAlbums) : undefined}
         onOfflineAdd={albumOffer.offlineAdd ? () => void runSelection(() => offlineAlbums(true)) : undefined}
@@ -1673,6 +1750,12 @@ export function Albums({
           x={listMenu.x}
           y={listMenu.y}
           actions={([
+            albumOffer.share && {
+              key: "share",
+              label: t("selection.share"),
+              icon: <ShareIcon />,
+              onSelect: openBulkShare,
+            },
             albumOffer.download && {
               key: "download",
               label: t("selection.download"),
@@ -1742,6 +1825,17 @@ export function Albums({
             setAlbumAsk(null);
             void runSelection(() => hideAlbums(uids));
           }}
+        />
+      )}
+      {bulkShareTargets && (
+        <BulkShareDialog
+          albums={bulkShareTargets}
+          busy={selectionBusy}
+          progress={bulkShareProgress}
+          summary={bulkShareSummary}
+          onClose={closeBulkShare}
+          onStop={stopBulkShare}
+          onShare={(emails, role, message) => void runSelection(() => shareAlbums(emails, role, message))}
         />
       )}
       {stranded && (

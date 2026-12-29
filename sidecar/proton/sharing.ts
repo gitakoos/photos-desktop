@@ -92,6 +92,8 @@ export const SHARE_BAD_MESSAGE = "SHARE_BAD_MESSAGE";
 export const SHARE_NO_PERSON = "SHARE_NO_PERSON";
 export const SHARE_NOT_SHARED = "SHARE_NOT_SHARED";
 export const SHARE_OFFLINE = "SHARE_OFFLINE";
+export const SHARE_NOT_ALBUM = "SHARE_NOT_ALBUM";
+export const SHARE_FAILED = "SHARE_FAILED";
 
 /** The refusals above, which are fixed strings and so are safe to write down. */
 const OWN_REFUSALS: readonly string[] = [
@@ -105,6 +107,7 @@ const OWN_REFUSALS: readonly string[] = [
   SHARE_BAD_MESSAGE,
   SHARE_NO_PERSON,
   SHARE_NOT_SHARED,
+  SHARE_NOT_ALBUM,
 ];
 
 /**
@@ -465,6 +468,258 @@ export function cleanEmails(emails: unknown): string[] {
 function checkRole(role: unknown): string {
   if (role !== VIEWER && role !== EDITOR) throw new Error(SHARE_BAD_ROLE);
   return role;
+}
+
+export type AlbumShareRole = "viewer" | "editor";
+export type AlbumShareAction = "invited" | "promoted" | "unchanged" | "keptHigher" | "locked" | "failed";
+export type AlbumShareRecipientResult = {
+  email: string;
+  /** The effective role after the attempt, or null when the request failed before one was known. */
+  role: string | null;
+  action: AlbumShareAction;
+  /** Present only on a failed recipient; never carries an SDK message or address details. */
+  error?: typeof SHARE_OFFLINE | typeof SHARE_FAILED;
+};
+
+export type AlbumShareResult = {
+  uid: string;
+  recipients: AlbumShareRecipientResult[];
+};
+
+export type AlbumSharePlan = {
+  action: "invite" | "promote" | "unchanged" | "keptHigher" | "locked";
+  /** What the share will carry, or what the SDK must receive to find an existing recipient. */
+  email: string;
+  role: string | null;
+  /** The role before a promotion, kept for the result if the SDK refuses the update. */
+  previousRole?: string | null;
+};
+
+type ExistingRecipient = {
+  email: string;
+  role: string;
+  registeredExternal?: boolean;
+};
+
+const ROLE_RANK: Record<string, number> = { [VIEWER]: 1, [EDITOR]: 2, admin: 3 };
+
+function existingRecipients(result: any): ExistingRecipient[] {
+  const out: ExistingRecipient[] = [];
+  const add = (entry: any, registeredExternal = false) => {
+    const email = String(entry?.inviteeEmail ?? "").trim();
+    if (!email) return;
+    out.push({
+      email,
+      // Unlike the display path, a missing role is not assumed to mean Viewer when deciding
+      // whether it is safe to write back: an unknown value is preserved as locked below.
+      role: typeof entry?.role === "string" && entry.role ? entry.role : "unknown",
+      registeredExternal: registeredExternal && entry?.state === USER_REGISTERED,
+    });
+  };
+  for (const member of result?.members ?? []) add(member);
+  for (const invitation of result?.protonInvitations ?? []) add(invitation);
+  for (const invitation of result?.nonProtonInvitations ?? []) add(invitation, true);
+  return out;
+}
+
+function strongestRole(matches: readonly ExistingRecipient[]): string | null {
+  let best: string | null = null;
+  let rank = 0;
+  for (const match of matches) {
+    const next = ROLE_RANK[match.role] ?? 0;
+    if (next > rank) {
+      best = match.role;
+      rank = next;
+    }
+  }
+  return best;
+}
+
+/**
+ * Plans one recipient against the album's current share without changing it.
+ *
+ * Bulk sharing is additive: it invites a missing address, promotes a viewer to editor when asked,
+ * and leaves equal or greater access alone. Admin and inherited roles are never rewritten here.
+ * Matching is case-insensitive even though the SDK's own lookup is exact-case, and an external
+ * invitation that has since registered is locked: passing that address back to `shareNode` would
+ * make the SDK treat it as a new Proton user and send a second invitation.
+ */
+export function planAlbumShareRecipient(
+  current: any,
+  email: string,
+  requested: AlbumShareRole,
+): AlbumSharePlan {
+  const wanted = email.trim();
+  const key = wanted.toLowerCase();
+  const matches = existingRecipients(current).filter((entry) => entry.email.toLowerCase() === key);
+  if (matches.length === 0) return { action: "invite", email: wanted, role: null };
+
+  // Two rows for one address are ambiguous and may include the registered-external handoff.
+  // Preserve all of them rather than choosing one row for the SDK to rewrite.
+  if (matches.length > 1) return { action: "locked", email: matches[0].email, role: strongestRole(matches) };
+
+  const found = matches[0];
+  const have = ROLE_RANK[found.role];
+  const want = ROLE_RANK[requested];
+  if (!have || !want) return { action: "locked", email: found.email, role: found.role };
+  if (have === want) return { action: "unchanged", email: found.email, role: found.role };
+  if (have > want) return { action: "keptHigher", email: found.email, role: found.role };
+  if (found.registeredExternal) return { action: "locked", email: found.email, role: found.role };
+  return { action: "promote", email: found.email, role: requested, previousRole: found.role };
+}
+
+/**
+ * Adds access to one album for several recipients. The SDK has no multi-node sharing call, but one
+ * `shareNode` call can update every actionable recipient after this module reads sharing once.
+ * Existing higher roles are never lowered; see planAlbumShareRecipient. A failed call leaves the
+ * album selected for a retry, which is safe because recipients already applied become no-ops.
+ */
+export async function shareAlbum(
+  client: any,
+  uid: string,
+  emails: unknown,
+  role: unknown,
+  message?: unknown,
+  signal?: AbortSignal,
+): Promise<AlbumShareResult> {
+  return watch("shareAlbum", async () => {
+    signal?.throwIfAborted();
+    const ctx = await readContext(client, uid);
+    signal?.throwIfAborted();
+    mustShare(ctx);
+    if (ctx.type !== ALBUM) throw new Error(SHARE_NOT_ALBUM);
+    const wanted = checkRole(role) as AlbumShareRole;
+    const addresses = cleanEmails(emails);
+    if (message !== undefined && message !== null && typeof message !== "string") throw new Error(SHARE_BAD_MESSAGE);
+    const note = typeof message === "string" ? message.trim() : "";
+    if (note.length > MAX_INVITE_MESSAGE_LENGTH) throw new Error(SHARE_BAD_MESSAGE);
+
+    const current = await client.getSharingInfo(uid);
+    signal?.throwIfAborted();
+    const recipients = new Array<AlbumShareRecipientResult>(addresses.length);
+    const pending: { index: number; plan: AlbumSharePlan }[] = [];
+    for (let index = 0; index < addresses.length; index++) {
+      const email = addresses[index];
+      const plan = planAlbumShareRecipient(current, email, wanted);
+      if (plan.action === "unchanged" || plan.action === "keptHigher" || plan.action === "locked") {
+        recipients[index] = { email, role: plan.role, action: plan.action };
+        continue;
+      }
+      pending.push({ index, plan });
+    }
+
+    if (pending.length > 0) {
+      signal?.throwIfAborted();
+      try {
+        const settings: any = { users: pending.map(({ plan }) => ({ email: plan.email, role: wanted })) };
+        // Only a newly created invitation sends the optional note. Promotions and no-ops do not
+        // mail anyone again, and the SDK's update paths ignore emailOptions.
+        if (pending.some(({ plan }) => plan.action === "invite") && note) settings.emailOptions = { clearTextMessage: note };
+        // shortcut: the SDK's shareNode has no AbortSignal, so Stop bars new albums but cannot undo one already in flight, when the SDK exposes cancellation this call can take it
+        await client.shareNode(uid, settings);
+        for (const { index, plan } of pending) {
+          recipients[index] = {
+            email: addresses[index],
+            role: wanted,
+            action: plan.action === "invite" ? "invited" : "promoted",
+          };
+        }
+      } catch (e) {
+        noteFailure("shareAlbum.apply", e);
+        const offline = isConnectionDrop(e);
+        if (offline) {
+          for (const { index, plan } of pending) {
+            recipients[index] = {
+              email: addresses[index],
+              role: plan.previousRole ?? null,
+              action: "failed",
+              error: SHARE_OFFLINE,
+            };
+          }
+        } else {
+          // The SDK handles a batch one person at a time and stops at the first refusal. Refresh
+          // what reached the server, then isolate the remaining people so one bad address cannot
+          // hide or block every person after it.
+          let after: any;
+          let canRetry = false;
+          try {
+            signal?.throwIfAborted();
+            after = await client.getSharingInfo(uid);
+            canRetry = true;
+          } catch (readError) {
+            signal?.throwIfAborted();
+            noteFailure("shareAlbum.refresh", readError);
+            const readOffline = isConnectionDrop(readError);
+            for (const { index, plan } of pending) {
+              recipients[index] = {
+                email: addresses[index],
+                role: plan.previousRole ?? null,
+                action: "failed",
+                error: readOffline ? SHARE_OFFLINE : SHARE_FAILED,
+              };
+            }
+          }
+
+          if (canRetry) {
+            let stopped = false;
+            for (const { index, plan: original } of pending) {
+              if (stopped) {
+                recipients[index] = {
+                  email: addresses[index],
+                  role: null,
+                  action: "failed",
+                  error: SHARE_OFFLINE,
+                };
+                continue;
+              }
+
+              let plan: AlbumSharePlan | null = null;
+              try {
+                signal?.throwIfAborted();
+                plan = planAlbumShareRecipient(after, addresses[index], wanted);
+                if (plan.action === "unchanged" || plan.action === "keptHigher" || plan.action === "locked") {
+                  // The failed batch may have applied this person before its last response was lost.
+                  // Re-reading sees the new role as unchanged, so keep the original action in the
+                  // result; otherwise completed invitations or promotions look like no-ops.
+                  const completed = plan.action === "unchanged" && plan.role === wanted;
+                  recipients[index] = {
+                    email: addresses[index],
+                    role: plan.role,
+                    action: completed
+                      ? original.action === "invite"
+                        ? "invited"
+                        : "promoted"
+                      : plan.action,
+                  };
+                  continue;
+                }
+                const settings: any = { users: [{ email: plan.email, role: wanted }] };
+                if (plan.action === "invite" && note) settings.emailOptions = { clearTextMessage: note };
+                after = await client.shareNode(uid, settings);
+                recipients[index] = {
+                  email: addresses[index],
+                  role: wanted,
+                  action: plan.action === "invite" ? "invited" : "promoted",
+                };
+              } catch (retryError) {
+                signal?.throwIfAborted();
+                noteFailure(`shareAlbum.retry.${plan?.action ?? "unknown"}`, retryError);
+                const retryOffline = isConnectionDrop(retryError);
+                recipients[index] = {
+                  email: addresses[index],
+                  role: plan?.previousRole ?? null,
+                  action: "failed",
+                  error: retryOffline ? SHARE_OFFLINE : SHARE_FAILED,
+                };
+                if (retryOffline) stopped = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    return { uid, recipients };
+  });
 }
 
 /**
