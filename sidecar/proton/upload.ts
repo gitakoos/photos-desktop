@@ -52,6 +52,7 @@ import exifr from "exifr";
 import sharp from "sharp";
 
 import { createAlbum, deleteAlbum, findAlbumByName, listAlbumPhotos, listAlbums } from "./albums.ts";
+import { mapConcurrent } from "./concurrent.ts";
 import { withStallGuard } from "./stallGuard.ts";
 import { compression, compressForUpload, videoLaneBusy, wouldCompress, type PreparedCopy } from "./compression.ts";
 import { compressedUploadOf, rememberCompressedUpload } from "./compressedUploads.ts";
@@ -59,6 +60,7 @@ import { hostCall } from "./hostCall.ts";
 import {
   discardStagedImport,
   ensureFreeSpace,
+  EXPORT_READ_CONCURRENCY,
   importStagingDir,
   isStagedImport,
   isZip,
@@ -2201,8 +2203,11 @@ export function prepareImport(
     try {
       const plan = await planExport(job.roots, (path) => isImportMediaFile(path));
       if (job.myFiles) myFilesAlbums(plan.items, job.myFiles.albumOf, job.myFiles.albumUidOf);
-      for (const item of plan.items) {
-        if (!item.sidecar?.takenMs) item.sidecar = { favorited: false, ...item.sidecar, takenMs: await capturedAt(item.file) };
+      const undated = plan.items.filter((item) => !item.sidecar?.takenMs);
+      const dates = await mapConcurrent(undated, EXPORT_READ_CONCURRENCY, (item) => capturedAt(item.file));
+      for (let at = 0; at < undated.length; at++) {
+        const item = undated[at];
+        item.sidecar = { favorited: false, ...item.sidecar, takenMs: dates[at] };
       }
       if (plan.items.length === 0) {
         for (const frame of Object.values(frames)) await rm(frame, { force: true }).catch(() => {});
