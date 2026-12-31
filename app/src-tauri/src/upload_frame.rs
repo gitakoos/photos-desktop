@@ -27,29 +27,19 @@
 // showed as a blank tile in every client that reads the stored one. The web client looks
 // fine because it decodes the video itself, which is why this went unnoticed.
 //
-// The frame is asked of Windows rather than decoded here, the same trade `local_file`
-// makes for a still the webview cannot draw: whatever the machine can open, this can use,
-// and whatever it cannot is reported as nothing rather than answered by a decoder shipped
-// in this app.
-// `IShellItemImageFactory` is the way in, so what gets uploaded is the picture Explorer
-// itself shows for that file, which also makes the result predictable to the person who
-// dragged it in.
-//
-// Media Foundation was the alternative and was not taken. It would allow seeking past a
-// black opening frame, which the shell cannot do, but it reaches only its own registered
-// decoders, where the shell also honours whatever thumbnail providers the machine has, so
-// it covers strictly less. It is several hundred lines of unsafe against forty, and it
-// would answer differently from Explorer for the same file. If black opening frames turn
-// out to be a real problem in practice, that is the moment to reach for it, and this
-// module is where it would go.
+// On Windows, videos are drawn by the app's ffmpeg first so the workers keep independent
+// decoder processes busy instead of funnelling every clip through one Shell COM surrogate.
+// A clip ffmpeg cannot draw falls back to the Windows Shell/WIC picture; stills sharp cannot
+// open stay Shell-first, with ffmpeg or the embedded RAW preview as their fallback. The
+// Shell path uses `IShellItemImageFactory`, so its pictures are what Explorer itself shows.
 //
 // Why the host and not the sidecar: the RPC channel runs one way, host to sidecar, one
 // request at a time. Rather than reverse it, the frontend asks for the frames before it
 // asks for the upload and passes them along with it, so Windows-specific code stays in
 // Rust, Proton-specific code stays in the sidecar, and no new channel exists.
 //
-// On macOS they come from the app's own ffmpeg, the one it compresses videos with, which also
-// draws a HEIC or HEIF still; a DNG gives its embedded preview there too.
+// On macOS they all come from the app's own ffmpeg, the one it compresses videos with, which
+// also draws a HEIC or HEIF still; a DNG gives its embedded preview there too.
 //
 // On Linux the same two answers come from GStreamer, the framework a Linux desktop
 // already plays these files with; inside the Flatpak that is the runtime's copy and the
@@ -59,9 +49,9 @@
 // opening frame that is often black. HEIC and HEIF stills come from the runtime's libheif,
 // whose FFmpeg plugin decodes the HEVC in them once the codecs extension is present.
 //
-// What the machine's own decoders cannot draw is drawn here on every system: a camera RAW from
-// the JPEG preview it embeds (raw_still.rs), a HEIC, HEIF, JPEG XL or BMP still and a video by
-// the app's ffmpeg, the one the viewer opens such a file with.
+// A camera RAW is drawn here from the JPEG preview it embeds (raw_still.rs), a HEIC, HEIF,
+// JPEG XL or BMP still and any video the Shell or GStreamer cannot draw by that same system's
+// fallback, and on Windows and macOS videos by the app's ffmpeg first.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -112,10 +102,7 @@ impl MediaInfo {
     }
 }
 
-/// What one call yields: the pictures, and what the shell knew about the same files.
-///
-/// Both come off a single shell item per file, so the metadata costs no extra pass and
-/// no second round of shell extensions.
+/// What one call yields: the pictures and the media facts learned alongside them.
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FramePrep {
@@ -390,8 +377,8 @@ fn grab_one(
     }
 }
 
-/// One worker's share. COM is set up once for the thread rather than once per file, and
-/// so is the imaging factory.
+/// One worker's share. Videos go to ffmpeg first; COM and its imaging factory are set up
+/// once for the thread for Shell-first stills and Shell-fallback videos.
 ///
 /// The thread is this module's own rather than one borrowed from the runtime's blocking
 /// pool, and that is deliberate: a fresh thread has no apartment yet, so it can be put in
@@ -409,37 +396,48 @@ fn grab_chunk(jobs: &[FrameJob], out: &mut [(bool, MediaInfo)]) {
     };
 
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-        return;
-    }
-
-    let factory: Result<IWICImagingFactory, _> =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) };
-    if let Ok(factory) = factory {
-        for (job, (made, info)) in jobs.iter().zip(out.iter_mut()) {
-            if let Ok(item) = shell_item(&job.src) {
-                // Asked for first and kept whatever the picture does: the two answers are
-                // independent, and a container the machine can describe but not draw still
-                // knows how long it is.
-                *info = probe_media(&item);
-                *made = grab_one(&factory, &item, &job.dest).is_ok();
-            }
-            // The shell draws a Matroska or WebM video it cannot size, which Drive then keeps without one.
-            if *made && (info.width.is_none() || info.duration_sec.is_none()) && is_video(job) {
-                *info = std::mem::take(info).or_from(ff_video_info(&job.src).0);
-            }
-            if !*made {
-                let (drawn, own) = drawn_here(job);
+    let factory: Option<IWICImagingFactory> = if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+        None
+    } else {
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()
+    };
+    for (job, (made, info)) in jobs.iter().zip(out.iter_mut()) {
+        match windows_frame_source(job) {
+            WindowsFrameSource::Ffmpeg => {
+                let (drawn, own) = ff_video_frame(&job.src, &job.dest);
                 *made = drawn;
-                if info.is_empty() {
-                    *info = own;
+                *info = own;
+                if !*made {
+                    let _ = std::fs::remove_file(&job.dest);
+                    if let Some(factory) = factory.as_ref() {
+                        if let Ok(item) = shell_item(&job.src) {
+                            let shell = probe_media(&item);
+                            *made = grab_one(factory, &item, &job.dest).is_ok();
+                            *info = shell.or_from(std::mem::take(info));
+                        }
+                    }
                 }
             }
-            if !*made {
-                // A half-written file would otherwise sit in the folder until the next
-                // start, and the sidecar would hand sharp a truncated JPEG.
-                let _ = std::fs::remove_file(&job.dest);
+            WindowsFrameSource::Shell => {
+                if let Some(factory) = factory.as_ref() {
+                    if let Ok(item) = shell_item(&job.src) {
+                        *info = probe_media(&item);
+                        *made = grab_one(factory, &item, &job.dest).is_ok();
+                    }
+                }
+                if !*made {
+                    let (drawn, own) = drawn_here(job);
+                    *made = drawn;
+                    if info.is_empty() {
+                        *info = own;
+                    }
+                }
             }
+        }
+        if !*made {
+            // A half-written file would otherwise sit in the folder until the next
+            // start, and the sidecar would hand sharp a truncated JPEG.
+            let _ = std::fs::remove_file(&job.dest);
         }
     }
 
@@ -569,10 +567,10 @@ fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
     out
 }
 
-/// A video's picture and description from the app's own ffmpeg: on macOS always, elsewhere for one
-/// the shell or GStreamer could not draw. Described first and kept whatever the picture does, as
-/// on the other systems. The picture is taken a tenth of the way in and never later than a second,
-/// past the black of a fade-in, as GStreamer takes it on Linux.
+/// A video's picture and description from the app's own ffmpeg: always on Windows and macOS,
+/// and on Linux for one GStreamer could not draw. Described first and kept whatever the picture
+/// does. The picture is taken a tenth of the way in and never later than a second, past the black
+/// of a fade-in, as GStreamer takes it on Linux.
 fn ff_video_frame(src: &Path, dest: &Path) -> (bool, MediaInfo) {
     let (info, at) = ff_video_info(src);
     (crate::video_compress::picture(src, dest, FRAME_EDGE as u32, at), info)
@@ -581,6 +579,23 @@ fn ff_video_frame(src: &Path, dest: &Path) -> (bool, MediaInfo) {
 #[cfg(windows)]
 fn is_video(job: &FrameJob) -> bool {
     crate::file_types::is_video_extension(&local_file::extension_of(&job.src.to_string_lossy()))
+}
+
+/// Which backend a Windows worker tries first for this job.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsFrameSource {
+    Ffmpeg,
+    Shell,
+}
+
+#[cfg(windows)]
+fn windows_frame_source(job: &FrameJob) -> WindowsFrameSource {
+    if is_video(job) {
+        WindowsFrameSource::Ffmpeg
+    } else {
+        WindowsFrameSource::Shell
+    }
 }
 
 /// A video's size and length as the app's ffprobe reads them, and where its picture is taken.
@@ -814,8 +829,8 @@ fn quarter_turned(orientation: &str) -> bool {
 /// failing an upload over.
 ///
 /// The wait is the honest cost of having no reverse channel. It falls only on drops that
-/// contain video, since nothing else is asked for, and it is usually short because
-/// Explorer has generally cached these already while the files were being found.
+/// contain video, since nothing else is asked for, and four workers draw those in parallel
+/// through ffmpeg before falling back to the Shell.
 #[tauri::command]
 pub async fn upload_frames(app: AppHandle, paths: Vec<String>) -> Result<FramePrep, String> {
     tauri::async_runtime::spawn_blocking(move || prepare(&app, &paths))
@@ -935,6 +950,27 @@ mod tests {
         assert!(!needs_host_frame("MP4"));
         assert!(!needs_host_frame(""));
         assert!(!needs_host_frame("exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tries_ffmpeg_first_for_videos_and_the_shell_first_for_stills() {
+        let job = |name: &str| FrameJob {
+            key: name.to_string(),
+            src: PathBuf::from(name),
+            dest: PathBuf::from("frame.jpg"),
+        };
+
+        for (ext, mime) in crate::file_types::FILE_TYPES.iter().filter(|(_, m)| m.starts_with("video/")) {
+            assert_eq!(
+                windows_frame_source(&job(&format!("clip.{ext}"))),
+                WindowsFrameSource::Ffmpeg,
+                "{ext} ({mime})"
+            );
+        }
+        for ext in ["heic", "heif", "hif", "bmp", "jxl", "dng", "cr3"] {
+            assert_eq!(windows_frame_source(&job(&format!("still.{ext}"))), WindowsFrameSource::Shell, "{ext}");
+        }
     }
 
     #[test]

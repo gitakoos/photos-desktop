@@ -267,9 +267,9 @@ pub(crate) fn run_ffmpeg(
 }
 
 /// The upload's picture of a video (upload_frame.rs): a JPEG in `dest`,
-/// upright, at most `edge` on its longer side, taken `at` seconds in. Always on macOS; on Windows
-/// and Linux for a clip the shell or GStreamer could not draw. A file that holds its decoder longer
-/// than twenty seconds gets no picture, so one bad clip cannot stall a drop.
+/// upright, at most `edge` on its longer side, taken `at` seconds in. Always on Windows and macOS;
+/// on Linux for a clip GStreamer could not draw. A file that holds its decoder longer than twenty
+/// seconds gets no picture, so one bad clip cannot stall a drop.
 pub fn picture(src: &std::path::Path, dest: &std::path::Path, edge: u32, at: f64) -> bool {
     let args = ff::picture_args(&src.to_string_lossy(), &dest.to_string_lossy(), edge, at);
     ff::finishes(ff::command("ffmpeg").args(args), std::time::Duration::from_secs(20))
