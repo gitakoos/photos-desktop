@@ -383,6 +383,11 @@ export function startSaveOriginals(photos: any, uids: string[], destDir: string)
   return true;
 }
 
+/** How many metadata entries one turn handles before the background scan yields. */
+const MOUNT_META_BATCH = 32;
+
+const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 /**
  * Names and claimed sizes for a page of mount photos, cache-first and in one round-trip.
  *
@@ -407,6 +412,7 @@ export async function resolveMountMetaBatch(
 ): Promise<Map<string, { name: string; size: number; mediaType: string | null }>> {
   const out = new Map<string, { name: string; size: number; mediaType: string | null }>();
   const missing: string[] = [];
+  let checked = 0;
   for (const uid of uids) {
     const cached = metaGet(uid);
     if (cached && typeof cached.size === "number" && cached.size > 0) {
@@ -414,11 +420,14 @@ export async function resolveMountMetaBatch(
     } else {
       missing.push(uid);
     }
+    if (++checked % MOUNT_META_BATCH === 0) await nextTurn();
   }
   if (missing.length === 0) return out;
 
   try {
+    let seen = 0;
     for await (const node of withStallGuard(photos.iterateNodes(missing), SDK_STALL_MS, "iterateNodes")) {
+      if (++seen % MOUNT_META_BATCH === 0) await nextTurn();
       const n: any = node;
       if (n.missingUid) continue; // vanished server-side
       const revision = activeRevisionOf(n);
