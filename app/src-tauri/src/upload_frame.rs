@@ -396,41 +396,46 @@ fn grab_chunk(jobs: &[FrameJob], out: &mut [(bool, MediaInfo)]) {
     };
 
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let factory: Option<IWICImagingFactory> = if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+    let com_usable = hr.is_ok() || hr == RPC_E_CHANGED_MODE;
+    let factory: Option<IWICImagingFactory> = if !com_usable {
         None
     } else {
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()
     };
     for (job, (made, info)) in jobs.iter().zip(out.iter_mut()) {
-        match windows_frame_source(job) {
-            WindowsFrameSource::Ffmpeg => {
-                let (drawn, own) = ff_video_frame(&job.src, &job.dest);
-                *made = drawn;
-                *info = own;
-                if !*made {
-                    let _ = std::fs::remove_file(&job.dest);
+        if is_video(job) {
+            let (drawn, own) = ff_video_frame(&job.src, &job.dest);
+            *made = drawn;
+            *info = own;
+            if *made {
+                if com_usable && (info.width.is_none() || info.height.is_none() || info.duration_sec.is_none()) {
+                    if let Ok(item) = shell_item(&job.src) {
+                        *info = probe_media(&item).or_from(std::mem::take(info));
+                    }
+                }
+            } else if com_usable {
+                if let Ok(item) = shell_item(&job.src) {
+                    let shell = probe_media(&item);
+                    *info = shell.or_from(std::mem::take(info));
                     if let Some(factory) = factory.as_ref() {
-                        if let Ok(item) = shell_item(&job.src) {
-                            let shell = probe_media(&item);
-                            *made = grab_one(factory, &item, &job.dest).is_ok();
-                            *info = shell.or_from(std::mem::take(info));
-                        }
+                        *made = grab_one(factory, &item, &job.dest).is_ok();
                     }
                 }
             }
-            WindowsFrameSource::Shell => {
+        } else {
+            if com_usable {
                 if let Some(factory) = factory.as_ref() {
                     if let Ok(item) = shell_item(&job.src) {
                         *info = probe_media(&item);
                         *made = grab_one(factory, &item, &job.dest).is_ok();
                     }
                 }
-                if !*made {
-                    let (drawn, own) = drawn_here(job);
-                    *made = drawn;
-                    if info.is_empty() {
-                        *info = own;
-                    }
+            }
+            if !*made {
+                let (drawn, own) = drawn_here(job);
+                *made = drawn;
+                if info.is_empty() {
+                    *info = own;
                 }
             }
         }
@@ -573,7 +578,11 @@ fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
 /// of a fade-in, as GStreamer takes it on Linux.
 fn ff_video_frame(src: &Path, dest: &Path) -> (bool, MediaInfo) {
     let (info, at) = ff_video_info(src);
-    (crate::video_compress::picture(src, dest, FRAME_EDGE as u32, at), info)
+    let made = crate::video_compress::picture(src, dest, FRAME_EDGE as u32, at);
+    if !made {
+        let _ = std::fs::remove_file(dest);
+    }
+    (made, info)
 }
 
 #[cfg(windows)]
@@ -581,28 +590,11 @@ fn is_video(job: &FrameJob) -> bool {
     crate::file_types::is_video_extension(&local_file::extension_of(&job.src.to_string_lossy()))
 }
 
-/// Which backend a Windows worker tries first for this job.
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowsFrameSource {
-    Ffmpeg,
-    Shell,
-}
-
-#[cfg(windows)]
-fn windows_frame_source(job: &FrameJob) -> WindowsFrameSource {
-    if is_video(job) {
-        WindowsFrameSource::Ffmpeg
-    } else {
-        WindowsFrameSource::Shell
-    }
-}
-
 /// A video's size and length as the app's ffprobe reads them, and where its picture is taken.
 fn ff_video_info(src: &Path) -> (MediaInfo, f64) {
     let mut info = MediaInfo::default();
     let mut at = 0.0;
-    if let Ok(read) = crate::video_compress::probe(&src.to_string_lossy()) {
+    if let Ok(read) = crate::video_compress::probe_within(&src.to_string_lossy(), FFMPEG_FRAME_LIMIT) {
         let side = |key: &str| read[key].as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0);
         if let (Some(width), Some(height)) = (side("width"), side("height")) {
             let turned = matches!(read["rotation"].as_u64(), Some(90 | 270));
@@ -954,23 +946,52 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_tries_ffmpeg_first_for_videos_and_the_shell_first_for_stills() {
-        let job = |name: &str| FrameJob {
-            key: name.to_string(),
-            src: PathBuf::from(name),
-            dest: PathBuf::from("frame.jpg"),
+    fn ffmpeg_draws_a_video_and_cleans_up_a_failed_frame() {
+        let tree = TempTree::new("ffmpeg", &[]);
+        let clip = tree.0.join("clip.mp4");
+        let status = match crate::video_compress::ff::command("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=30:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&clip)
+            .status()
+        {
+            Ok(status) => status,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: the bundled ffmpeg is not built here");
+                return;
+            }
+            Err(e) => panic!("run the bundled ffmpeg: {e}"),
         };
+        assert!(status.success(), "the fixture clip was not written");
 
-        for (ext, mime) in crate::file_types::FILE_TYPES.iter().filter(|(_, m)| m.starts_with("video/")) {
-            assert_eq!(
-                windows_frame_source(&job(&format!("clip.{ext}"))),
-                WindowsFrameSource::Ffmpeg,
-                "{ext} ({mime})"
-            );
-        }
-        for ext in ["heic", "heif", "hif", "bmp", "jxl", "dng", "cr3"] {
-            assert_eq!(windows_frame_source(&job(&format!("still.{ext}"))), WindowsFrameSource::Shell, "{ext}");
-        }
+        let frame = tree.0.join("frame.jpg");
+        let (made, info) = ff_video_frame(&clip, &frame);
+        assert!(made, "ffmpeg drew no frame");
+        assert_eq!((info.width, info.height), (Some(64), Some(48)));
+        let duration = info.duration_sec.expect("a video duration");
+        assert!((0.8..=1.2).contains(&duration), "the clip is one second, got {duration}");
+        assert!(std::fs::read(&frame).unwrap().starts_with(&[0xFF, 0xD8]));
+
+        let corrupt = tree.0.join("corrupt.mp4");
+        std::fs::write(&corrupt, b"not a video").unwrap();
+        let failed_frame = tree.0.join("failed.jpg");
+        let (made, info) = ff_video_frame(&corrupt, &failed_frame);
+        assert!(!made, "a corrupt video produced a frame");
+        assert!(info.is_empty());
+        assert!(!failed_frame.exists(), "a partial frame was left behind");
     }
 
     #[test]

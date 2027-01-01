@@ -166,6 +166,16 @@ pub fn probe(path: &str) -> Result<Value, String> {
     Ok(ff::probe_from(&read, size))
 }
 
+/// The same answer as `probe`, stopped when `ffprobe` has not answered within `limit`.
+pub(crate) fn probe_within(path: &str, limit: std::time::Duration) -> Result<Value, String> {
+    let size = std::fs::metadata(path).map(|m| m.len()).map_err(|e| e.to_string())?;
+    let mut command = ff::command("ffprobe");
+    command.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]);
+    let stdout = ff::output_within(&mut command, limit).ok_or_else(|| "ffprobe gave no answer within its limit".to_string())?;
+    let read: Value = serde_json::from_slice(&stdout).map_err(|e| e.to_string())?;
+    Ok(ff::probe_from(&read, size))
+}
+
 /// Writes `src` as `dst` at the codec, frame, bitrate and frame rate the sidecar planned, with the
 /// source's turn kept, on the graphics card where the machine has one. An HDR source keeps its
 /// HDR (`hdr` "keep", with its `transfer`) or is tone-mapped to SDR (`hdr` "tone-map"). Progress
@@ -762,7 +772,7 @@ pub(crate) mod ff {
     }
 
     /// What `command` wrote when it ended well within `limit`; one that runs on past it is stopped.
-    fn output_within(command: &mut Command, limit: std::time::Duration) -> Option<Vec<u8>> {
+    pub(super) fn output_within(command: &mut Command, limit: std::time::Duration) -> Option<Vec<u8>> {
         use std::io::Read;
         use std::process::Stdio;
         let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
@@ -890,6 +900,22 @@ mod tests {
 mod ff_tests {
     use super::ff::*;
     use serde_json::json;
+
+    #[test]
+    fn a_tool_that_outlives_its_limit_is_stopped() {
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("ping");
+            command.args(["-n", "10", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("10");
+            command
+        };
+        let started = std::time::Instant::now();
+        assert!(output_within(&mut command, std::time::Duration::from_millis(50)).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
 
     #[test]
     fn hardware_comes_first_and_only_h264_falls_back_to_software() {
