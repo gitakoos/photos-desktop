@@ -265,6 +265,7 @@ jobs:
           done
           test -f "$res/sidecar/server.mjs"
           test -f "$res/sidecar/ortWorker.mjs"
+          test -f "$res/sidecar/hashWorker.mjs"
           test -f "$res/sidecar/assets/bpe_simple_vocab_16e6.txt.gz"
           test -f "$res/sidecar/node_modules/onnxruntime-node/bin/napi-v6/darwin/arm64/onnxruntime_binding.node"
           test -f "$res/sidecar/node_modules/onnxruntime-node/bin/napi-v6/darwin/x64/onnxruntime_binding.node"

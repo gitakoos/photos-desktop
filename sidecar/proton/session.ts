@@ -1889,7 +1889,6 @@ export class ProtonSession {
 
   /** Drop the in-memory session and forget the vault key; the next use needs an unlock. */
   lock(): { ok: boolean } {
-    runDiscardImport();
     // First, so no thumbnail is served from a session that is going away, and the faces are
     // written while the key that seals them is still here.
     void stopThumbServer();
