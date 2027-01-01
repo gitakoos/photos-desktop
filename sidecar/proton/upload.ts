@@ -52,6 +52,7 @@ import exifr from "exifr";
 import sharp from "sharp";
 
 import { createAlbum, deleteAlbum, findAlbumByName, listAlbumPhotos, listAlbums } from "./albums.ts";
+import { FileHashPool } from "./hashPool.ts";
 import { withStallGuard } from "./stallGuard.ts";
 import { compression, compressForUpload, videoLaneBusy, wouldCompress, type PreparedCopy } from "./compression.ts";
 import { compressedUploadOf, rememberCompressedUpload } from "./compressedUploads.ts";
@@ -2273,8 +2274,7 @@ export function prepareImport(
 }
 
 /**
- * How many export files the library check works on at once. Each is read whole for its hash,
- * and a disk is read fastest by a few.
+ * How many export files the library check hashes at once, in a matching set of worker threads.
  */
 const HASH_CONCURRENCY = 3;
 
@@ -2297,6 +2297,10 @@ async function checkReview(
   diag.log("upload", "import_check", { items: current.plan.length, by_content: index ? 1 : 0 });
   if (review === current && status.importing?.phase === "review") status.importing.byContent = !!index;
   const signal = current.abort.signal;
+  if (signal.aborted) return;
+  const hashes = new FileHashPool(HASH_CONCURRENCY);
+  const stopHashes = () => void hashes.close();
+  signal.addEventListener("abort", stopHashes, { once: true });
   const counted = new Set<number>();
   const settled = (i: number) => {
     counted.add(i);
@@ -2339,8 +2343,8 @@ async function checkReview(
   const takeVideos = async (kept: ExportItem, videos: string[]): Promise<void> => {
     const own = kept.liveVideo;
     if (!own || videos.length === 0) return;
-    const ownSha1 = await sha1Of(own);
-    const sha1s = await Promise.all(videos.map((v) => sha1Of(v)));
+    const ownSha1 = await hashes.hash(own);
+    const sha1s = await Promise.all(videos.map((v) => hashes.hash(v)));
     const held = videoSha1sOf.get(kept) ?? new Set([ownSha1]);
     videoSha1sOf.set(kept, held);
     const taken: [string, string][] = [];
@@ -2360,7 +2364,7 @@ async function checkReview(
       if (i >= current.plan.length || signal.aborted) return;
       const item = current.plan[i];
       try {
-        const sha1 = await sha1Of(item.file);
+        const sha1 = await hashes.hash(item.file);
         if (signal.aborted) return;
         const seen = firstOf.get(sha1);
         if (seen !== undefined) {
@@ -2392,7 +2396,7 @@ async function checkReview(
           if (videos.length > 0 && !kept.liveVideo) {
             const first = videos.shift()!;
             kept.liveVideo = first;
-            await checkVideo(first, await sha1Of(first));
+            await checkVideo(first, await hashes.hash(first));
           }
           await takeVideos(kept, videos);
         } else {
@@ -2413,7 +2417,7 @@ async function checkReview(
           }
           // A Live Photo's video by its own bytes, whatever its still: the same video in the
           // library is never uploaded again.
-          if (item.liveVideo) await checkVideo(item.liveVideo, await sha1Of(item.liveVideo));
+          if (item.liveVideo) await checkVideo(item.liveVideo, await hashes.hash(item.liveVideo));
           await takeVideos(item, merged);
         }
       } catch {
@@ -2423,7 +2427,12 @@ async function checkReview(
       if (current.checks[i] !== "pending") settled(i);
     }
   };
-  await Promise.all(Array.from({ length: HASH_CONCURRENCY }, worker));
+  try {
+    await Promise.all(Array.from({ length: HASH_CONCURRENCY }, worker));
+  } finally {
+    signal.removeEventListener("abort", stopHashes);
+    await hashes.close();
+  }
 }
 
 /**

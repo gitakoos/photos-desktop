@@ -78,6 +78,8 @@ modules:
       - install -Dm644 sidecar/build/server.mjs /app/bin/resources/sidecar/server.mjs
       # The thread the face, search and text models run on, started from beside server.mjs.
       - install -Dm644 sidecar/build/ortWorker.mjs /app/bin/resources/sidecar/ortWorker.mjs
+      # The threads export review hashes files on, started from beside server.mjs.
+      - install -Dm644 sidecar/build/hashWorker.mjs /app/bin/resources/sidecar/hashWorker.mjs
       - cp -r sidecar/build/node_modules /app/bin/resources/sidecar/node_modules
       # The search-by-content vocabulary, read from beside server.mjs.
       - cp -r sidecar/build/assets /app/bin/resources/sidecar/assets

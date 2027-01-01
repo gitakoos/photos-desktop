@@ -26,6 +26,7 @@
 // Output:
 //   sidecar/build/server.mjs        the whole sidecar, bundled
 //   sidecar/build/ortWorker.mjs     the thread the ONNX models run on, bundled
+//   sidecar/build/hashWorker.mjs    the threads export review hashes files on, bundled
 //   sidecar/build/node_modules/     sharp only (a native addon, cannot be inlined)
 //   app/src-tauri/binaries/sidecar-<triple>.exe   a copy of node.exe
 //   app/src-tauri/binaries/macos/sidecar-runtime  a copy of node, on macOS only
@@ -166,6 +167,21 @@ async function main() {
     logLevel: "warning",
   });
   console.log("bundled  -> build/ortWorker.mjs");
+
+  // Export review hashes files on these threads, away from the sidecar's event loop.
+  await build({
+    absWorkingDir: here,
+    entryPoints: [join(here, "proton", "hashWorker.ts")],
+    outfile: join(outDir, "hashWorker.mjs"),
+    bundle: true,
+    platform: "node",
+    target: "node22",
+    format: "esm",
+    banner: { js: banner },
+    legalComments: "none",
+    logLevel: "warning",
+  });
+  console.log("bundled  -> build/hashWorker.mjs");
 
   // sharp is the one dependency that cannot be bundled, so stage just it, with
   // its own dependency tree, beside the bundle where Node will resolve it.

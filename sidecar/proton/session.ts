@@ -1889,6 +1889,7 @@ export class ProtonSession {
 
   /** Drop the in-memory session and forget the vault key; the next use needs an unlock. */
   lock(): { ok: boolean } {
+    runDiscardImport();
     // First, so no thumbnail is served from a session that is going away, and the faces are
     // written while the key that seals them is still here.
     void stopThumbServer();
@@ -2083,6 +2084,7 @@ export class ProtonSession {
   private sessionLost(): void {
     if (!this.session) return;
     diag.log("session", "lost");
+    runDiscardImport();
     this.reloginKeys = Object.keys(this.userKeyPassphrases);
     void stopThumbServer();
     this.photoEvents.stop();
@@ -2134,6 +2136,7 @@ export class ProtonSession {
    * account now signing in stays: what sign-out unloads and deletes, minus the session.
    */
   private forgetPreviousAccount(): void {
+    runDiscardImport();
     this.sharedLast = { by: null, with: null };
     void stopThumbServer();
     this.photoEvents.stop();
