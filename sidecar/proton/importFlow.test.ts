@@ -22,9 +22,9 @@
 // The whole import, review to upload, against a library index: what goes up, what goes into
 // an album as the photo the library has, and that only the same bytes are ever held back.
 
-import { describe, it, expect, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, afterAll, beforeEach, vi } from "vitest";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import sharp from "sharp";
@@ -32,6 +32,7 @@ import sharp from "sharp";
 import * as up from "./upload.ts";
 import * as im from "./importMatch.ts";
 import { forgetCompressedUploads, rememberCompressedUpload } from "./compressedUploads.ts";
+import { FileHashPool } from "./hashPool.ts";
 import { initStore, setDataKey } from "./store.ts";
 
 const work = mkdtempSync(join(tmpdir(), "pfp-probe-"));
@@ -596,6 +597,53 @@ describe("an export imported against the library", () => {
     const videos = w.uploads.filter((u) => u.name === "IMG_13.mov");
     expect(still).toHaveLength(1);
     expect(videos.map((v) => v.meta.mainPhotoNodeUid)).toEqual([still[0].uid, undefined]);
+  });
+
+  it("hashes the kept still and both Live Photo videos in the review pool", async () => {
+    const X = await picture(108), M1 = Buffer.alloc(5000, 17), M2 = Buffer.alloc(5100, 18);
+    const root = tree("review-hash-pool", {
+      "A/IMG_12.jpg": X,
+      "A/IMG_12.jpg.json": sidecar(T0),
+      "A/IMG_12.mov": M1,
+      "B/IMG_12.jpg": X,
+      "B/IMG_12.jpg.json": sidecar(T0),
+      "B/IMG_12.mov": M2,
+    });
+    const w = world([]);
+    const hash = vi.spyOn(FileHashPool.prototype, "hash").mockImplementation(async (path) =>
+      createHash("sha1").update(readFileSync(path)).digest("hex"),
+    );
+    const realClose = FileHashPool.prototype.close;
+    const closed: Promise<void>[] = [];
+    const close = vi.spyOn(FileHashPool.prototype, "close").mockImplementation(function (this: FileHashPool) {
+      const done = realClose.call(this);
+      closed.push(done);
+      return done;
+    });
+
+    try {
+      up.startImport([root]);
+      await settle((s) => s.importing?.phase === "ready");
+      up.prepareImport(w.photos, {}, {}, w.library);
+      await settle((s) => s.importing?.phase === "review" && s.importing.checked === s.importing.items);
+      await vi.waitFor(() => expect(closed.length).toBeGreaterThan(0));
+      await Promise.all(closed);
+
+      const hashed = new Set(hash.mock.calls.map(([path]) => path));
+      expect(hashed.size).toBe(3);
+      expect([...hashed].filter((path) => path.endsWith("IMG_12.jpg"))).toHaveLength(1);
+      expect(new Set([...hashed].filter((path) => path.endsWith("IMG_12.mov")))).toEqual(
+        new Set([
+          join(root, "A", "IMG_12.mov"),
+          join(root, "B", "IMG_12.mov"),
+        ]),
+      );
+    } finally {
+      up.discardImport();
+      hash.mockRestore();
+      close.mockRestore();
+      await Promise.allSettled(closed);
+    }
   });
 
   it("uploads the video of a renamed copy of a still when it differs from the kept still's video", async () => {

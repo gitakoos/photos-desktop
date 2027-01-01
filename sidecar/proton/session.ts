@@ -2083,6 +2083,7 @@ export class ProtonSession {
   private sessionLost(): void {
     if (!this.session) return;
     diag.log("session", "lost");
+    runDiscardImport();
     this.reloginKeys = Object.keys(this.userKeyPassphrases);
     void stopThumbServer();
     this.photoEvents.stop();
@@ -2134,6 +2135,7 @@ export class ProtonSession {
    * account now signing in stays: what sign-out unloads and deletes, minus the session.
    */
   private forgetPreviousAccount(): void {
+    runDiscardImport();
     this.sharedLast = { by: null, with: null };
     void stopThumbServer();
     this.photoEvents.stop();
