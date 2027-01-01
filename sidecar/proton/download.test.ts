@@ -206,6 +206,39 @@ describe("resolveMountMetaBatch cache-first", () => {
     expect(again.get("uid-B")).toEqual({ name: "uid-B.mp4", size: 98765, mediaType: "video/mp4" });
   });
 
+  it("gives the event loop a turn while a large cache scan is running", async () => {
+    const uids = Array.from({ length: 64 }, (_, i) => `uid-cached-${i}`);
+    for (const uid of uids) metaPut(uid, { name: `${uid}.jpg`, mediaType: "image/jpeg", size: 1024 });
+    const photos = countingPhotos(() => {
+      throw new Error("iterateNodes must not be called on a full cache hit");
+    });
+
+    let timerRan = false;
+    const work = resolveMountMetaBatch(photos, uids);
+    setImmediate(() => {
+      timerRan = true;
+    });
+    const resolved = await work;
+
+    expect(timerRan).toBe(true);
+    expect(resolved.size).toBe(uids.length);
+  });
+
+  it("gives the event loop a turn while a large uncached batch is resolved", async () => {
+    const uids = Array.from({ length: 64 }, (_, i) => `uid-new-${i}`);
+    const photos = countingPhotos((uid) => fakeNode(uid, `${uid}.jpg`, "image/jpeg", 1024));
+
+    let timerRan = false;
+    const work = resolveMountMetaBatch(photos, uids);
+    setImmediate(() => {
+      timerRan = true;
+    });
+    const resolved = await work;
+
+    expect(timerRan).toBe(true);
+    expect(resolved.size).toBe(uids.length);
+  });
+
   it("mixes cache hits and misses, fetching only the misses", async () => {
     metaPut("uid-A", { name: "beach.jpg", mediaType: "image/jpeg", size: 12345 });
     const photos = countingPhotos((uid) => fakeNode(uid, "new.heic", "image/heic", 555));

@@ -1665,12 +1665,13 @@ fn deadline_for(method: &str) -> Duration {
         // The whole-library sweeps, named by their priority tier so the two lists
         // cannot drift apart.
         _ if priority_for(method) == Priority::Enumerate => TRANSFER,
-        // Walks over the whole timeline, an album or the trash, which grow with the
-        // library: on a large one over a slow link they outlast five minutes while
-        // making steady progress. Each walk is stopped inside the sidecar as soon as
-        // the SDK goes a minute without an answer, so a long ceiling here never lets a
-        // stuck one hang; a short one would throw away the signed-in session mid-walk.
-        "getTimeline" | "getAlbumPhotoUids" | "getAlbumPhotos" | "listTrashed" | "listTrashedAhead" | "trashCount" | "myFilesTrashed" => TRANSFER,
+        // Walks over the timeline, an album, the trash or everything shared with the
+        // account, which grow with the library: on a large one they outlast five minutes
+        // while making steady progress. Their SDK walks are stopped inside the sidecar as
+        // soon as the SDK goes a minute without an answer; metadata batches yield between
+        // entries. A short ceiling would throw away the signed-in session mid-walk.
+        "getTimeline" | "getAlbumPhotoUids" | "getAlbumPhotos" | "listTrashed" | "listTrashedAhead" | "trashCount"
+        | "myFilesTrashed" | "listExtrasForMount" => TRANSFER,
         // The people and labels the phone saved to Drive: whole files, read over the network.
         "getDriveCollections" | "sharedBackupLoad" => TRANSFER,
         // A walk under the folders chosen in My files, which grows with what they hold.
@@ -5170,6 +5171,7 @@ mod log_tests {
         assert_eq!(deadline_for("listForMount"), long);
         assert_eq!(deadline_for("listTrashed"), long, "a large trash must not cost the session");
         assert_eq!(deadline_for("listTrashedAhead"), long, "nor the same walk read ahead");
+        assert_eq!(deadline_for("listExtrasForMount"), long, "large shared albums must not cost the session");
         assert!(deadline_for("getPreview") < long);
         assert!(deadline_for("aMethodAddedLater") < long, "an unknown method waits the short one");
     }
