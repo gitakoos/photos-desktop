@@ -27,29 +27,19 @@
 // showed as a blank tile in every client that reads the stored one. The web client looks
 // fine because it decodes the video itself, which is why this went unnoticed.
 //
-// The frame is asked of Windows rather than decoded here, the same trade `local_file`
-// makes for a still the webview cannot draw: whatever the machine can open, this can use,
-// and whatever it cannot is reported as nothing rather than answered by a decoder shipped
-// in this app.
-// `IShellItemImageFactory` is the way in, so what gets uploaded is the picture Explorer
-// itself shows for that file, which also makes the result predictable to the person who
-// dragged it in.
-//
-// Media Foundation was the alternative and was not taken. It would allow seeking past a
-// black opening frame, which the shell cannot do, but it reaches only its own registered
-// decoders, where the shell also honours whatever thumbnail providers the machine has, so
-// it covers strictly less. It is several hundred lines of unsafe against forty, and it
-// would answer differently from Explorer for the same file. If black opening frames turn
-// out to be a real problem in practice, that is the moment to reach for it, and this
-// module is where it would go.
+// On Windows, videos are drawn by the app's ffmpeg first so the workers keep independent
+// decoder processes busy instead of funnelling every clip through one Shell COM surrogate.
+// A clip ffmpeg cannot draw falls back to the Windows Shell/WIC picture; stills sharp cannot
+// open stay Shell-first, with ffmpeg or the embedded RAW preview as their fallback. The
+// Shell path uses `IShellItemImageFactory`, so its pictures are what Explorer itself shows.
 //
 // Why the host and not the sidecar: the RPC channel runs one way, host to sidecar, one
 // request at a time. Rather than reverse it, the frontend asks for the frames before it
 // asks for the upload and passes them along with it, so Windows-specific code stays in
 // Rust, Proton-specific code stays in the sidecar, and no new channel exists.
 //
-// On macOS they come from the app's own ffmpeg, the one it compresses videos with, which also
-// draws a HEIC or HEIF still; a DNG gives its embedded preview there too.
+// On macOS they all come from the app's own ffmpeg, the one it compresses videos with, which
+// also draws a HEIC or HEIF still; a DNG gives its embedded preview there too.
 //
 // On Linux the same two answers come from GStreamer, the framework a Linux desktop
 // already plays these files with; inside the Flatpak that is the runtime's copy and the
@@ -59,9 +49,9 @@
 // opening frame that is often black. HEIC and HEIF stills come from the runtime's libheif,
 // whose FFmpeg plugin decodes the HEVC in them once the codecs extension is present.
 //
-// What the machine's own decoders cannot draw is drawn here on every system: a camera RAW from
-// the JPEG preview it embeds (raw_still.rs), a HEIC, HEIF, JPEG XL or BMP still and a video by
-// the app's ffmpeg, the one the viewer opens such a file with.
+// A camera RAW is drawn here from the JPEG preview it embeds (raw_still.rs), a HEIC, HEIF,
+// JPEG XL or BMP still and any video the Shell or GStreamer cannot draw by that same system's
+// fallback, and on Windows and macOS videos by the app's ffmpeg first.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -112,10 +102,7 @@ impl MediaInfo {
     }
 }
 
-/// What one call yields: the pictures, and what the shell knew about the same files.
-///
-/// Both come off a single shell item per file, so the metadata costs no extra pass and
-/// no second round of shell extensions.
+/// What one call yields: the pictures and the media facts learned alongside them.
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FramePrep {
@@ -390,8 +377,8 @@ fn grab_one(
     }
 }
 
-/// One worker's share. COM is set up once for the thread rather than once per file, and
-/// so is the imaging factory.
+/// One worker's share. Videos go to ffmpeg first; COM and its imaging factory are set up
+/// once for the thread for Shell-first stills and Shell-fallback videos.
 ///
 /// The thread is this module's own rather than one borrowed from the runtime's blocking
 /// pool, and that is deliberate: a fresh thread has no apartment yet, so it can be put in
@@ -409,24 +396,40 @@ fn grab_chunk(jobs: &[FrameJob], out: &mut [(bool, MediaInfo)]) {
     };
 
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-        return;
-    }
-
-    let factory: Result<IWICImagingFactory, _> =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) };
-    if let Ok(factory) = factory {
-        for (job, (made, info)) in jobs.iter().zip(out.iter_mut()) {
-            if let Ok(item) = shell_item(&job.src) {
-                // Asked for first and kept whatever the picture does: the two answers are
-                // independent, and a container the machine can describe but not draw still
-                // knows how long it is.
-                *info = probe_media(&item);
-                *made = grab_one(&factory, &item, &job.dest).is_ok();
+    let com_usable = hr.is_ok() || hr == RPC_E_CHANGED_MODE;
+    let factory: Option<IWICImagingFactory> = if !com_usable {
+        None
+    } else {
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()
+    };
+    for (job, (made, info)) in jobs.iter().zip(out.iter_mut()) {
+        if is_video(job) {
+            let (drawn, own) = ff_video_frame(&job.src, &job.dest);
+            *made = drawn;
+            *info = own;
+            if *made {
+                if com_usable && (info.width.is_none() || info.height.is_none() || info.duration_sec.is_none()) {
+                    if let Ok(item) = shell_item(&job.src) {
+                        *info = probe_media(&item).or_from(std::mem::take(info));
+                    }
+                }
+            } else if com_usable {
+                if let Ok(item) = shell_item(&job.src) {
+                    let shell = probe_media(&item);
+                    *info = shell.or_from(std::mem::take(info));
+                    if let Some(factory) = factory.as_ref() {
+                        *made = grab_one(factory, &item, &job.dest).is_ok();
+                    }
+                }
             }
-            // The shell draws a Matroska or WebM video it cannot size, which Drive then keeps without one.
-            if *made && (info.width.is_none() || info.duration_sec.is_none()) && is_video(job) {
-                *info = std::mem::take(info).or_from(ff_video_info(&job.src).0);
+        } else {
+            if com_usable {
+                if let Some(factory) = factory.as_ref() {
+                    if let Ok(item) = shell_item(&job.src) {
+                        *info = probe_media(&item);
+                        *made = grab_one(factory, &item, &job.dest).is_ok();
+                    }
+                }
             }
             if !*made {
                 let (drawn, own) = drawn_here(job);
@@ -435,11 +438,11 @@ fn grab_chunk(jobs: &[FrameJob], out: &mut [(bool, MediaInfo)]) {
                     *info = own;
                 }
             }
-            if !*made {
-                // A half-written file would otherwise sit in the folder until the next
-                // start, and the sidecar would hand sharp a truncated JPEG.
-                let _ = std::fs::remove_file(&job.dest);
-            }
+        }
+        if !*made {
+            // A half-written file would otherwise sit in the folder until the next
+            // start, and the sidecar would hand sharp a truncated JPEG.
+            let _ = std::fs::remove_file(&job.dest);
         }
     }
 
@@ -569,13 +572,17 @@ fn run_jobs(jobs: &[FrameJob]) -> Vec<(bool, MediaInfo)> {
     out
 }
 
-/// A video's picture and description from the app's own ffmpeg: on macOS always, elsewhere for one
-/// the shell or GStreamer could not draw. Described first and kept whatever the picture does, as
-/// on the other systems. The picture is taken a tenth of the way in and never later than a second,
-/// past the black of a fade-in, as GStreamer takes it on Linux.
+/// A video's picture and description from the app's own ffmpeg: always on Windows and macOS,
+/// and on Linux for one GStreamer could not draw. Described first and kept whatever the picture
+/// does. The picture is taken a tenth of the way in and never later than a second, past the black
+/// of a fade-in, as GStreamer takes it on Linux.
 fn ff_video_frame(src: &Path, dest: &Path) -> (bool, MediaInfo) {
     let (info, at) = ff_video_info(src);
-    (crate::video_compress::picture(src, dest, FRAME_EDGE as u32, at), info)
+    let made = crate::video_compress::picture(src, dest, FRAME_EDGE as u32, at);
+    if !made {
+        let _ = std::fs::remove_file(dest);
+    }
+    (made, info)
 }
 
 #[cfg(windows)]
@@ -587,7 +594,7 @@ fn is_video(job: &FrameJob) -> bool {
 fn ff_video_info(src: &Path) -> (MediaInfo, f64) {
     let mut info = MediaInfo::default();
     let mut at = 0.0;
-    if let Ok(read) = crate::video_compress::probe(&src.to_string_lossy()) {
+    if let Ok(read) = crate::video_compress::probe_within(&src.to_string_lossy(), FFMPEG_FRAME_LIMIT) {
         let side = |key: &str| read[key].as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0);
         if let (Some(width), Some(height)) = (side("width"), side("height")) {
             let turned = matches!(read["rotation"].as_u64(), Some(90 | 270));
@@ -814,8 +821,8 @@ fn quarter_turned(orientation: &str) -> bool {
 /// failing an upload over.
 ///
 /// The wait is the honest cost of having no reverse channel. It falls only on drops that
-/// contain video, since nothing else is asked for, and it is usually short because
-/// Explorer has generally cached these already while the files were being found.
+/// contain video, since nothing else is asked for, and four workers draw those in parallel
+/// through ffmpeg before falling back to the Shell.
 #[tauri::command]
 pub async fn upload_frames(app: AppHandle, paths: Vec<String>) -> Result<FramePrep, String> {
     tauri::async_runtime::spawn_blocking(move || prepare(&app, &paths))
@@ -935,6 +942,56 @@ mod tests {
         assert!(!needs_host_frame("MP4"));
         assert!(!needs_host_frame(""));
         assert!(!needs_host_frame("exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ffmpeg_draws_a_video_and_cleans_up_a_failed_frame() {
+        let tree = TempTree::new("ffmpeg", &[]);
+        let clip = tree.0.join("clip.mp4");
+        let status = match crate::video_compress::ff::command("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=30:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&clip)
+            .status()
+        {
+            Ok(status) => status,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: the bundled ffmpeg is not built here");
+                return;
+            }
+            Err(e) => panic!("run the bundled ffmpeg: {e}"),
+        };
+        assert!(status.success(), "the fixture clip was not written");
+
+        let frame = tree.0.join("frame.jpg");
+        let (made, info) = ff_video_frame(&clip, &frame);
+        assert!(made, "ffmpeg drew no frame");
+        assert_eq!((info.width, info.height), (Some(64), Some(48)));
+        let duration = info.duration_sec.expect("a video duration");
+        assert!((0.8..=1.2).contains(&duration), "the clip is one second, got {duration}");
+        assert!(std::fs::read(&frame).unwrap().starts_with(&[0xFF, 0xD8]));
+
+        let corrupt = tree.0.join("corrupt.mp4");
+        std::fs::write(&corrupt, b"not a video").unwrap();
+        let failed_frame = tree.0.join("failed.jpg");
+        let (made, info) = ff_video_frame(&corrupt, &failed_frame);
+        assert!(!made, "a corrupt video produced a frame");
+        assert!(info.is_empty());
+        assert!(!failed_frame.exists(), "a partial frame was left behind");
     }
 
     #[test]
