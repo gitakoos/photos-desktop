@@ -29,6 +29,7 @@ export async function mapConcurrent<T, R>(
   const out = new Array<R>(items.length);
   let next = 0;
   let stopped = false;
+  let failure: { error: unknown } | undefined;
   const worker = async () => {
     while (!stopped) {
       const at = next++;
@@ -37,10 +38,11 @@ export async function mapConcurrent<T, R>(
         out[at] = await run(items[at]);
       } catch (error) {
         stopped = true;
-        throw error;
+        failure ??= { error };
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failure) throw failure.error;
   return out;
 }

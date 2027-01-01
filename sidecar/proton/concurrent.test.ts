@@ -42,7 +42,7 @@ describe("bounded concurrent work", () => {
     expect(most).toBe(3);
   });
 
-  it("does not start more work after one call fails", async () => {
+  it("waits for started work and starts none after one call fails", async () => {
     const started: number[] = [];
     let active = 0;
     const work = mapConcurrent([0, 1, 2, 3, 4, 5], 2, async (n) => {
@@ -58,7 +58,6 @@ describe("bounded concurrent work", () => {
     });
 
     await expect(work).rejects.toThrow("failed");
-    await pause(20);
     expect(started).toEqual([0, 1]);
     expect(active).toBe(0);
   });
