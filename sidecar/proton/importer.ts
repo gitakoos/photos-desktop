@@ -38,6 +38,7 @@ import { pipeline } from "node:stream/promises";
 import { crc32, createInflateRaw } from "node:zlib";
 import yauzl from "yauzl";
 
+import { mapConcurrent } from "./concurrent.ts";
 import { MAX_SIDECAR_BYTES, SidecarIndex, albumFolderOf, parseSidecar, type SidecarMeta } from "./takeout.ts";
 
 /** Room left on the disk beyond the unpacked export, so unpacking never fills it up. */
@@ -111,6 +112,8 @@ export type ExportPlan = { items: ExportItem[] };
 const LIVE_STILL = /\.(heic|heif|jpe?g)$/i;
 /** The motion of a Live Photo. */
 const LIVE_MOTION = /\.(mov|mp4)$/i;
+/** How many files export planning reads at once: enough to fill a disk queue without flooding it. */
+export const EXPORT_READ_CONCURRENCY = 4;
 
 /**
  * Reads exports already on disk into items. Every root is one export, or one part of a
@@ -125,6 +128,7 @@ const LIVE_MOTION = /\.(mov|mp4)$/i;
 export async function planExport(roots: string[], isMedia: (name: string) => boolean): Promise<ExportPlan> {
   const index = new SidecarIndex();
   const media: { full: string; rel: string }[] = [];
+  const sidecars: { full: string; rel: string }[] = [];
 
   for (const root of roots) {
     const files: string[] = [];
@@ -140,12 +144,16 @@ export async function planExport(roots: string[], isMedia: (name: string) => boo
       if (enteTrash.some((trash) => full.toLowerCase().startsWith(trash))) continue;
       const rel = relative(root, full).split(sep).join("/");
       if (full.toLowerCase().endsWith(".json")) {
-        const meta = await readSidecar(full);
-        if (meta) index.add(rel, meta);
+        sidecars.push({ full, rel });
       } else if (isMedia(full)) {
         media.push({ full, rel });
       }
     }
+  }
+  const metas = await mapConcurrent(sidecars, EXPORT_READ_CONCURRENCY, ({ full }) => readSidecar(full));
+  for (let at = 0; at < sidecars.length; at++) {
+    const meta = metas[at];
+    if (meta) index.add(sidecars[at].rel, meta);
   }
 
   // Stills and videos by folder and name, to find the pairs.
@@ -167,8 +175,7 @@ export async function planExport(roots: string[], isMedia: (name: string) => boo
     }
   }
 
-  const items: ExportItem[] = [];
-  const favourites: { item: ExportItem; key: string }[] = [];
+  const candidates: ExportItem[] = [];
   for (const { full, rel } of media) {
     if (pairedVideos.has(full)) continue;
     const item: ExportItem = { file: full, album: albumFolderOf(rel) };
@@ -176,11 +183,18 @@ export async function planExport(roots: string[], isMedia: (name: string) => boo
     if (meta) item.sidecar = meta;
     const video = liveVideoOf.get(full);
     if (video) item.liveVideo = video;
-    if (item.album !== null && item.album.toLowerCase() === ENTE_FAVOURITES) {
-      favourites.push({ item, key: await sameFileKey(full) });
-    } else {
-      items.push(item);
-    }
+    candidates.push(item);
+  }
+  const keys = await mapConcurrent(candidates, EXPORT_READ_CONCURRENCY, (item) => sameFileKey(item.file));
+  const items: ExportItem[] = [];
+  const favourites: { item: ExportItem; key: string }[] = [];
+  const keyOf = new Map<ExportItem, string>();
+  for (let at = 0; at < candidates.length; at++) {
+    const item = candidates[at];
+    const key = keys[at];
+    keyOf.set(item, key);
+    if (item.album !== null && item.album.toLowerCase() === ENTE_FAVOURITES) favourites.push({ item, key });
+    else items.push(item);
   }
 
   // Ente keeps favourites as a collection of their own, and its export writes a second
@@ -190,7 +204,7 @@ export async function planExport(roots: string[], isMedia: (name: string) => boo
   if (favourites.length > 0) {
     const byKey = new Map<string, ExportItem>();
     for (const item of items) {
-      const key = await sameFileKey(item.file);
+      const key = keyOf.get(item)!;
       if (!byKey.has(key)) byKey.set(key, item);
     }
     for (const { item, key } of favourites) {
@@ -202,7 +216,7 @@ export async function planExport(roots: string[], isMedia: (name: string) => boo
       }
     }
   }
-  return { items: await mergeCopies(items) };
+  return { items: mergeCopies(items, keyOf) };
 }
 
 /** The file at the top of an Ente export, which tells one apart from any other folder. */
@@ -260,11 +274,11 @@ async function sameFileKey(path: string): Promise<string> {
  * folders as well. The copy in an album is the one kept; the other albums go on its
  * `alsoIn`, so it uploads once and joins every one of them.
  */
-async function mergeCopies(items: ExportItem[]): Promise<ExportItem[]> {
+function mergeCopies(items: ExportItem[], keyOf: Map<ExportItem, string>): ExportItem[] {
   const byKey = new Map<string, ExportItem>();
   const out: ExportItem[] = [];
   for (const item of items) {
-    const key = await sameFileKey(item.file);
+    const key = keyOf.get(item)!;
     const kept = byKey.get(key);
     if (!kept) {
       byKey.set(key, item);

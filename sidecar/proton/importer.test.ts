@@ -234,6 +234,23 @@ describe("reading an export folder", () => {
     expect(items.find((i) => i.file.endsWith("IMG_2.jpg"))?.album).toBeNull();
   });
 
+  it("keeps split-sidecar precedence when planning reads them together", async () => {
+    const photos = tree("split-sidecar-order-photos", {
+      "Takeout/Google Photos/Vacation/IMG_1.jpg": "x",
+    });
+    const older = tree("split-sidecar-order-older", {
+      "Takeout/Google Photos/Vacation/IMG_1.jpg.json": sidecar(1580000000),
+    });
+    const newer = tree("split-sidecar-order-newer", {
+      "Takeout/Google Photos/Vacation/IMG_1.jpg.json": sidecar(1590000000),
+    });
+
+    const { items } = await planExport([photos, older, newer], isMedia);
+
+    expect(items).toHaveLength(1);
+    expect(items[0].sidecar?.takenMs).toBe(1590000000000);
+  });
+
   it("pairs a Live Photo's still and video of the same name into one item", async () => {
     const root = tree("live", {
       "Trip/IMG_1234.HEIC": "still",
