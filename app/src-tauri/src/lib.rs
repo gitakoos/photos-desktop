@@ -1429,9 +1429,19 @@ fn scrub_runs(s: &str) -> String {
 /// openpgp's Node build, but tsx resolves the real subpath, which only exports a
 /// `browser` condition, hence the extra flag here and not in the shipped app.
 fn dev_command() -> Command {
-    let mut command = Command::new("cmd");
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "npx", "tsx", "server.ts"]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = Command::new("npx");
+        c.args(["tsx", "server.ts"]);
+        c
+    };
     command
-        .args(["/C", "npx", "tsx", "server.ts"])
         .env("NODE_OPTIONS", "--conditions=browser")
         .current_dir(sidecar_dir());
     command

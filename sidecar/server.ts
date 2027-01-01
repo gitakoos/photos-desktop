@@ -743,7 +743,7 @@ const handlers: Record<string, (params: any, signal?: AbortSignal) => Promise<un
   duplicatesTrash: (p) =>
     session.duplicatesTrash(
       (Array.isArray(p?.groups) ? p.groups : []).map((g: any) => ({ uids: uidList(g?.uids), keep: uidList(g?.keep) })),
-      (Array.isArray(p?.whole) ? p.whole : []).map(uidList),
+      (Array.isArray(p?.whole) ? p.whole : []).map((w: unknown) => uidList(w)),
     ),
   duplicatesIgnore: (p) => session.duplicatesIgnore(uidList(p?.uids), p?.on !== false),
   restorePhotos: (p) => session.restorePhotos(p.uids),
